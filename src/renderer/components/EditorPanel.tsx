@@ -34,64 +34,20 @@ import { CollabCursorOverlay } from './CollabCursorOverlay'
 import { useDebounceManager } from '../hooks/useDebounceManager'
 import { useCachedValue } from '../hooks/useCachedValue'
 import { useDocumentStream } from '../hooks/useDocumentStream'
-import type { Node as PMNode } from '@tiptap/pm/model'
+import { applyAgentOperation } from '../utils/agent-operations'
+import { RevisionHistory, readRevisions } from '../extensions/revision-history'
+import { selectionProposalHTML } from '../utils/selection-proposal'
+import { hashDocumentContent } from '../../shared/document-hash'
+import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
 
 // ─── Timing Constants (ms) ───
 const DEBOUNCE_SELECTION = 150
-const DEBOUNCE_CONTENT_SYNC = 350
 const DEBOUNCE_SPELLCHECK = 800
 const DEBOUNCE_SPELLCHECK_REENABLE = 2000
 const DEBOUNCE_PAGE_BREAK = 1500
 const DEBOUNCE_STATS = 1500
 // How much plain text before the cursor is kept for the agent's context
 const CURSOR_CONTEXT_CHARS = 1500
-
-// ─── Agent operation position helpers ───
-interface TextRange { from: number; to: number }
-
-/**
- * Find all occurrences of `search` in the doc's leaf textblocks, returning exact doc positions.
- * Plain-text offsets don't equal ProseMirror positions, so a char-index → doc-position map is
- * built per block instead of searching editor.getText().
- */
-function findTextRangesInDoc(doc: PMNode, search: string): TextRange[] {
-  const ranges: TextRange[] = []
-  if (!search) return ranges
-  doc.descendants((node, pos) => {
-    if (!node.isTextblock) return true
-    let text = ''
-    const map: number[] = []
-    node.descendants((child, childPos) => {
-      if (child.isText && child.text) {
-        const start = pos + 1 + childPos
-        for (let i = 0; i < child.text.length; i++) map.push(start + i)
-        text += child.text
-      }
-      return false
-    })
-    let idx = text.indexOf(search)
-    while (idx !== -1) {
-      ranges.push({ from: map[idx], to: map[idx + search.length - 1] + 1 })
-      idx = text.indexOf(search, idx + search.length)
-    }
-    return false
-  })
-  return ranges
-}
-
-/** Find the doc position immediately after the first block whose text contains `search`. */
-function findPosAfterBlock(doc: PMNode, search: string): number | null {
-  let result: number | null = null
-  doc.descendants((node, pos) => {
-    if (result !== null) return false
-    if (!node.isTextblock) return true
-    if (node.textContent.includes(search)) {
-      result = pos + node.nodeSize
-    }
-    return false
-  })
-  return result
-}
 
 export const EditorPanel: React.FC = () => {
   // Selective subscriptions: only fields that directly affect rendered JSX
@@ -106,6 +62,7 @@ export const EditorPanel: React.FC = () => {
   const openStoryboardPopup = useAppStore((s) => s.openStoryboardPopup)
   const openMemoryPopup = useAppStore((s) => s.openMemoryPopup)
   const activeTabId = useAppStore((s) => s.activeTabId)
+  const collabRoomCode = useAppStore((s) => s.collabRoomCode)
   const documentMarginTop = useAppStore((s) => s.documentMarginTop)
   const documentMarginBottom = useAppStore((s) => s.documentMarginBottom)
   const documentMarginLeft = useAppStore((s) => s.documentMarginLeft)
@@ -131,7 +88,6 @@ export const EditorPanel: React.FC = () => {
   // True while a spellcheck suggestion is being applied — tells the update
   // handler to run a fast spellcheck re-scan instead of the slow typing cycle
   const spellCorrectionRef = useRef(false)
-  const lastDocSigRef = useRef<string>('')
   const editorElRef = useRef<HTMLElement | null>(null)
   const updateRafRef = useRef<number | null>(null)
 
@@ -165,18 +121,8 @@ export const EditorPanel: React.FC = () => {
       updateCursorContext(editor)
     }, DEBOUNCE_SELECTION)
 
-    // Debounce content and structural updates (medium priority)
-    // Use a cheap doc signature to skip expensive getHTML() when content hasn't changed
-    const docSig = `${editor.state.doc.content.size}:${editor.state.doc.childCount}`
-    timers.schedule('contentSync', () => {
-      // Skip expensive serialization if doc hasn't changed since last sync
-      if (lastDocSigRef.current === docSig) return
-      lastDocSigRef.current = docSig
-
-      const html = editor.getHTML()
-      sentContent.update(html)
-      htmlForStats.update(html)
-      useAppStore.getState().setDocumentContent(html)
+    const html = editor.getHTML()
+    htmlForStats.update(html)
 
       // Update outline headings only if content changed (cache optimization)
       if (headingsHtml.hasChanged(html)) {
@@ -195,24 +141,6 @@ export const EditorPanel: React.FC = () => {
         useAppStore.getState().setOutlineHeadings(headings)
       }
 
-      // Track changes if enabled (batched after content update)
-      if (useAppStore.getState().trackChangesOn) {
-        const insertedText = editor.state.doc.textBetween(
-          Math.min(from, to),
-          Math.max(from, to),
-          ' '
-        )
-        if (insertedText && insertedText.length > 0) {
-          useAppStore.getState().addTrackedChange({
-            type: 'insert',
-            from: Math.min(from, to),
-            to: Math.max(from, to),
-            text: insertedText.slice(0, 100),
-            author: useAppStore.getState().collabDisplayName
-          })
-        }
-      }
-    }, DEBOUNCE_CONTENT_SYNC)
 
     // Debounce spellcheck: disable immediately via DOM (no state update = no re-render).
     // Spellcheck corrections take a fast cycle (~100ms instead of ~2.8s): Chromium
@@ -234,7 +162,7 @@ export const EditorPanel: React.FC = () => {
 
     // Debounce page break count updates (low priority, expensive regex)
     timers.schedule('pageBreak', () => {
-      const pbCount = (htmlForStats.get()!.match(/data-page-break/g) || []).length
+      const pbCount = ((htmlForStats.get() || '').match(/data-page-break/g) || []).length
       useAppStore.getState().setPageBreakCount(pbCount)
     }, DEBOUNCE_PAGE_BREAK)
 
@@ -269,48 +197,44 @@ export const EditorPanel: React.FC = () => {
   // Register inline edit callback
   useEffect(() => {
     useAppStore.getState().setInlineEditCallback(async (instruction: string, selection: string) => {
-      const contentBefore = useAppStore.getState().documentContent
+      const origin = useAppStore.getState()
+      const sourceEditor = origin.editor
+      if (!sourceEditor || sourceEditor.state.selection.empty) return
+      const { from, to } = sourceEditor.state.selection
+      if (sourceEditor.state.doc.textBetween(from, to, '\n') !== selection) {
+        origin.addToast('warning', 'The selection changed. Select the text again.')
+        return
+      }
+      const documentId = origin.getActiveDocumentId()
+      const contentBefore = sourceEditor.getHTML()
       try {
-        const messages = [
-          { role: 'user' as const, content: `Edit the following text according to this instruction: "${instruction}"\n\nText to edit:\n${selection}\n\nReturn ONLY the edited text, nothing else. Do not include any explanation or markdown formatting.` }
-        ]
-        await window.wordapp?.agent.chatStream(messages, {
-          documentContent: contentBefore,
-          selection,
-          currentBranch,
-          documentId: useAppStore.getState().getActiveDocumentId(),
-          // §11: protected documents run in ephemeral mode (no persistence)
-          protectedDocument: useAppStore.getState().isDocumentProtected()
-        })
-        const checkResult = () => {
-          const state = useAppStore.getState()
-          const lastAssistant = [...state.chatMessages].reverse().find((m) => m.role === 'assistant' && !m.streaming)
-          if (lastAssistant && lastAssistant.content) {
-            const editedText = lastAssistant.content.trim()
-            const newContent = contentBefore.replace(selection, editedText)
-            useAppStore.getState().addPendingChange({
-              toolName: 'inline_edit',
-              args: { instruction, selection },
-              contentBefore,
-              contentAfter: newContent,
-              description: `Inline edit: "${instruction}" on "${selection.slice(0, 40)}..."`
-            })
-          }
+        const editedText = await window.wordapp?.agent.rewriteSelection(instruction, selection)
+        if (typeof editedText !== 'string' || !editedText.trim()) throw new Error('No selection rewrite was returned')
+        const state = useAppStore.getState()
+        if (state.getActiveDocumentId() !== documentId || state.editor !== sourceEditor ||
+            sourceEditor.getHTML() !== contentBefore) {
+          state.addToast('warning', 'The document changed while rewriting. No change was proposed.')
+          return
         }
-        setTimeout(checkResult, 3000)
+        state.addPendingChange({
+          toolName: 'inline_edit',
+          args: { instruction, selection, from, to, documentId },
+          contentBefore, contentAfter: selectionProposalHTML(sourceEditor, from, to, selection, editedText.trim()),
+          description: `Inline edit: "${instruction}" on "${selection.slice(0, 40)}..."`
+        })
       } catch (err) {
         useAppStore.getState().addToast('error', `Inline edit failed: ${(err as Error).message}`)
       }
     })
-  }, [currentBranch])
+  }, [])
 
   const editor = useEditor({
     extensions: [
-      StarterKit.configure({ heading: { levels: [1, 2, 3] } }),
+      StarterKit.configure({ heading: { levels: [1, 2, 3] }, history: getYDoc() ? false : {} }),
       Underline,
       Placeholder.configure({ placeholder: 'Start writing your document...' }),
       Link.configure({ openOnClick: false }),
-      Image,
+      Image.configure({ allowBase64: true }),
       Table.configure({ resizable: true }),
       TableRow,
       TableCell,
@@ -325,6 +249,10 @@ export const EditorPanel: React.FC = () => {
       FootnoteContent,
       PageBreak,
       CommentMark,
+      RevisionHistory.configure({
+        enabled: () => !settingContentRef.current && useAppStore.getState().trackChangesOn,
+        author: () => useAppStore.getState().collabDisplayName
+      }),
       Autocorrect.configure({ enabled: autocorrectEnabled, smartQuotes: smartQuotesEnabled, emDash: emDashEnabled }),
       InlineSuggestionGhost,
       // Add Collaboration extension when Y.Doc exists (collab connected)
@@ -334,6 +262,13 @@ export const EditorPanel: React.FC = () => {
     onUpdate: ({ editor }) => {
       // Skip if content is being set from outside (file open, save, etc.)
       if (settingContentRef.current) return
+      // Persistence must observe every transaction before save or tab navigation.
+      // Only derived statistics and spellcheck work may be delayed.
+      const html = editor.getHTML()
+      sentContent.update(html)
+      htmlForStats.update(html)
+      useAppStore.getState().setDocumentContent(html)
+      useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
 
       // Throttle: skip processing if we already have a pending frame.
       // When holding a key, the OS fires 30-50+ repeat events/sec — each one
@@ -361,7 +296,7 @@ export const EditorPanel: React.FC = () => {
         spellcheck: 'true'
       }
     }
-  })
+  }, [activeTabId, collabRoomCode])
 
   // Sync autocorrect config when settings change
   useEffect(() => {
@@ -378,6 +313,7 @@ export const EditorPanel: React.FC = () => {
   // Publish the active editor instance for FloatingToolbar and menu commands.
   useEffect(() => {
     useAppStore.getState().setEditor(editor ?? null)
+    if (editor) useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
     return () => { useAppStore.getState().setEditor(null) }
   }, [editor])
 
@@ -389,68 +325,21 @@ export const EditorPanel: React.FC = () => {
 
     for (const op of pendingEditorOperations) {
       try {
-        if (op.type === 'insert' && op.content) {
-          if (op.afterElement) {
-            const pos = findPosAfterBlock(editor.state.doc, op.afterElement)
-            if (pos === null) {
-              useAppStore.getState().addToast('warning', `Element "${op.afterElement.slice(0, 30)}" not found; inserted at end`)
-              editor.chain().focus('end').insertContent(op.content).run()
-            } else {
-              editor.chain().focus().insertContentAt(pos, op.content).run()
-            }
-          } else if (op.position === 'end') {
-            editor.chain().focus('end').insertContent(op.content).run()
-          } else if (op.position === 'start') {
-            editor.chain().focus('start').insertContent(op.content).run()
-          } else {
-            editor.chain().focus().insertContent(op.content, { updateSelection: true }).run()
-          }
-          // Note: insertContent() triggers onUpdate handler, which debounces content sync
-          summaries.push('Inserted content')
-        } else if (op.type === 'replace' && op.search && op.replace !== undefined) {
-          const ranges = findTextRangesInDoc(editor.state.doc, op.search)
-          if (ranges.length === 0) {
-            useAppStore.getState().addToast('warning', `No matches found for "${op.search}"`)
-            continue
-          }
-          const targets = op.replaceAll ? ranges : ranges.slice(0, 1)
-          // Apply back-to-front so earlier positions stay valid
-          const chain = editor.chain().focus()
-          for (const r of [...targets].reverse()) {
-            if (op.replace) chain.insertContentAt(r, op.replace)
-            else chain.deleteRange(r)
-          }
-          chain.run()
-          summaries.push(`${op.replace ? 'Replaced' : 'Deleted'} ${targets.length} occurrence${targets.length !== 1 ? 's' : ''}`)
-        } else if (op.type === 'format' && op.format) {
-          let targets: TextRange[] = []
-          if (op.search) {
-            const ranges = findTextRangesInDoc(editor.state.doc, op.search)
-            if (ranges.length === 0) {
-              useAppStore.getState().addToast('warning', `No matches found for "${op.search}"`)
-              continue
-            }
-            const occ = op.occurrence
-            targets = !occ || occ === 0 ? ranges : (ranges[occ - 1] ? [ranges[occ - 1]] : [])
-          } else {
-            targets = [{ from: 0, to: editor.state.doc.content.size }]
-          }
-          for (const r of [...targets].reverse()) {
-            const chain = op.search
-              ? editor.chain().focus().setTextSelection(r)
-              : editor.chain().focus().selectAll()
-            if (op.format.bold) chain.setBold()
-            if (op.format.italic) chain.setItalic()
-            if (op.format.underline) chain.setUnderline()
-            if (op.format.color) chain.setColor(op.format.color)
-            if (op.format.heading) chain.setHeading({ level: Math.min(Math.max(op.format.heading, 1), 6) as 1 | 2 | 3 | 4 | 5 | 6 })
-            if (op.format.list === 'bullet') chain.toggleBulletList()
-            if (op.format.list === 'ordered') chain.toggleOrderedList()
-            chain.run()
-          }
-          summaries.push('Applied formatting')
+        const state = useAppStore.getState()
+        if ((op.documentId && op.documentId !== state.getActiveDocumentId()) ||
+            (op.baseContent !== undefined && op.baseContent !== editor.getHTML()) ||
+            (op.expiresAt && Date.now() >= op.expiresAt)) {
+          if (op.requestId) window.wordapp?.agent.editReceipt(op.requestId, { status: 'stale', error: 'Document changed or proposal expired' })
+          state.addToast('warning', 'Ignored a stale document operation')
+          continue
         }
+        const affected = applyAgentOperation(editor, op)
+        if (op.requestId) window.wordapp?.agent.editReceipt(op.requestId, {
+          status: 'applied', affected, snapshotHash: hashDocumentContent(editor.getHTML())
+        })
+        summaries.push(`Applied ${affected} document operation${affected === 1 ? '' : 's'}`)
       } catch (err) {
+        if (op.requestId) window.wordapp?.agent.editReceipt(op.requestId, { status: 'failed', error: (err as Error).message })
         console.error('[EditorPanel] Failed to apply editor operation:', err)
         useAppStore.getState().addToast('error', `Failed to apply change: ${(err as Error).message}`)
       }
@@ -473,31 +362,10 @@ export const EditorPanel: React.FC = () => {
   useEffect(() => {
     if (!editor) return
 
-    const handleEditTiptap = (data: unknown) => {
-      const tiptapData = data as { ops?: Array<Record<string, unknown>>; documentId?: string }
-      if (!tiptapData.ops || !Array.isArray(tiptapData.ops)) return
-      // §B/D8: refuse an edit proposed for a different document than the one
-      // this editor currently holds (stale run / tab switch).
-      const activeId = useAppStore.getState().getActiveDocumentId()
-      if (tiptapData.documentId && activeId !== tiptapData.documentId) {
-        useAppStore.getState().addToast('warning', 'Ignored a stale agent edit for a different document')
-        return
-      }
-
-  
-      try {
-        // Dynamically import and apply the TipTap tool
-        import('../utils/tiptap-tool').then(({ applyTiptapOps }) => {
-          applyTiptapOps(editor, { ops: tiptapData.ops as any })
-          
-          // Note: applyTiptapOps triggers editor updates which are debounced in onUpdate
-          // No need to call getHTML() - avoids redundant DOM serialization
-          useAppStore.getState().addToast('success', `Applied ${tiptapData.ops?.length || 0} document operation${(tiptapData.ops?.length || 0) !== 1 ? 's' : ''}`)
-        })
-      } catch (err) {
-        console.error('[EditorPanel] Failed to apply TipTap operations:', err)
-        useAppStore.getState().addToast('error', `Failed to apply operations: ${(err as Error).message}`)
-      }
+    const handleEditTiptap = () => {
+      // Legacy direct-dispatch events have no approval/application receipt.
+      // Structured editing now uses the same reviewed queue as every other tool.
+      useAppStore.getState().addToast('warning', 'Ignored an unreviewed legacy document edit')
     }
 
     const unsub = window.wordapp?.on('agent-edit-tiptap', handleEditTiptap as any) as (() => void) | undefined
@@ -608,12 +476,12 @@ export const EditorPanel: React.FC = () => {
       sentContent.update(documentContent)
       const pos = editor.state.selection.from
       editor.commands.setContent(documentContent || '<p></p>')
+      useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
       // Content came from outside the editor (file open, tab switch, template,
       // import) — count words now instead of showing 0 until the first keystroke
       useAppStore.getState().updateDocumentStats(documentContent)
       try { editor.commands.setTextSelection(Math.min(pos, editor.state.doc.content.size)) } catch { /* position may be out of range after content update */ }
-      // Reset flag after a tick so the editor can settle
-      setTimeout(() => { settingContentRef.current = false }, 50)
+      settingContentRef.current = false
     }
   }, [documentContent, editor])
 
@@ -715,6 +583,7 @@ export const EditorPanel: React.FC = () => {
       const state = inlineSuggestionKey.getState(editor.state)
 
       if (e.key === 'Tab') {
+        if (editor.isActive('table')) return // Let the table extension navigate cells.
         // Shift+Tab: accept inline suggestion
         if (e.shiftKey && state?.suggestion) {
           e.preventDefault()
@@ -856,12 +725,13 @@ export const EditorPanel: React.FC = () => {
       const state = useAppStore.getState()
       if (state.autoSaveEnabled && state.isDirty && state.currentFilePath) {
         state.markSaving()
-        window.wordapp?.file.saveFile(state.currentFilePath, state.documentContent).then((result) => {
+        saveDocumentFile(state.currentFilePath, state.documentContent)?.then((result) => {
           throwIfIpcError(result)
-          useAppStore.getState().markSaved()
+          if (!result) throw new Error('File was not written')
+          useAppStore.getState().markSaved(state.activeTabId, state.documentContent)
           useAppStore.getState().setLastAutoSave(Date.now())
         }).catch((err) => {
-          useAppStore.getState().markSaveFailed((err as Error).message || 'Auto-save failed')
+          useAppStore.getState().markSaveFailed((err as Error).message || 'Auto-save failed', state.activeTabId)
         })
       }
     })
@@ -883,7 +753,7 @@ export const EditorPanel: React.FC = () => {
   const handleOpen = useCallback(async () => {
     const filePath = await window.wordapp?.file.openDialog()
     if (filePath) {
-      const result = await window.wordapp?.file.importDocx(filePath)
+      const result = await openDocumentFile(filePath)
       if (result) {
         const name = result.filePath.split(/[\\/]/).pop()
         if (!name) throw new Error(`Invalid file path: ${result.filePath}`)
@@ -892,7 +762,9 @@ export const EditorPanel: React.FC = () => {
         useAppStore.getState().setDocumentTitle(name)
         useAppStore.getState().setCurrentFilePath(result.filePath)
         useAppStore.getState().resetSaveStatus()
-        useAppStore.getState().updateDocTab(useAppStore.getState().activeTabId, { title: name, filePath: result.filePath, isDirty: false })
+        useAppStore.getState().updateDocTab(useAppStore.getState().activeTabId, {
+          title: name, filePath: result.filePath, documentId: result.documentId, isDirty: false
+        })
       }
     }
   }, [editor])
@@ -920,40 +792,43 @@ export const EditorPanel: React.FC = () => {
 
   const handleSave = useCallback(async (): Promise<boolean> => {
     const state = useAppStore.getState()
+    const snapshot = captureDocumentSnapshot(state.documentContent)
     const wasClean = !state.isDirty
+    const documentId = state.getActiveDocumentId()
+    const commitSavedSnapshot = async () => {
+      if (!state.vcsAutoCommitOnSave || !state.documentContent) return
+      try {
+        const result = await window.wordapp?.settings.vcsAutoCommit(`Save: ${new Date().toISOString()}`, state.documentContent, documentId)
+        throwIfIpcError(result)
+      } catch (error) {
+        useAppStore.getState().addToast('warning', `File saved, but version history failed: ${(error as Error).message}`)
+      }
+    }
     state.markSaving()
     try {
-      if (state.vcsAutoCommitOnSave && state.documentContent) {
-        await window.wordapp?.settings.vcsAutoCommit(`Auto-save: ${new Date().toISOString()}`, state.documentContent)
-      }
       if (state.currentFilePath) {
-        const result = await window.wordapp?.file.saveFile(state.currentFilePath, state.documentContent)
+        const result = await saveDocumentFile(state.currentFilePath, state.documentContent, snapshot)
         throwIfIpcError(result)
-        useAppStore.getState().markSaved()
-        // Sync tab title with filename
-        const name = state.currentFilePath.split(/[\\/]/).pop() || state.documentTitle
-        if (name !== state.documentTitle) {
-          useAppStore.getState().setDocumentTitle(name)
-        }
-        useAppStore.getState().updateDocTab(state.activeTabId, { title: name, filePath: state.currentFilePath, isDirty: false })
+        if (!result) throw new Error('File was not written')
+        useAppStore.getState().markSaved(state.activeTabId, state.documentContent, state.currentFilePath)
+        await commitSavedSnapshot()
         return true
       } else {
         const filePath = await window.wordapp?.file.saveDialog()
         if (filePath) {
-          const result = await window.wordapp?.file.saveFile(filePath, state.documentContent)
+          const result = await saveDocumentFile(filePath, state.documentContent, snapshot)
           throwIfIpcError(result)
+          if (!result) throw new Error('File was not written')
           const name = filePath.split(/[\\/]/).pop()
           if (!name) throw new Error(`Invalid file path: ${filePath}`)
-          useAppStore.getState().setCurrentFilePath(filePath)
-          useAppStore.getState().setDocumentTitle(name)
-          useAppStore.getState().markSaved()
-          // Update tab title to match
-          const tabId = useAppStore.getState().activeTabId
-          useAppStore.getState().updateDocTab(tabId, { title: name, filePath })
+          useAppStore.getState().updateDocTab(state.activeTabId, { title: name, filePath })
+          useAppStore.getState().markSaved(state.activeTabId, state.documentContent, filePath)
+          await commitSavedSnapshot()
           return true
         } else {
           // Save dialog was cancelled — return to the prior truthful state.
-          if (wasClean) {
+          if (useAppStore.getState().activeTabId !== state.activeTabId) return false
+          if (wasClean && useAppStore.getState().documentContent === state.documentContent) {
             useAppStore.getState().resetSaveStatus()
           } else {
             useAppStore.getState().markDirty()
@@ -963,7 +838,7 @@ export const EditorPanel: React.FC = () => {
       }
     } catch (err) {
       const message = (err as Error).message || 'Unknown error'
-      useAppStore.getState().markSaveFailed(message)
+      useAppStore.getState().markSaveFailed(message, state.activeTabId)
       useAppStore.getState().addToast('error', `Save failed: ${message}`)
       return false
     }

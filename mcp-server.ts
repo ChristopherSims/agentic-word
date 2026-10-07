@@ -1,9 +1,14 @@
 #!/usr/bin/env node
 // Lexicon MCP Server — stdio JSON-RPC 2.0
 // Exposes document and VCS tools via Model Context Protocol
-// Usage: node mcp-server.ts [--doc path/to/document.docx]
+// Usage: npm run build; node out/main/mcp-server.js [--doc path/to/document.docx]
 
 import * as readline from 'readline'
+import { readFileSync, statSync } from 'fs'
+import { extname } from 'path'
+import { SafeRegex } from './src/shared/safe-regex'
+import { mutateMcpDocument, mcpVisibleText } from './src/shared/mcp-document'
+import { validateToolArguments } from './src/shared/tool-validation'
 
 interface JsonRpcRequest {
   jsonrpc: '2.0'
@@ -47,7 +52,7 @@ const TOOLS = [
       type: 'object',
       properties: {
         content: { type: 'string', description: 'HTML content to insert' },
-        position: { type: 'string', enum: ['end', 'start', 'cursor'], description: 'Where to insert' }
+        position: { type: 'string', enum: ['end', 'start'], description: 'Where to insert (standalone has no cursor)' }
       },
       required: ['content', 'position']
     }
@@ -77,7 +82,7 @@ const TOOLS = [
           items: {
             type: 'object',
             properties: {
-              position: { type: 'string', enum: ['end', 'start', 'cursor'], description: 'Position type' },
+              position: { type: 'string', enum: ['end', 'start'], description: 'Position type' },
               content: { type: 'string', description: 'Content to insert' },
               afterElement: { type: 'string', description: 'Optional: insert after this element' }
             }
@@ -163,10 +168,10 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        type: { type: 'string', enum: ['bold', 'italic', 'underline', 'heading1', 'heading2', 'heading3', 'bulletList', 'orderedList'] },
+        type: { type: 'string', enum: ['bold', 'italic', 'underline', 'heading1', 'heading2', 'heading3'] },
         selection: { type: 'string', description: 'Text to format' }
       },
-      required: ['type']
+      required: ['type', 'selection']
     }
   },
   {
@@ -242,7 +247,31 @@ const TOOLS = [
 // In-memory state for the MCP server (standalone mode, no Electron)
 let documentContent = ''
 let scratchpadContent = ''
-let vcsPath = ''
+async function start(): Promise<void> {
+const docFlag = process.argv.indexOf('--doc')
+if (docFlag >= 0) {
+  const filePath = process.argv[docFlag + 1]
+  try {
+    if (!filePath) throw new Error('--doc requires a file path')
+    if (statSync(filePath).size > 32 * 1024 * 1024) throw new Error('Document input exceeds the 32 MB import limit')
+    const ext = extname(filePath).toLowerCase()
+    if (ext === '.docx') {
+      const mammoth = await import('mammoth')
+      const converted = await mammoth.convertToHtml({ buffer: readFileSync(filePath) })
+      documentContent = converted.value
+    } else if (ext === '.txt' || ext === '.md') {
+      const plain = readFileSync(filePath, 'utf8').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      documentContent = `<p>${plain.replace(/\r?\n/g, '<br>')}</p>`
+      if (ext === '.md') process.stderr.write('Markdown is imported as plain text in standalone MCP mode.\n')
+    } else {
+      documentContent = readFileSync(filePath, 'utf8')
+    }
+    if (documentContent.length > 2 * 1024 * 1024) throw new Error('Document exceeds the 2 MB standalone limit')
+  } catch (error) {
+    process.stderr.write(`Could not load document: ${(error as Error).message}\n`)
+    process.exit(1)
+  }
+}
 
 const rl = readline.createInterface({ input: process.stdin, terminal: false })
 
@@ -252,6 +281,7 @@ function send(msg: JsonRpcResponse): void {
 
 function handleRequest(req: JsonRpcRequest): void {
   const id = req.id ?? null
+  if (req.id === undefined) return
 
   // MCP protocol methods
   if (req.method === 'initialize') {
@@ -272,14 +302,18 @@ function handleRequest(req: JsonRpcRequest): void {
   }
 
   if (req.method === 'tools/list') {
-    send({ jsonrpc: '2.0', id, result: { tools: TOOLS } })
+    send({ jsonrpc: '2.0', id, result: { tools: TOOLS.filter((tool) => !tool.name.startsWith('vcs_')) } })
     return
   }
 
   if (req.method === 'tools/call') {
     const toolName = req.params?.name as string
-    const args = (req.params?.arguments || {}) as Record<string, unknown>
-    handleToolCall(id, toolName, args)
+    const args = (req.params?.arguments === undefined ? {} : req.params.arguments) as Record<string, unknown>
+    try {
+      handleToolCall(id, toolName, args)
+    } catch (error) {
+      send({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: (error as Error).message }] } })
+    }
     return
   }
 
@@ -297,90 +331,35 @@ function handleRequest(req: JsonRpcRequest): void {
 }
 
 function handleToolCall(id: string | number | null, name: string, args: Record<string, unknown>): void {
+  const definition = TOOLS.find((tool) => tool.name === name)
+  if (!definition) throw new Error(`Unknown tool: ${name}`)
+  validateToolArguments(args, definition.inputSchema)
+  if (name.startsWith('document_') && !['document_read', 'document_search'].includes(name)) {
+    const result = mutateMcpDocument(documentContent, name, args)
+    documentContent = result.html
+    send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Applied ${result.affected} document changes` }], affected: result.affected } })
+    return
+  }
   switch (name) {
     case 'document_read':
       send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: documentContent || '(empty document)' }] } })
       break
 
-    case 'document_replace': {
-      const search = args.search as string
-      const replace = args.replace as string
-      const useRegex = args.useRegex as boolean
-      const replaceAll = args.replaceAll as boolean
-      if (useRegex) {
-        const regex = new RegExp(search, replaceAll ? 'g' : '')
-        documentContent = documentContent.replace(regex, replace)
-      } else if (replaceAll) {
-        documentContent = documentContent.split(search).join(replace)
-      } else {
-        documentContent = documentContent.replace(search, replace)
-      }
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Replaced successfully' }] } })
-      break
-    }
-
-    case 'document_insert': {
-      const content = args.content as string
-      const position = args.position as string
-      if (position === 'start') documentContent = content + documentContent
-      else documentContent += content
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Inserted successfully' }] } })
-      break
-    }
-
-    case 'document_insert_after_element': {
-      const searchText = args.searchText as string
-      const content = args.content as string
-      const elementType = (args.elementType as string) || 'paragraph'
-      const regex = new RegExp(`(<(?:${elementType === 'heading' ? 'h[1-6]' : 'p|li'}>.*?<\\/(?:${elementType === 'heading' ? 'h[1-6]' : 'p|li'}>).*?${searchText}.*?(?:<\\/(?:${elementType === 'heading' ? 'h[1-6]' : 'p|li'}>))`,'i')
-      if (regex.test(documentContent)) {
-        documentContent = documentContent.replace(regex, `$&${content}`)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Inserted after "${searchText}"` }] } })
-      } else {
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Element "${searchText}" not found, appending to end` }] } })
-        documentContent += content
-      }
-      break
-    }
-
-    case 'document_insert_multiple_locations': {
-      const insertions = args.insertions as Array<{ position?: string; content: string; afterElement?: string }>
-      let inserted = 0
-      for (const insertion of insertions) {
-        const content = insertion.content
-        if (insertion.afterElement) {
-          const regex = new RegExp(`(<[^>]*>${insertion.afterElement}<\\/[^>]*>)`, 'i')
-          if (regex.test(documentContent)) {
-            documentContent = documentContent.replace(regex, `$1${content}`)
-            inserted++
-          }
-        } else if (insertion.position === 'start') {
-          documentContent = content + documentContent
-          inserted++
-        } else {
-          documentContent += content
-          inserted++
-        }
-      }
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Inserted at ${inserted} locations` }] } })
-      break
-    }
-
     // v0.5.3: Document intelligence tools
     case 'document_search': {
       const query = args.query as string
-      const contextLines = typeof args.contextLines === 'number' ? Math.max(0, args.contextLines as number) : 2
+      const contextLines = typeof args.contextLines === 'number' ? Math.min(20, Math.max(0, Math.floor(args.contextLines))) : 2
       const caseSensitive = args.caseSensitive === true
 
       // Aligned with the in-app agent tool: regex with literal fallback, capped results
-      let regex: RegExp
+      let regex: SafeRegex
       try {
-        regex = new RegExp(query, caseSensitive ? '' : 'i')
+        regex = new SafeRegex(query, caseSensitive ? '' : 'i')
       } catch {
-        regex = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i')
+        regex = new SafeRegex(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? '' : 'i')
       }
 
-      const lines = documentContent.split('\n')
+      const lines = mcpVisibleText(documentContent).split('\n')
       const results: Array<{ line: number; match: string; before: string; after: string }> = []
       const MAX_RESULTS = 20
       for (let i = 0; i < lines.length; i++) {
@@ -405,111 +384,6 @@ function handleToolCall(id: string | number | null, name: string, args: Record<s
       break
     }
 
-    case 'document_find_and_format': {
-      const search = args.search as string
-      const format = args.format as any
-      const occurrence = (args.occurrence as number) || 0
-      let occurrenceCount = 0
-      
-      let formattedText = ''
-      if (format?.bold) formattedText = `<strong>${search}</strong>`
-      else if (format?.italic) formattedText = `<em>${search}</em>`
-      else if (format?.heading) formattedText = `<h${format.heading}>${search}</h${format.heading}>`
-      else formattedText = search
-      
-      if (occurrence === 0) {
-        documentContent = documentContent.split(search).join(formattedText)
-        send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Formatted all occurrences' }] } })
-      } else {
-        const parts = documentContent.split(search)
-        if (occurrence > parts.length) {
-          send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Occurrence ${occurrence} not found` } })
-        } else {
-          documentContent = parts.slice(0, occurrence).join(search) + formattedText + parts.slice(occurrence).join(search)
-          send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `Formatted occurrence ${occurrence}` }] } })
-        }
-      }
-      break
-    }
-
-    case 'document_batch_replace': {
-      const replacements = args.replacements as Array<{ search: string; replace: string }>
-      const useRegex = args.useRegex as boolean
-      let count = 0
-      
-      for (const { search, replace } of replacements) {
-        if (useRegex) {
-          const regex = new RegExp(search, 'g')
-          const matches = documentContent.match(regex)
-          documentContent = documentContent.replace(regex, replace)
-          count += matches ? matches.length : 0
-        } else {
-          const occurrences = (documentContent.match(new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g')) || []).length
-          documentContent = documentContent.split(search).join(replace)
-          count += occurrences
-        }
-      }
-      send({
-        jsonrpc: '2.0', id,
-        result: {
-          content: [{ type: 'text', text: `Batch replaced: ${count} total occurrences` }],
-          replacementsCount: count
-        }
-      })
-      break
-    }
-
-    case 'document_create_list': {
-      const items = args.items as string[]
-      const type = args.type as string
-      const position = args.position as string
-      
-      const listHtml = type === 'bullet'
-        ? `<ul>${items.map(item => `<li>${item}</li>`).join('')}</ul>`
-        : `<ol>${items.map(item => `<li>${item}</li>`).join('')}</ol>`
-      
-      if (position === 'start') {
-        documentContent = listHtml + documentContent
-      } else {
-        documentContent += listHtml
-      }
-      send({
-        jsonrpc: '2.0', id,
-        result: {
-          content: [{ type: 'text', text: `Created ${type} list with ${items.length} items` }],
-          itemCount: items.length,
-          type
-        }
-      })
-      break
-    }
-
-    case 'document_format': {
-      const formatType = args.type as string
-      const selection = args.selection as string | undefined
-      const tags: Record<string, [string, string]> = {
-        bold: ['<strong>', '</strong>'],
-        italic: ['<em>', '</em>'],
-        underline: ['<u>', '</u>'],
-        heading1: ['<h1>', '</h1>'],
-        heading2: ['<h2>', '</h2>'],
-        heading3: ['<h3>', '</h3>']
-      }
-      const [open, close] = tags[formatType] || ['', '']
-      if (open && selection) {
-        documentContent = documentContent.replace(selection, `${open}${selection}${close}`)
-      }
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Formatted successfully' }] } })
-      break
-    }
-
-    case 'document_delete': {
-      const search = args.search as string
-      documentContent = documentContent.split(search).join('')
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'Deleted successfully' }] } })
-      break
-    }
-
     case 'scratchpad_write': {
       const content = args.content as string
       const append = args.append as boolean
@@ -528,7 +402,7 @@ function handleToolCall(id: string | number | null, name: string, args: Record<s
     case 'vcs_diff':
     case 'vcs_branch_list':
     case 'vcs_branch_create':
-      send({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: `${name} requires running within the Agentic Word Electron app. In MCP standalone mode, VCS operations are not available.` }] } })
+      send({ jsonrpc: '2.0', id, result: { isError: true, content: [{ type: 'text', text: 'VCS operations are unavailable in standalone MCP mode.' }] } })
       break
 
     default:
@@ -537,12 +411,32 @@ function handleToolCall(id: string | number | null, name: string, args: Record<s
 }
 
 rl.on('line', (line: string) => {
+  if (line.length > 2 * 1024 * 1024) {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Request exceeds size limit' } })
+    return
+  }
+  let req: JsonRpcRequest
   try {
-    const req = JSON.parse(line.trim())
-    if (req.method) handleRequest(req)
-  } catch { /* ignore malformed input */ }
+    req = JSON.parse(line.trim())
+  } catch {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } })
+    return
+  }
+  if (!req || req.jsonrpc !== '2.0' || typeof req.method !== 'string' ||
+      (req.id !== undefined && req.id !== null && typeof req.id !== 'string' && (typeof req.id !== 'number' || !Number.isFinite(req.id))) ||
+      (req.params !== undefined && (!req.params || typeof req.params !== 'object' || Array.isArray(req.params)))) {
+    send({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid request' } })
+    return
+  }
+  handleRequest(req)
 })
 
 rl.on('close', () => {
   process.exit(0)
+})
+}
+
+void start().catch((error) => {
+  process.stderr.write(`MCP startup failed: ${(error as Error).message}\n`)
+  process.exit(1)
 })

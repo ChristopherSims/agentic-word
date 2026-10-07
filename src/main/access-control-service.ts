@@ -6,6 +6,8 @@
 import { app } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
+import { randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'crypto'
+import { atomicWriteFileSync } from './atomic-file'
 
 type Permission = 'view' | 'edit' | 'admin'
 
@@ -29,6 +31,7 @@ interface SharingLink {
   maxAccesses?: number
   accessCount: number
   password?: string
+  passwordHash?: string
   isPasswordProtected: boolean
   watermarkEnabled: boolean
 }
@@ -157,8 +160,11 @@ export class AccessControlService {
       watermarkEnabled?: boolean
     }
   ): SharingLink {
+    if (options?.maxAccesses !== undefined && (!Number.isSafeInteger(options.maxAccesses) || options.maxAccesses < 1)) throw new Error('Access limit must be a positive integer')
+    if (options?.expiresIn !== undefined && (!Number.isFinite(options.expiresIn) || options.expiresIn <= 0)) throw new Error('Expiration must be positive')
+    const passwordHash = options?.password ? this.hashPassword(options.password) : undefined
     const link: SharingLink = {
-      id: `link_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
+      id: `link_${randomUUID()}`,
       documentId,
       token: this.generateToken(),
       permission,
@@ -167,7 +173,7 @@ export class AccessControlService {
       createdBy,
       maxAccesses: options?.maxAccesses,
       accessCount: 0,
-      password: options?.password,
+      passwordHash,
       isPasswordProtected: !!options?.password,
       watermarkEnabled: options?.watermarkEnabled ?? false,
     }
@@ -180,14 +186,14 @@ export class AccessControlService {
     this.logAccess(documentId, 'system', 'system', 'share', { linkId: link.id })
     this.saveToStorage()
 
-    return link
+    return this.publicLink(link)
   }
 
   /**
    * Get sharing links for document
    */
   getSharingLinks(documentId: string): SharingLink[] {
-    return this.sharingLinks.get(documentId) || []
+    return (this.sharingLinks.get(documentId) || []).map((link) => this.publicLink(link))
   }
 
   /**
@@ -207,10 +213,18 @@ export class AccessControlService {
   /**
    * Validate sharing link (check expiration and max accesses)
    */
-  validateSharingLink(link: SharingLink): {
+  validateSharingLink(candidate: SharingLink, password?: string): {
     isValid: boolean
     reason?: string
   } {
+    const link = (this.sharingLinks.get(candidate.documentId) || []).find((entry) =>
+      entry.id === candidate.id && entry.token === candidate.token)
+    if (!link) return { isValid: false, reason: 'Link is revoked or unknown' }
+    if (link.isPasswordProtected) {
+      const [salt, hash] = (link.passwordHash || '').split(':')
+      if (!password || !salt || !hash || !timingSafeEqual(scryptSync(password, salt, 64), Buffer.from(hash, 'hex')))
+        return { isValid: false, reason: 'Incorrect password' }
+    }
     // Check expiration
     if (link.expiresAt && Date.now() > link.expiresAt) {
       return { isValid: false, reason: 'Link has expired' }
@@ -221,6 +235,8 @@ export class AccessControlService {
       return { isValid: false, reason: 'Link access limit reached' }
     }
 
+    link.accessCount++
+    this.saveToStorage()
     return { isValid: true }
   }
 
@@ -249,7 +265,7 @@ export class AccessControlService {
     const docLogs = this.accessLog.filter((r) => r.documentId === documentId)
     if (docLogs.length > 1000) {
       this.accessLog = this.accessLog.filter(
-        (r) => !docLogs.slice(1000).includes(r)
+        (r) => !docLogs.slice(0, docLogs.length - 1000).includes(r)
       )
     }
 
@@ -356,13 +372,16 @@ export class AccessControlService {
    * Helper: Generate random token for sharing links
    */
   private generateToken(): string {
-    const chars =
-      'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
-    let token = ''
-    for (let i = 0; i < 32; i++) {
-      token += chars.charAt(Math.floor(Math.random() * chars.length))
-    }
-    return token
+    return randomBytes(32).toString('hex')
+  }
+  private hashPassword(password: string): string {
+    if (password.length > 1024) throw new Error('Sharing password is too long')
+    const salt = randomBytes(16).toString('hex')
+    return `${salt}:${scryptSync(password, salt, 64).toString('hex')}`
+  }
+  private publicLink(link: SharingLink): SharingLink {
+    const { password, passwordHash, ...publicFields } = link
+    return publicFields
   }
 
   /**
@@ -374,11 +393,7 @@ export class AccessControlService {
       sharingLinks: Array.from(this.sharingLinks.entries()),
       accessLog: this.accessLog,
     }
-    try {
-      fs.writeFileSync(this.dataFilePath, JSON.stringify(data, null, 2))
-    } catch (error) {
-      console.error('Failed to save access control data:', error)
-    }
+    atomicWriteFileSync(this.dataFilePath, JSON.stringify(data))
   }
 
   /**
@@ -391,6 +406,15 @@ export class AccessControlService {
         this.permissions = new Map(data.permissions || [])
         this.sharingLinks = new Map(data.sharingLinks || [])
         this.accessLog = data.accessLog || []
+        let migrated = false
+        for (const links of Array.from(this.sharingLinks.values())) for (const link of links) {
+          if (link.password) {
+            link.passwordHash = this.hashPassword(link.password)
+            delete link.password
+            migrated = true
+          }
+        }
+        if (migrated) this.saveToStorage()
       }
     } catch (error) {
       console.error('Failed to load access control data:', error)

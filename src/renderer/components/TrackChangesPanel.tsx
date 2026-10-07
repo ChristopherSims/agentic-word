@@ -54,7 +54,7 @@ export const TrackChangesPanel: FC = () => {
               )}
               <Box sx={{ flex: 1, minWidth: 0 }}>
                 <Typography variant="caption" sx={{ fontSize: 12, color: c.type === 'insert' ? 'success.main' : 'error.main', fontWeight: 600 }}>
-                  {c.type === 'insert' ? 'Insert' : 'Delete'}
+                  {c.type === 'insert' ? 'Insert' : c.type === 'format' ? 'Format' : 'Delete'}
                 </Typography>
                 <Typography variant="caption" noWrap sx={{ fontSize: 12, display: "block" }}>
                   {c.text.slice(0, 50)}{c.text.length > 50 ? '...' : ''}

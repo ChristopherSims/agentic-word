@@ -1,4 +1,4 @@
-import React, { useState, useEffect, type FC } from 'react'
+import React, { useState, useEffect, useRef, type FC } from 'react'
 import { Box, Typography, IconButton, Tabs, Tab, TextField, Button, Chip, List, ListItem, ListItemText, ListItemButton, Divider, Select, MenuItem, FormControl, Tooltip, Alert, Switch, FormControlLabel, Checkbox, Dialog, DialogTitle, DialogContent, DialogActions } from '@mui/material'
 import CloseIcon from '@mui/icons-material/Close'
 import SaveIcon from '@mui/icons-material/Save'
@@ -19,24 +19,24 @@ import { BranchProtectionPanel } from './BranchProtectionPanel'
 import { MergeStatusPanel } from './MergeStatusPanel'
 import { DagGraph } from './DagGraph'
 import type {
-  VcsGraphLanesResult, VcsStashEntry, VcsBlameLine, VcsHooks,
+  VcsStashEntry, VcsHooks,
   VcsMergeResult, VcsValidateCommitResult, VcsImportPatchResult, VcsBranchProtection, VcsMergeRequest
 } from '../types'
 import { SidePanel } from './shared/SidePanel'
-import { formatTime, validateInput } from '../utils'
+import { formatTime, validateInput, throwIfIpcError } from '../utils'
+import { captureVcsDocument, assertVcsDocument, applyVcsContent, applyVcsHistorySnapshot } from '../utils/vcs-document-scope'
 
 type VcsView = 'log' | 'commit' | 'branches' | 'graph' | 'merge' | 'diff' | 'tags' | 'stash' | 'blame' | 'rebase' | 'patches' | 'hooks' | 'merge-strategies' | 'branch-protection' | 'merge-requests'
 
 export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const {
-    vcsPanelOpen, vcsPanelView, commits, branches, currentBranch, diffData,
+    vcsPanelOpen, vcsPanelView, commits, branches, currentBranch, diffData, activeTabId,
     diffSideBySide, vcsTags, graphNodes, mergeConflicts, mergeSourceBranch,
     vcsStashList, vcsBlameData, vcsBlameOpen, vcsGraphEdges, vcsHooks,
     vcsRebaseMode, vcsRebaseSelectedIds,
-    setVcsPanelOpen, setVcsPanelView, setCommits, setBranches, setDiffData,
-    setDocumentContent, setCurrentBranch, setDiffSideBySide, setVcsTags,
-    setGraphNodes, setMergeConflicts, setMergeSourceBranch,
-    setVcsStashList, setVcsBlameData, setVcsBlameOpen, setVcsGraphEdges,
+    setVcsPanelOpen, setVcsPanelView, setDiffData,
+    setCurrentBranch, setDiffSideBySide,
+    setMergeConflicts, setMergeSourceBranch, setVcsBlameOpen,
     setVcsHooks, setVcsRebaseMode, setVcsRebaseSelectedIds
   } = useAppStore()
 
@@ -74,52 +74,102 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
     ? commits.filter(c => c.message.startsWith('[Agent]'))
     : commits
 
-  useEffect(() => { if (vcsPanelOpen) refreshData() }, [vcsPanelOpen, vcsPanelView])
+  const refreshSequence = useRef(0)
+  useEffect(() => {
+    useAppStore.setState({
+      commits: [], branches: [], vcsTags: [], diffData: null, graphNodes: [], vcsGraphEdges: [],
+      vcsStashList: [], vcsBlameData: [], mergeConflicts: [], mergeSourceBranch: '',
+      vcsRebaseMode: false, vcsRebaseSelectedIds: [],
+      vcsHooks: { preCommitLint: false, commitMessageTemplate: '', protectedBranches: [], requireCommitMessage: true }
+    })
+    setMergeBranch(''); setTagCommitId(''); setEditCommitId(''); setEditCommitMsg('')
+    setPatchFromId(''); setPatchToId(''); setCompareBranchA(''); setCompareBranchB('')
+    setBranchProtections([]); setMergeRequests([])
+    setThreeWayMergeDiff({ base: '', ours: '', theirs: '', conflicts: [] })
+    setMergeCompareOpen(false); setPatchDialogOpen(false)
+    setHookTemplate(''); setProtectedBranches('')
+  }, [activeTabId])
+  useEffect(() => {
+    if (vcsPanelOpen || embedded) refreshData()
+    return () => { refreshSequence.current++ }
+  }, [vcsPanelOpen, vcsPanelView, activeTabId, embedded])
 
   const refreshData = async () => {
+    const scope = captureVcsDocument()
+    const sequence = ++refreshSequence.current
     try {
-      const log = await window.wordapp?.vcs.log(); if (log) setCommits(log)
-      const branchList = await window.wordapp?.vcs.listBranches(); if (branchList) setBranches(branchList)
-      const branch = await window.wordapp?.vcs.currentBranch(); if (branch) setCurrentBranch(branch)
-      const tags = await window.wordapp?.vcs.listTags(); if (tags) setVcsTags(tags)
-      if (vcsPanelView === 'graph') {
-        const g = await window.wordapp?.vcs.graphLanes()
-        if (g) { const graphResult = g as VcsGraphLanesResult; setGraphNodes(graphResult.nodes ?? []); setVcsGraphEdges(graphResult.edges ?? []) }
-      }
-      if (vcsPanelView === 'stash') {
-        const s = await window.wordapp?.vcs.stashList(); if (s) setVcsStashList(s as VcsStashEntry[])
-      }
-      if (vcsPanelView === 'blame') {
-        const b = await window.wordapp?.vcs.blame(useAppStore.getState().documentContent); if (b) setVcsBlameData(b as VcsBlameLine[])
-      }
-      if (vcsPanelView === 'hooks') {
-        const h = await window.wordapp?.vcs.getHooks(); if (h) setVcsHooks(h as VcsHooks)
-      }
+      const view = vcsPanelView === 'graph' || vcsPanelView === 'stash' || vcsPanelView === 'blame' ? vcsPanelView : 'history'
+      const snapshot = await window.wordapp?.vcs.historySnapshot(view, view === 'blame' ? scope.content : undefined)
+      if (sequence !== refreshSequence.current) return
+      assertVcsDocument(scope, vcsPanelView === 'blame')
+      throwIfIpcError(snapshot)
+      if (!snapshot) throw new Error('History snapshot is unavailable')
+      applyVcsHistorySnapshot(scope, snapshot, view)
+      const { hooks } = snapshot
+      setBranchProtections(snapshot.protections)
+      setMergeRequests(snapshot.mergeRequests)
+      setHookTemplate(hooks.commitMessageTemplate); setProtectedBranches(hooks.protectedBranches.join(', '))
     } catch (err) {
-      useAppStore.getState().addToast('error', `VCS data refresh failed: ${(err as Error).message}`)
+      if (sequence === refreshSequence.current) useAppStore.getState().addToast('error', `VCS data refresh failed: ${(err as Error).message}`)
     }
   }
 
   const handleCommit = async () => {
     if (!validateInput(commitMsg)) return
+    const scope = captureVcsDocument()
+    try {
     // Validate with hooks
     const validation = await window.wordapp?.vcs.validateCommit(commitMsg)
+    assertVcsDocument(scope)
+    throwIfIpcError(validation)
     if (validation && !(validation as VcsValidateCommitResult).valid) {
       useAppStore.getState().addToast('warning', `Commit blocked: ${(validation as VcsValidateCommitResult).errors.join('; ')}`)
       return
     }
-    try {
-      await window.wordapp?.vcs.commit(commitMsg, useAppStore.getState().documentContent)
+      const result = await window.wordapp?.vcs.commit(commitMsg, scope.content)
+      throwIfIpcError(result)
+      assertVcsDocument(scope)
+      if (!result) throw new Error('Commit was not created')
       setCommitMsg(''); refreshData()
       useAppStore.getState().addToast('success', 'Committed')
     } catch (err) { useAppStore.getState().addToast('error', `Commit failed: ${(err as Error).message}`) }
   }
 
   const handleCreateBranch = async () => { if (!validateInput(newBranchName)) return; await window.wordapp?.vcs.createBranch(newBranchName); setNewBranchName(''); refreshData() }
-  const handleDeleteBranch = async (name: string) => { await window.wordapp?.vcs.deleteBranch(name); refreshData() }
-  const handleSwitchBranch = async (name: string) => { await window.wordapp?.vcs.switchBranch(name); setCurrentBranch(name); refreshData() }
-  const handleRevert = async (commitId: string) => { const content = await window.wordapp?.vcs.revert(commitId); if (content) setDocumentContent(content); refreshData() }
-  const handleDiff = async (fromId?: string, toId?: string) => { const data = await window.wordapp?.vcs.diff(fromId, toId); if (data) setDiffData(data) }
+  const handleDeleteBranch = async (name: string) => {
+    try {
+      const result = await window.wordapp?.vcs.deleteBranch(name)
+      throwIfIpcError(result)
+      refreshData()
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
+  const handleSwitchBranch = async (name: string) => {
+    const scope = captureVcsDocument()
+    try {
+      const result = await window.wordapp?.vcs.switchBranch(name)
+      throwIfIpcError(result)
+      assertVcsDocument(scope, false)
+      if (result) { setCurrentBranch(name); refreshData() }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
+  const handleRevert = async (commitId: string) => {
+    const scope = captureVcsDocument()
+    try {
+      const content = await window.wordapp?.vcs.revert(commitId)
+      throwIfIpcError(content)
+      if (typeof content === 'string') applyVcsContent(scope, content)
+      refreshData()
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
+  const handleDiff = async (fromId?: string, toId?: string) => {
+    const scope = captureVcsDocument()
+    try {
+      const data = await window.wordapp?.vcs.diff(fromId, toId)
+      throwIfIpcError(data)
+      assertVcsDocument(scope)
+      if (data) setDiffData(data)
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
   const handleBranchCompare = async () => {
     const a = branches.find(b => b.name === compareBranchA)
     const b = branches.find(br => br.name === compareBranchB)
@@ -130,48 +180,102 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   }
   const handleMerge = async () => {
     if (!mergeBranch) return
+    const scope = captureVcsDocument()
+    try {
     setMergeSourceBranch(mergeBranch)
-    const result = await window.wordapp?.vcs.merge(mergeBranch, useAppStore.getState().documentContent) as VcsMergeResult | undefined
+    const result = await window.wordapp?.vcs.merge(mergeBranch, scope.content) as VcsMergeResult | undefined
+    throwIfIpcError(result)
+    assertVcsDocument(scope)
     if (result) {
-      if (result.success) { setMergeConflicts([]); refreshData(); useAppStore.getState().addToast('success', `Merged ${mergeBranch}`) }
+      if (result.success) {
+        if (result.commit) applyVcsContent(scope, result.commit.content)
+        setMergeConflicts([]); refreshData(); useAppStore.getState().addToast('success', `Merged ${mergeBranch}`)
+      }
       else { setMergeConflicts(result.conflicts ?? []); useAppStore.getState().addToast('warning', `Merge has ${result.conflicts?.length ?? 0} conflicts`) }
     }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
-  const handleCherryPick = async (commitId: string) => { await window.wordapp?.vcs.cherryPick(commitId); refreshData() }
-  const handleCreateTag = async () => { if (!validateInput(newTagName)) return; await window.wordapp?.vcs.createTag(newTagName, tagCommitId || undefined); setNewTagName(''); setTagCommitId(''); refreshData() }
-  const handleDeleteTag = async (name: string) => { await window.wordapp?.vcs.deleteTag(name); refreshData() }
+  const handleCherryPick = async (commitId: string) => {
+    const scope = captureVcsDocument()
+    try {
+    const content = await window.wordapp?.vcs.cherryPick(commitId)
+    throwIfIpcError(content)
+    if (typeof content === 'string') applyVcsContent(scope, content)
+    else useAppStore.getState().addToast('warning', 'Cherry-pick could not apply safely')
+    refreshData()
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
+  const handleCreateTag = async () => {
+    if (!validateInput(newTagName)) return
+    try {
+      const result = await window.wordapp?.vcs.createTag(newTagName, tagCommitId || undefined)
+      throwIfIpcError(result)
+      if (!result) throw new Error('Tag requires an existing commit')
+      setNewTagName(''); setTagCommitId(''); refreshData()
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
+  const handleDeleteTag = async (name: string) => {
+    try {
+      const result = await window.wordapp?.vcs.deleteTag(name)
+      throwIfIpcError(result)
+      if (result) refreshData()
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
+  }
 
   const handleStashPush = async () => {
-    const result = await window.wordapp?.vcs.stashPush(stashMsg || undefined)
-    if (result) { setStashMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Stashed') }
+    try {
+      const result = await window.wordapp?.vcs.stashPush(stashMsg || undefined)
+      throwIfIpcError(result)
+      if (result) { setStashMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Stashed') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleStashPop = async () => {
-    const entry = await window.wordapp?.vcs.stashPop()
-    if (entry) { setDocumentContent((entry as VcsStashEntry).content); refreshData(); useAppStore.getState().addToast('success', 'Stash popped') }
-    else useAppStore.getState().addToast('warning', 'No stash entries')
+    const scope = captureVcsDocument()
+    try {
+      const entry = await window.wordapp?.vcs.stashPop()
+      throwIfIpcError(entry)
+      if (entry) { applyVcsContent(scope, (entry as VcsStashEntry).content); refreshData(); useAppStore.getState().addToast('success', 'Stash popped') }
+      else useAppStore.getState().addToast('warning', 'No stash entries')
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleStashApply = async (id: string) => {
-    const entry = await window.wordapp?.vcs.stashApply(id)
-    if (entry) { setDocumentContent((entry as VcsStashEntry).content); useAppStore.getState().addToast('success', 'Stash applied') }
+    const scope = captureVcsDocument()
+    try {
+      const entry = await window.wordapp?.vcs.stashApply(id)
+      throwIfIpcError(entry)
+      if (entry) { applyVcsContent(scope, (entry as VcsStashEntry).content); useAppStore.getState().addToast('success', 'Stash applied') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleStashDrop = async (id: string) => {
-    await window.wordapp?.vcs.stashDrop(id); refreshData()
-    useAppStore.getState().addToast('success', 'Stash dropped')
+    try {
+      const result = await window.wordapp?.vcs.stashDrop(id)
+      throwIfIpcError(result)
+      if (result) { refreshData(); useAppStore.getState().addToast('success', 'Stash dropped') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
   const handleRebaseSquash = async () => {
     if (vcsRebaseSelectedIds.length < 2) return
-    const result = await window.wordapp?.vcs.rebaseSquash(vcsRebaseSelectedIds, squashMsg || undefined)
-    if (result) { setVcsRebaseMode(false); setVcsRebaseSelectedIds([]); setSquashMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Squashed') }
+    try {
+      const result = await window.wordapp?.vcs.rebaseSquash(vcsRebaseSelectedIds, squashMsg || undefined)
+      throwIfIpcError(result)
+      if (result) { setVcsRebaseMode(false); setVcsRebaseSelectedIds([]); setSquashMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Squashed') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleRebaseReorder = async () => {
-    const result = await window.wordapp?.vcs.rebaseReorder(vcsRebaseSelectedIds)
-    if (result) { setVcsRebaseMode(false); setVcsRebaseSelectedIds([]); refreshData(); useAppStore.getState().addToast('success', 'Reordered') }
+    try {
+      const result = await window.wordapp?.vcs.rebaseReorder(vcsRebaseSelectedIds)
+      throwIfIpcError(result)
+      if (result) { setVcsRebaseMode(false); setVcsRebaseSelectedIds([]); refreshData(); useAppStore.getState().addToast('success', 'Reordered') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleRebaseEdit = async () => {
     if (!editCommitId || !validateInput(editCommitMsg)) return
-    const result = await window.wordapp?.vcs.rebaseEdit(editCommitId, editCommitMsg)
-    if (result) { setEditCommitId(''); setEditCommitMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Commit message edited') }
+    try {
+      const result = await window.wordapp?.vcs.rebaseEdit(editCommitId, editCommitMsg)
+      throwIfIpcError(result)
+      if (result) { setEditCommitId(''); setEditCommitMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Commit message edited') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
   const handleExportPatch = async () => {
@@ -183,26 +287,34 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   }
   const handleImportPatch = async () => {
     if (!validateInput(importPatchText)) return
+    const scope = captureVcsDocument()
+    try {
     const result = await window.wordapp?.vcs.importPatch(importPatchText)
+    throwIfIpcError(result)
     const patchResult = result as VcsImportPatchResult | undefined
     if (patchResult?.success) {
-      if (!patchResult.content) throw new Error('Patch succeeded but returned no content')
-      setDocumentContent(patchResult.content)
+      applyVcsContent(scope, patchResult.content)
       setImportPatchText(''); setPatchDialogOpen(false)
       useAppStore.getState().addToast('success', 'Patch applied')
     } else {
       useAppStore.getState().addToast('error', `Patch failed: ${patchResult?.message || 'unknown error'}`)
     }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
   const handleSaveHooks = async () => {
+    const scope = captureVcsDocument()
+    try {
     const hooks = {
       ...vcsHooks,
       commitMessageTemplate: hookTemplate,
       protectedBranches: protectedBranches.split(',').map((s) => s.trim()).filter(Boolean)
     }
     const result = await window.wordapp?.vcs.setHooks(hooks)
+    throwIfIpcError(result)
+    assertVcsDocument(scope, false)
     if (result) { setVcsHooks(result as VcsHooks); useAppStore.getState().addToast('success', 'Hooks saved') }
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
   if (!vcsPanelOpen && !embedded) return null

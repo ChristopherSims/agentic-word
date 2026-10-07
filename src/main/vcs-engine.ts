@@ -3,6 +3,11 @@ import { existsSync, readFileSync, writeFileSync } from 'fs'
 import { join, dirname } from 'path'
 import { v4 as uuid } from 'uuid'
 import { vcsComputeDiff, vcsMergeContent } from './rust-bridge'
+import { atomicWriteFile } from './atomic-file'
+import { threeWayMerge } from '../shared/three-way-merge'
+import { createHash } from 'crypto'
+import { AsyncLocalStorage } from 'async_hooks'
+import type { VcsHistorySnapshot, VcsSnapshotView } from '../shared/vcs-snapshot'
 import type {
   VcsCommit as Commit,
   VcsBranch as Branch,
@@ -49,21 +54,123 @@ export class VcsEngine {
   private hooks: VcsHooks = {
     preCommitLint: false,
     commitMessageTemplate: '',
-    protectedBranches: ['main'],
+    protectedBranches: [],
     requireCommitMessage: true
   }
   // v0.4.8: Advanced VCS Features
   private branchProtection: Map<string, VcsBranchProtection> = new Map()
   private mergeRequests: Map<string, VcsMergeRequest> = new Map()
   private mergeRequestCounter: number = 0
+  private mutationQueue: Promise<void> = Promise.resolve()
+  private mutationContext = new AsyncLocalStorage<{ active: boolean }>()
+  private readEpoch = uuid()
+  private publishedRevision = 0
+  private pendingReadState?: ReturnType<VcsEngine['readStateReferences']>
 
-  constructor(docFilePath?: string) {
+  private readStateReferences() {
+    return {
+      commits: this.commits, branches: this.branches, tags: this.tags, stash: this.stash,
+      currentBranchName: this.currentBranchName, hooks: this.hooks,
+      branchProtection: this.branchProtection, mergeRequests: this.mergeRequests,
+      mergeRequestCounter: this.mergeRequestCounter
+    }
+  }
+
+  /** Synchronous readers see the last completed transaction, never tentative metadata. */
+  private readCommitted<T>(operation: () => T): T {
+    if (this.mutationContext.getStore()?.active) return operation()
+    const live = this.readStateReferences()
+    try {
+      if (this.pendingReadState) Object.assign(this, this.pendingReadState)
+      return structuredClone(operation())
+    } finally {
+      Object.assign(this, live)
+    }
+  }
+
+  private mutate<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.mutationContext.getStore()?.active) return operation()
+    const result = this.mutationQueue.then(async () => {
+      // Copy mutable metadata, but retain immutable content strings without cloning the entire history.
+      const snapshot = {
+        commits: new Map(Array.from(this.commits, ([id, commit]) => [id, { ...commit, parents: [...commit.parents], tags: [...commit.tags] }])),
+        branches: new Map(Array.from(this.branches, ([name, branch]) => [name, { ...branch }])),
+        tags: new Map(Array.from(this.tags, ([name, tag]) => [name, { ...tag }])),
+        stash: this.stash.map((entry) => ({ ...entry })),
+        currentBranchName: this.currentBranchName,
+        hooks: structuredClone(this.hooks),
+        branchProtection: structuredClone(this.branchProtection),
+        mergeRequests: structuredClone(this.mergeRequests),
+        mergeRequestCounter: this.mergeRequestCounter
+      }
+      this.pendingReadState = snapshot
+      const context = { active: true }
+      try {
+        const result = structuredClone(await this.mutationContext.run(context, operation))
+        this.publishedRevision++
+        return result
+      } catch (error) {
+        Object.assign(this, snapshot)
+        throw error
+      } finally {
+        context.active = false
+        this.pendingReadState = undefined
+      }
+    })
+    this.mutationQueue = result.then(() => {}, () => {})
+    return result
+  }
+
+  constructor(docFilePath?: string, storePath?: string) {
+    if (storePath) {
+      this.storePath = storePath
+    } else
     if (docFilePath) {
       this.storePath = join(dirname(docFilePath), '.lexicon-vcs')
     } else {
       this.storePath = join(process.cwd(), '.lexicon-vcs')
     }
-    this.branches.set('main', { name: 'main', head: '', protected: true })
+    this.branches.set('main', { name: 'main', head: '', protected: false })
+    // All state-changing public methods share the same transaction queue.
+    // Nested operations (such as cherry-pick -> commit) reuse their active transaction.
+    const mutations = [
+      'createBranch', 'switchBranch', 'deleteBranch', 'createTag', 'deleteTag', 'merge',
+      'cherryPick', 'stashPush', 'stashPop', 'stashDrop', 'rebaseSquash', 'rebaseReorder',
+      'rebaseEdit', 'setHooks', 'setBranchProtection', 'removeBranchProtection',
+      'createMergeRequest', 'approveMergeRequest', 'rejectMergeRequest', 'closeMergeRequest',
+      'mergeWithStrategy'
+    ] as const
+    for (const name of mutations) {
+      const operation = this[name].bind(this) as (...args: never[]) => Promise<unknown>
+      Object.defineProperty(this, name, {
+        configurable: true,
+        writable: true,
+        value: async (...args: never[]) => {
+          const captured = structuredClone(args)
+          const branchName = this.currentBranch()
+          const branchBound = ['createBranch', 'createTag', 'merge', 'cherryPick', 'stashPush',
+            'rebaseSquash', 'rebaseReorder', 'rebaseEdit', 'mergeWithStrategy'].includes(name)
+          return this.mutate(() => {
+            if (branchBound && this.currentBranchName !== branchName) throw new Error('VCS branch changed while operation was pending')
+            return operation(...captured)
+          })
+        }
+      })
+    }
+    const reads = [
+      'log', 'getCommit', 'listBranches', 'currentBranch', 'listTags', 'revert', 'diff',
+      'stashList', 'blame', 'getHooks', 'validateCommit', 'graphWithLanes',
+      'getBranchProtection', 'listBranchProtections', 'getMergeRequest', 'listMergeRequests',
+      'getThreeWayMergeDiff'
+    ] as const
+    for (const name of reads) {
+      const operation = this[name].bind(this) as (...args: never[]) => unknown
+      Object.defineProperty(this, name, {
+        configurable: true,
+        writable: true,
+        value: (...args: never[]) => this.readCommitted(() => operation(...args))
+      })
+    }
   }
 
   setDocPath(docFilePath: string): void {
@@ -76,22 +183,55 @@ export class VcsEngine {
     }
     await this.load()
   }
+  initSync(): void {
+    const filePath = join(this.storePath, 'vcs.json')
+    if (existsSync(filePath)) this.loadData(JSON.parse(readFileSync(filePath, 'utf8')))
+  }
 
   async commit(message: string, content: string): Promise<Commit> {
-    const branch = this.branches.get(this.currentBranchName)!
+    const branchName = this.currentBranch()
+    return this.mutate(() => this.commitNow(message, content, branchName))
+  }
+  historySnapshot(view: VcsSnapshotView = 'history', content = ''): VcsHistorySnapshot {
+    if (!['history', 'graph', 'stash', 'blame'].includes(view)) throw new Error('Invalid VCS snapshot view')
+    if (typeof content !== 'string' || content.length > 2 * 1024 * 1024) {
+      throw new Error('VCS snapshot requires string content within 2 MiB')
+    }
+    return this.readCommitted(() => ({
+      revision: `${this.readEpoch}:${this.publishedRevision}`,
+      commits: this.log(), branches: this.listBranches(), currentBranch: this.currentBranch(),
+      tags: this.listTags(), hooks: this.getHooks(),
+      protections: this.listBranchProtections(), mergeRequests: this.listMergeRequests(),
+      ...(view === 'graph' ? { graph: this.graphWithLanes() } : {}),
+      ...(view === 'stash' ? { stash: this.stashList() } : {}),
+      ...(view === 'blame' ? { blame: this.blame(content) } : {})
+    }))
+  }
+  private async commitNow(message: string, content: string, branchName: string): Promise<Commit> {
+    const validation = this.validateCommit(message, branchName)
+    if (!validation.valid) throw new Error(validation.errors.join('; '))
+    const branch = this.branches.get(branchName)
+    if (!branch) throw new Error('Commit branch no longer exists')
+    const previousHead = branch.head
     const commit: Commit = {
-      id: uuid().slice(0, 8),
+      id: uuid(),
       message,
       content,
       timestamp: Date.now(),
       parents: branch.head ? [branch.head] : [],
-      branch: this.currentBranchName,
+      branch: branchName,
       tags: []
     }
 
     this.commits.set(commit.id, commit)
     branch.head = commit.id
-    await this.persist()
+    try {
+      await this.persist()
+    } catch (error) {
+      this.commits.delete(commit.id)
+      if (branch.head === commit.id) branch.head = previousHead
+      throw error
+    }
     return commit
   }
 
@@ -125,6 +265,7 @@ export class VcsEngine {
   }
 
   async createBranch(name: string): Promise<Branch> {
+    if (!name || name.length > 200 || this.branches.has(name)) throw new Error('Branch name is empty, too long, or already exists')
     const current = this.branches.get(this.currentBranchName)!
     const branch: Branch = { name, head: current.head }
     this.branches.set(name, branch)
@@ -153,12 +294,18 @@ export class VcsEngine {
 
   async deleteBranch(name: string): Promise<boolean> {
     if (name === 'main' || name === this.currentBranchName) return false
+    if (this.hooks.protectedBranches.includes(name) ||
+        (this.branches.get(name)?.protected && !this.branchProtection.has(name)) ||
+        (this.branchProtection.has(name) && !this.branchProtection.get(name)?.allowDeletion)) {
+      throw new Error(`Branch '${name}' is protected against deletion`)
+    }
     const deleted = this.branches.delete(name)
     if (deleted) await this.persist()
     return deleted
   }
 
   async createTag(name: string, commitId?: string): Promise<Tag | null> {
+    if (!name || name.length > 200 || this.tags.has(name)) throw new Error('Tag name is empty, too long, or already exists')
     const cId = commitId || this.branches.get(this.currentBranchName)?.head
     if (!cId || !this.commits.has(cId)) return null
 
@@ -189,6 +336,7 @@ export class VcsEngine {
   }
 
   async merge(sourceBranch: string, content: string, message?: string): Promise<MergeResult> {
+    this.assertMergePolicy(sourceBranch)
     const source = this.branches.get(sourceBranch)
     const target = this.branches.get(this.currentBranchName)
 
@@ -208,7 +356,8 @@ export class VcsEngine {
     const targetContent = target.head ? this.commits.get(target.head)?.content || '' : ''
     const sourceContent = source.head ? this.commits.get(source.head)?.content || '' : ''
 
-    const conflicts = this.detectConflicts(ancestorContent, targetContent, sourceContent)
+    const merged = threeWayMerge(ancestorContent, content, sourceContent)
+    const conflicts = merged.conflicts
 
     if (conflicts.length > 0) {
       return { success: false, conflicts }
@@ -216,9 +365,9 @@ export class VcsEngine {
 
     // No conflicts — create merge commit
     const mergeCommit: Commit = {
-      id: uuid().slice(0, 8),
+      id: uuid(),
       message: message || `Merge '${sourceBranch}' into '${this.currentBranchName}'`,
-      content,
+      content: merged.content,
       timestamp: Date.now(),
       parents: [target.head, source.head].filter(Boolean),
       branch: this.currentBranchName,
@@ -239,27 +388,12 @@ export class VcsEngine {
     const branch = this.branches.get(this.currentBranchName)!
     const currentContent = branch.head ? this.commits.get(branch.head)?.content || '' : ''
 
-    // Apply the source commit's content on top of current
-    // Simple approach: just use source content (user may need to resolve manually)
-    const conflicts = currentContent !== source.content && branch.head !== source.parents[0]
-      ? [] // we skip automatic conflict detection for cherry-pick — content is applied directly
-      : []
-
-    const picked: Commit = {
-      id: uuid().slice(0, 8),
-      message: `(cherry-pick ${source.id}) ${source.message}`,
-      content: source.content,
-      timestamp: Date.now(),
-      parents: [branch.head].filter(Boolean),
-      branch: this.currentBranchName,
-      tags: []
-    }
-
-    this.commits.set(picked.id, picked)
-    branch.head = picked.id
-    await this.persist()
-
-    return { success: true, commit: picked, conflicts }
+    const base = source.parents[0] ? this.commits.get(source.parents[0])?.content : ''
+    if (base === undefined) throw new Error('Cherry-pick ancestor is unavailable')
+    const merged = threeWayMerge(base, currentContent, source.content)
+    if (merged.conflicts.length) return { success: false, conflicts: merged.conflicts }
+    const picked = await this.commit(`(cherry-pick ${source.id}) ${source.message}`, merged.content)
+    return { success: true, commit: picked, conflicts: [] }
   }
 
   revert(commitId: string): string | null {
@@ -313,30 +447,7 @@ export class VcsEngine {
   // Line-by-line three-way merge conflict detection:
   // if both ours and theirs differ from base, and from each other, it's a conflict.
   private detectConflicts(base: string, ours: string, theirs: string): MergeConflict[] {
-    const baseLines = base.split('\n')
-    const oursLines = ours.split('\n')
-    const theirsLines = theirs.split('\n')
-
-    const conflicts: MergeConflict[] = []
-    const maxLen = Math.max(baseLines.length, oursLines.length, theirsLines.length)
-
-    for (let i = 0; i < maxLen; i++) {
-      const b = baseLines[i] ?? ''
-      const o = oursLines[i] ?? ''
-      const t = theirsLines[i] ?? ''
-
-      // Both modified same line differently from base
-      if (o !== b && t !== b && o !== t) {
-        conflicts.push({
-          path: `line ${i + 1}`,
-          ours: o,
-          theirs: t,
-          base: b
-        })
-      }
-    }
-
-    return conflicts
+    return threeWayMerge(base, ours, theirs).conflicts
   }
 
   private computeDiff(from: string, to: string): DiffLine[] {
@@ -377,7 +488,7 @@ export class VcsEngine {
     if (!branch?.head) return null
     const content = this.commits.get(branch.head)?.content || ''
     const entry: StashEntry = {
-      id: uuid().slice(0, 8),
+      id: uuid(),
       content,
       branch: this.currentBranchName,
       message: message || `WIP on ${this.currentBranchName}`,
@@ -396,8 +507,7 @@ export class VcsEngine {
   }
 
   async stashApply(id: string): Promise<StashEntry | null> {
-    const entry = this.stash.find((s) => s.id === id)
-    return entry || null
+    return this.readCommitted(() => this.stash.find((s) => s.id === id) || null)
   }
 
   async stashDrop(id: string): Promise<boolean> {
@@ -413,22 +523,17 @@ export class VcsEngine {
   }
 
   async rebaseSquash(commitIds: string[], message?: string): Promise<Commit | null> {
-    // Squash the given commits (in order, oldest first) into a single commit
     if (commitIds.length < 2) return null
-
-    const firstCommit = this.commits.get(commitIds[0])
-    if (!firstCommit) return null
-
-    // Use the last commit's content (all changes accumulated)
-    const lastCommit = this.commits.get(commitIds[commitIds.length - 1])
-    if (!lastCommit) return null
-
+    const tail = this.historyTail(commitIds)
+    const firstCommit = tail[0]
+    const lastCommit = tail[tail.length - 1]
     const branch = this.branches.get(this.currentBranchName)!
-
-    // Create a new squashed commit with first commit's parent
+    const squashMessage = message || `Squash: ${firstCommit.message} (+${commitIds.length - 1} more)`
+    const validation = this.validateCommit(squashMessage)
+    if (!validation.valid) throw new Error(validation.errors.join('; '))
     const squashed: Commit = {
-      id: uuid().slice(0, 8),
-      message: message || `Squash: ${firstCommit.message} (+${commitIds.length - 1} more)`,
+      id: uuid(),
+      message: squashMessage,
       content: lastCommit.content,
       timestamp: Date.now(),
       parents: firstCommit.parents,
@@ -437,45 +542,90 @@ export class VcsEngine {
       author: lastCommit.author
     }
 
-    // Remove old commits from the chain and add the squashed one
-    for (const cid of commitIds) {
-      this.commits.delete(cid)
-    }
-    this.commits.set(squashed.id, squashed)
-    branch.head = squashed.id
-    await this.persist()
+    await this.publishHistory(branch, [squashed])
     return squashed
   }
 
   async rebaseReorder(commitIds: string[]): Promise<boolean> {
-    // Reorder commits by rewriting the chain with new parent links
-    // commitIds is the new order (oldest first)
     if (commitIds.length === 0) return false
-
+    const tail = this.historyTail(commitIds)
     const branch = this.branches.get(this.currentBranchName)!
-    const firstCommit = this.commits.get(commitIds[0])
-    if (!firstCommit) return false
-
-    // Rewrite parent links to match new order
-    let previousParent = firstCommit.parents[0] ?? ''
+    let previousParent = tail[0].parents[0] || ''
+    let content = previousParent ? this.commits.get(previousParent)?.content || '' : ''
+    const rewritten: Commit[] = []
     for (const cid of commitIds) {
-      const commit = this.commits.get(cid)
-      if (!commit) return false
-      commit.parents = previousParent ? [previousParent] : []
-      previousParent = cid
+      const source = this.commits.get(cid)!
+      const base = source.parents[0] ? this.commits.get(source.parents[0])?.content : ''
+      if (base === undefined) throw new Error('Reorder ancestor is unavailable')
+      const merged = threeWayMerge(base, content, source.content)
+      if (merged.conflicts.length) throw new Error('Reorder creates conflicting document changes')
+      content = merged.content
+      const commit = { ...source, id: uuid(), content, parents: previousParent ? [previousParent] : [], tags: [] }
+      rewritten.push(commit)
+      previousParent = commit.id
     }
-
-    branch.head = commitIds[commitIds.length - 1]
-    await this.persist()
+    if (content !== tail[tail.length - 1].content) throw new Error('Reorder would change the current document')
+    await this.publishHistory(branch, rewritten)
     return true
   }
 
   async rebaseEdit(commitId: string, newMessage: string): Promise<boolean> {
     const commit = this.commits.get(commitId)
     if (!commit) return false
-    commit.message = newMessage
-    await this.persist()
+    const ids: string[] = []
+    let id = this.branches.get(this.currentBranchName)?.head || ''
+    while (id) {
+      ids.push(id)
+      if (id === commitId) break
+      const ancestor = this.commits.get(id)
+      if (!ancestor || ancestor.parents.length > 1) throw new Error('Cannot edit across merge history')
+      id = ancestor.parents[0] || ''
+      if (ids.length > 10000) throw new Error('History rewrite is too large')
+    }
+    if (ids[ids.length - 1] !== commitId) throw new Error('Commit is not on the current branch')
+    const tail = this.historyTail(ids)
+    const validation = this.validateCommit(newMessage)
+    if (!validation.valid) throw new Error(validation.errors.join('; '))
+    let parent = tail[0].parents[0] || ''
+    const rewritten = tail.map((source) => {
+      const next = { ...source, id: uuid(), message: source.id === commitId ? newMessage : source.message,
+        parents: parent ? [parent] : [], tags: [] }
+      parent = next.id
+      return next
+    })
+    await this.publishHistory(this.branches.get(this.currentBranchName)!, rewritten)
     return true
+  }
+
+  private historyTail(ids: string[]): Commit[] {
+    const protection = this.branchProtection.get(this.currentBranchName)
+    if (this.hooks.protectedBranches.includes(this.currentBranchName) ||
+        (this.branches.get(this.currentBranchName)?.protected && !protection) ||
+        (protection && !protection.allowForcePush)) throw new Error('Branch is protected against history rewrites')
+    if (!ids.length || ids.length > 10000 || new Set(ids).size !== ids.length) throw new Error('Invalid history selection')
+    const selected = new Set(ids)
+    const tail: Commit[] = []
+    let id = this.branches.get(this.currentBranchName)?.head || ''
+    while (selected.has(id)) {
+      const commit = this.commits.get(id)
+      if (!commit || commit.parents.length > 1) throw new Error('Only contiguous linear branch tails can be rewritten')
+      tail.unshift(commit)
+      id = commit.parents[0] || ''
+      if (tail.length > ids.length) throw new Error('Cyclic history')
+    }
+    if (tail.length !== ids.length) throw new Error('Selection must be a contiguous tail of the current branch')
+    return tail
+  }
+  private async publishHistory(branch: Branch, commits: Commit[]): Promise<void> {
+    const previousHead = branch.head
+    for (const commit of commits) this.commits.set(commit.id, commit)
+    branch.head = commits[commits.length - 1].id
+    try { await this.persist() } catch (error) {
+      if (branch.head === commits[commits.length - 1].id) branch.head = previousHead
+      for (const commit of commits) this.commits.delete(commit.id)
+      throw error
+    }
+    // Original commits remain available to other branches, tags and merge parents.
   }
 
   // Walk commits newest-first; the first commit that matches a line wins.
@@ -513,6 +663,9 @@ export class VcsEngine {
   }
 
   async exportPatch(fromId?: string, toId?: string): Promise<string> {
+    return this.readCommitted(() => this.exportPatchSnapshot(fromId, toId))
+  }
+  private exportPatchSnapshot(fromId?: string, toId?: string): string {
     const branch = this.branches.get(this.currentBranchName)!
     const toCommitId = toId || branch.head
     const fromCommitId = fromId || (toCommitId ? this.commits.get(toCommitId)?.parents[0] || '' : '')
@@ -538,8 +691,8 @@ export class VcsEngine {
       const f = fromLines[i] || ''
       const t = toLines[i] || ''
       if (f !== t) {
-        if (f && !fromLines[i] === undefined) patch += `-${f}\n`
-        if (t !== undefined) patch += `+${t}\n`
+        if (fromLines[i] !== undefined) patch += `-${f}\n`
+        if (toLines[i] !== undefined) patch += `+${t}\n`
       }
     }
 
@@ -549,11 +702,14 @@ export class VcsEngine {
 
   async exportPatchFile(filePath: string, fromId?: string, toId?: string): Promise<{ success: boolean }> {
     const patch = await this.exportPatch(fromId, toId)
-    await writeFile(filePath, patch, 'utf-8')
+    await atomicWriteFile(filePath, patch)
     return { success: true }
   }
 
   async importPatch(patchContent: string): Promise<{ success: boolean; message?: string; content?: string }> {
+    return this.readCommitted(() => this.importPatchSnapshot(patchContent))
+  }
+  private importPatchSnapshot(patchContent: string): { success: boolean; message?: string; content?: string } {
     // Simple patch parser: extract + lines, apply them
     try {
       const lines = patchContent.split('\n')
@@ -608,7 +764,7 @@ export class VcsEngine {
     return { ...this.hooks }
   }
 
-  validateCommit(message: string): { valid: boolean; errors: string[] } {
+  validateCommit(message: string, branchName = this.currentBranchName): { valid: boolean; errors: string[] } {
     const errors: string[] = []
     if (this.hooks.requireCommitMessage && !message.trim()) {
       errors.push('Commit message is required')
@@ -620,8 +776,15 @@ export class VcsEngine {
         // Just a warning, not blocking
       }
     }
-    if (this.hooks.protectedBranches.includes(this.currentBranchName)) {
-      errors.push(`Branch '${this.currentBranchName}' is protected. Direct commits are restricted.`)
+    if (this.hooks.protectedBranches.includes(branchName)) {
+      errors.push(`Branch '${branchName}' is protected. Direct commits are restricted.`)
+    }
+    const protection = this.branchProtection.get(branchName)
+    if (this.branches.get(branchName)?.protected && !protection) {
+      errors.push(`Branch '${branchName}' has legacy protection; configure an explicit review policy before changing it`)
+    }
+    if (protection?.requireCodeReview || protection?.requireStatusChecks) {
+      errors.push(`Branch '${branchName}' requires the merge-review workflow`)
     }
     return { valid: errors.length === 0, errors }
   }
@@ -787,7 +950,7 @@ export class VcsEngine {
       existingReview.submittedAt = Date.now()
     } else {
       mr.reviews.push({
-        id: uuid().slice(0, 8),
+        id: uuid(),
         reviewer,
         status: 'approved',
         submittedAt: Date.now()
@@ -813,7 +976,7 @@ export class VcsEngine {
       existingReview.submittedAt = Date.now()
     } else {
       mr.reviews.push({
-        id: uuid().slice(0, 8),
+        id: uuid(),
         reviewer,
         status: 'requested-changes',
         comment,
@@ -839,6 +1002,7 @@ export class VcsEngine {
 
   // v0.4.8: Advanced Merge Strategies
   async mergeWithStrategy(sourceBranch: string, content: string, options?: VcsMergeOptions): Promise<MergeResult> {
+    this.assertMergePolicy(sourceBranch)
     const strategy = options?.strategy || 'recursive'
     const source = this.branches.get(sourceBranch)
     const target = this.branches.get(this.currentBranchName)
@@ -850,7 +1014,7 @@ export class VcsEngine {
     // Check branch protection rules
     const protection = this.branchProtection.get(this.currentBranchName)
     if (protection && protection.requiredReviewCount && protection.requiredReviewCount > 0) {
-      const openMRs = this.listMergeRequests('open').filter(mr =>
+      const openMRs = this.listMergeRequests().filter(mr =>
         mr.sourceBranch === sourceBranch && mr.targetBranch === this.currentBranchName
       )
       
@@ -877,25 +1041,28 @@ export class VcsEngine {
     let conflicts: MergeConflict[] = []
 
     if (strategy === 'ours') {
-      mergedContent = targetContent
+      mergedContent = content
     } else if (strategy === 'theirs') {
       mergedContent = sourceContent
     } else if (strategy === 'recursive') {
       // Default three-way merge
-      conflicts = this.detectConflicts(ancestorContent, targetContent, sourceContent)
-      if (conflicts.length > 0 && !options?.squash) {
+      const merged = threeWayMerge(ancestorContent, content, sourceContent)
+      conflicts = merged.conflicts
+      if (conflicts.length > 0) {
         return { success: false, conflicts }
       }
-      mergedContent = content
+      mergedContent = merged.content
     } else if (strategy === 'resolve') {
       // Try to auto-resolve conflicts
       conflicts = this.detectConflicts(ancestorContent, targetContent, sourceContent)
-      mergedContent = this.autoResolveConflicts(conflicts, ancestorContent, targetContent, sourceContent)
+      const merged = threeWayMerge(ancestorContent, content, sourceContent)
+      if (merged.conflicts.length) return { success: false, conflicts: merged.conflicts }
+      mergedContent = merged.content
     }
 
     // Create merge commit
     const mergeCommit: Commit = {
-      id: uuid().slice(0, 8),
+      id: uuid(),
       message: options?.squash 
         ? `Squash merge '${sourceBranch}' into '${this.currentBranchName}'`
         : `Merge '${sourceBranch}' into '${this.currentBranchName}'`,
@@ -965,18 +1132,63 @@ export class VcsEngine {
     }
   }
 
+  private writeQueue: Promise<void> = Promise.resolve()
+  private assertMergePolicy(sourceBranch: string): void {
+    const protection = this.branchProtection.get(this.currentBranchName)
+    const protectedByHook = this.hooks.protectedBranches.includes(this.currentBranchName) ||
+      (!!this.branches.get(this.currentBranchName)?.protected && !protection)
+    if (!protectedByHook && !protection?.requireCodeReview && !protection?.requireStatusChecks) return
+    const request = this.listMergeRequests().find((mr) =>
+      mr.sourceBranch === sourceBranch && mr.targetBranch === this.currentBranchName && mr.status === 'approved')
+    if (!request) throw new Error('Merge requires an approved merge request')
+    const approvals = new Set(request.reviews.filter((review) => review.status === 'approved').map((review) => review.reviewer))
+    if ((protectedByHook || protection?.requireCodeReview) &&
+        approvals.size < (protection?.requiredReviewCount || 1)) throw new Error('Merge requires additional independent approvals')
+    if (protection?.requireStatusChecks) {
+      const required = protection.requiredStatusChecks || request.checks.map((check) => check.name)
+      if (!required.length || required.some((name) => !request.checks.some((check) => check.name === name && check.status === 'success')))
+        throw new Error('Merge requires passing status checks')
+    }
+  }
+  private contentHashes = new Map<string, { content: string; hash: string }>()
+  private persistedBlobs = new Set<string>()
   private async persist(): Promise<void> {
+    const blobs = new Map<string, string>()
+    const commits = Array.from(this.commits.entries()).map(([id, commit]) => {
+      let cached = this.contentHashes.get(id)
+      if (!cached || cached.content !== commit.content) {
+        cached = { content: commit.content, hash: createHash('sha256').update(commit.content).digest('hex') }
+        this.contentHashes.set(id, cached)
+      }
+      blobs.set(cached.hash, commit.content)
+      const { content, ...metadata } = commit
+      return [id, { ...metadata, contentHash: cached.hash }]
+    })
     const data = {
-      schemaVersion: 2,
-      commits: Array.from(this.commits.entries()),
+      schemaVersion: 3,
+      commits,
       branches: Array.from(this.branches.entries()),
       tags: Array.from(this.tags.entries()),
       currentBranch: this.currentBranchName,
       stash: this.stash,
-      hooks: this.hooks
+      hooks: this.hooks,
+      branchProtection: Array.from(this.branchProtection.entries()),
+      mergeRequests: Array.from(this.mergeRequests.entries()),
+      mergeRequestCounter: this.mergeRequestCounter
     }
-    await mkdir(this.storePath, { recursive: true })
-    await writeFile(join(this.storePath, 'vcs.json'), JSON.stringify(data, null, 2), 'utf-8')
+    const serialized = JSON.stringify(data)
+    const destination = join(this.storePath, 'vcs.json')
+    const write = this.writeQueue.catch(() => {}).then(async () => {
+      for (const [hash, content] of Array.from(blobs)) {
+        if (this.persistedBlobs.has(hash)) continue
+        const path = join(dirname(destination), 'content', `${hash}.html`)
+        if (!existsSync(path)) await atomicWriteFile(path, content)
+        this.persistedBlobs.add(hash)
+      }
+      await atomicWriteFile(destination, serialized)
+    })
+    this.writeQueue = write
+    await write
   }
 
   private async load(): Promise<void> {
@@ -984,17 +1196,34 @@ export class VcsEngine {
     if (!existsSync(filePath)) return
 
     const raw = await readFile(filePath, 'utf-8')
-    const data = JSON.parse(raw) as { commits?: unknown; branches?: unknown; tags?: unknown; currentBranch?: string; stash?: unknown; hooks?: unknown; schemaVersion?: number }
+    this.loadData(JSON.parse(raw))
+  }
+
+  private loadData(data: { commits?: unknown; branches?: unknown; tags?: unknown; currentBranch?: string; stash?: unknown; hooks?: unknown; schemaVersion?: number; branchProtection?: Array<[string, VcsBranchProtection]>; mergeRequests?: Array<[string, VcsMergeRequest]>; mergeRequestCounter?: number }): void {
 
     this.commits = new Map((data.commits as Array<[string, Commit]>) || [])
+    for (const [id, commit] of Array.from(this.commits)) {
+      const hash = (commit as Commit & { contentHash?: string }).contentHash
+      if (hash) {
+        if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error('Invalid VCS content hash')
+        const content = readFileSync(join(this.storePath, 'content', `${hash}.html`), 'utf8')
+        if (createHash('sha256').update(content).digest('hex') !== hash) throw new Error('VCS content checksum mismatch')
+        commit.content = content
+        this.contentHashes.set(id, { content, hash })
+        this.persistedBlobs.add(hash)
+      }
+    }
     this.branches = new Map((data.branches as Array<[string, Branch]>) || [])
     this.tags = new Map((data.tags as Array<[string, Tag]>) || [])
     this.currentBranchName = data.currentBranch || 'main'
     this.stash = (data.stash as StashEntry[] | undefined) || []
+    this.branchProtection = new Map(data.branchProtection || [])
+    this.mergeRequests = new Map(data.mergeRequests || [])
+    this.mergeRequestCounter = data.mergeRequestCounter || 0
     this.hooks = (data.hooks as VcsHooks | undefined) || {
       preCommitLint: false,
       commitMessageTemplate: '',
-      protectedBranches: ['main'],
+      protectedBranches: [],
       requireCommitMessage: true
     }
 
@@ -1016,7 +1245,7 @@ export class VcsEngine {
         }
       }
       data.schemaVersion = VCS_SCHEMA_VERSION
-      this.persist()
+      void this.persist().catch((error) => console.error('VCS migration persistence failed:', error))
     }
   }
 }

@@ -49,6 +49,7 @@ export type AgentConfig = z.infer<typeof AgentConfigSchema>
 // ─── Backup Versions ─────────────────────────────────────────
 
 export const BackupVersionSchema = z.object({
+  documentId: z.string().optional(),
   id: z.string(),
   timestamp: z.number(),
   documentTitle: z.string(),

@@ -30,6 +30,7 @@ import {
   SavedSearch as SavedSearchIcon
 } from '@mui/icons-material'
 import { useAppStore } from '../store/app-store'
+import { SafeRegex } from '../../shared/safe-regex'
 import { fuzzyScore, searchContent, highlightMatches, updateSearchHistory, getContextPreview } from '../utils/search-utils'
 
 export const GlobalSearchPanel: React.FC<{ open: boolean; onClose: () => void }> = ({ open, onClose }) => {
@@ -76,10 +77,14 @@ export const GlobalSearchPanel: React.FC<{ open: boolean; onClose: () => void }>
 
       if (useRegex) {
         try {
-          const regex = new RegExp(globalSearchQuery, caseSensitive ? 'g' : 'gi')
+          const regex = new SafeRegex(globalSearchQuery, caseSensitive ? 'g' : 'gi')
           let match
 
           while ((match = regex.exec(content)) !== null) {
+            if (!match[0].length) {
+              regex.lastIndex++
+              continue
+            }
             results.push({
               id: `${title}-${match.index}`,
               documentId: doc.id || 'current',
@@ -89,6 +94,7 @@ export const GlobalSearchPanel: React.FC<{ open: boolean; onClose: () => void }>
               timestamp: Date.now(),
               lineNumber: content.substring(0, match.index).split('\n').length
             })
+            if (results.length >= 10000) break
           }
         } catch {
           // Invalid regex

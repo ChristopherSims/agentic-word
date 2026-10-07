@@ -26,6 +26,7 @@ export type ProviderRequestKind =
 
 export interface GatewayRequest {
   endpoint: string
+  protocol?: 'anthropic' | 'gemini'
   /** structured payload; serialized here */
   payload?: unknown
   /** already-serialized body (takes precedence over `payload`) */
@@ -39,7 +40,9 @@ export interface GatewayRequest {
 
 export interface RequestGatewayDeps {
   /** boundary 7: is a dispatch to a remote provider currently permitted? */
-  remoteAllowed(): boolean
+  remoteAllowed(endpoint?: string): boolean
+  prepare?: (request: GatewayRequest) => GatewayRequest
+  normalize?: (response: Response, request: GatewayRequest) => Promise<Response>
   /** optional observer for accounting/diagnostics (never prompt text) */
   onDispatch?: (info: { kind: ProviderRequestKind; bytes: number }) => void
 }
@@ -69,18 +72,21 @@ export class RequestGateway {
    * request exceeds its cap.
    */
   async post(req: GatewayRequest): Promise<Response> {
-    if (!this.deps.remoteAllowed()) throw new ProviderConsentError()
+    req = this.deps.prepare?.(req) ?? req
+    if (!this.deps.remoteAllowed(req.endpoint)) throw new ProviderConsentError()
     const body = req.body ?? JSON.stringify(req.payload)
     if (req.budgetChars !== undefined && body.length > req.budgetChars) {
       throw new RequestBudgetError(body.length, req.budgetChars)
     }
     const kind = req.kind ?? 'completion'
     this.deps.onDispatch?.({ kind, bytes: body.length })
-    return fetch(req.endpoint, {
+    const response = await fetch(req.endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...(req.headers ?? {}) },
       body,
-      signal: req.signal
+      signal: req.signal,
+      redirect: 'error'
     })
+    return this.deps.normalize ? this.deps.normalize(response, req) : response
   }
 }

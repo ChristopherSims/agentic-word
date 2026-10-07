@@ -4,6 +4,11 @@
  */
 
 import type { IpcMainInvokeEvent } from 'electron'
+import { vcsScope } from './vcs-scope'
+let senderValidator: ((event: IpcMainInvokeEvent) => boolean) | undefined
+export function setIpcSenderValidator(validator: (event: IpcMainInvokeEvent) => boolean): void {
+  senderValidator = validator
+}
 
 /**
  * Standard error response shape returned to renderer on handler failure.
@@ -52,6 +57,15 @@ export function wrapIpcHandler<T>(
 ): (event: IpcMainInvokeEvent, ...args: any[]) => Promise<T | ErrorResponse> {
   return async (event, ...args) => {
     try {
+      if (senderValidator && !senderValidator(event)) throw new Error('IPC access denied for this frame')
+      const scope = args[args.length - 1]
+      if (scope && typeof scope === 'object' && '__documentScope' in scope) {
+        if (typeof scope.__documentScope !== 'string' || !scope.__documentScope || scope.__documentScope.length > 1000) {
+          throw new Error('Invalid document scope')
+        }
+        args.pop()
+        return await vcsScope.run(scope.__documentScope, () => handler(event, ...args))
+      }
       return await handler(event, ...args)
     } catch (err) {
       return errorResponse(err, { handlerName: handler.name || 'anonymous' })

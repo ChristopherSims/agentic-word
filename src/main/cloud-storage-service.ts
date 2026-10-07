@@ -101,21 +101,7 @@ export class CloudStorageService {
    * Authenticate with a cloud provider
    */
   async authenticate(providerName: string): Promise<boolean> {
-    const provider = this.providers.get(providerName)
-    if (!provider) {
-      throw new Error(`Provider ${providerName} not found`)
-    }
-
-    try {
-      // Provider-specific auth will be handled by adapters
-      // Simulating auth for now
-      provider.isAuthenticated = true
-      this.activeProvider = provider
-      return true
-    } catch (error) {
-      console.error(`Authentication failed for ${providerName}:`, error)
-      return false
-    }
+    throw new Error('Cloud storage adapters are not implemented; remote storage is unavailable')
   }
 
   /**
@@ -149,58 +135,21 @@ export class CloudStorageService {
    * Upload a document to cloud
    */
   async uploadDocument(filePath: string, content: string): Promise<CloudFile> {
-    if (!this.activeProvider?.isAuthenticated) {
-      throw new Error('No authenticated cloud provider')
-    }
-
-    if (this.offlineMode) {
-      // Queue for sync when online
-      this.syncQueue.push({ filePath, type: 'upload' })
-      return { id: filePath, name: filePath, path: filePath, mimeType: 'text/markdown', size: content.length, modifiedTime: Date.now(), isDirectory: false }
-    }
-
-    // Adapter will implement actual upload
-    console.log(`Uploading ${filePath} to ${this.activeProvider.name}`)
-    return {
-      id: filePath,
-      name: filePath.split('/').pop() || filePath,
-      path: filePath,
-      mimeType: 'text/markdown',
-      size: content.length,
-      modifiedTime: Date.now(),
-      isDirectory: false,
-    }
+    throw new Error('Cloud upload is unavailable; no remote file was written')
   }
 
   /**
    * Download a document from cloud
    */
   async downloadDocument(filePath: string): Promise<string> {
-    if (!this.activeProvider?.isAuthenticated) {
-      throw new Error('No authenticated cloud provider')
-    }
-
-    // Adapter will implement actual download
-    console.log(`Downloading ${filePath} from ${this.activeProvider.name}`)
-    return ''
+    throw new Error('Cloud download is unavailable')
   }
 
   /**
    * Start real-time sync
    */
   async startSync(): Promise<void> {
-    if (this.isSyncing || !this.activeProvider?.isAuthenticated) {
-      return
-    }
-
-    this.isSyncing = true
-    const interval = setInterval(async () => {
-      if (!this.isSyncing) {
-        clearInterval(interval)
-        return
-      }
-      await this.performSync()
-    }, 5000) // Sync every 5 seconds
+    throw new Error('Automatic cloud sync is not implemented; no remote backup exists')
   }
 
   /**
@@ -222,17 +171,7 @@ export class CloudStorageService {
    * Sync pending changes from offline queue
    */
   private async syncPendingChanges(): Promise<void> {
-    for (const item of this.syncQueue) {
-      try {
-        if (item.type === 'upload') {
-          // Upload queued file
-          console.log(`Syncing: ${item.filePath}`)
-        }
-      } catch (error) {
-        console.error(`Failed to sync ${item.filePath}:`, error)
-      }
-    }
-    this.syncQueue = []
+    if (this.syncQueue.length) throw new Error('Pending cloud changes cannot be synchronized; queue retained')
   }
 
   /**
@@ -240,15 +179,14 @@ export class CloudStorageService {
    */
   async checkConflicts(): Promise<SyncConflict[]> {
     // Adapter implements conflict detection
-    return []
+    throw new Error('Cloud conflict detection is not implemented')
   }
 
   /**
    * Resolve a sync conflict
    */
   async resolveConflict(conflict: SyncConflict, resolution: 'local' | 'remote' | 'merge'): Promise<void> {
-    conflict.resolution = resolution
-    // Adapter implements resolution
+    throw new Error('Cloud conflict resolution is not implemented')
   }
 
   /**

@@ -6,6 +6,7 @@
 import { app } from 'electron'
 import * as fs from 'fs'
 import * as path from 'path'
+import { safeIdentifier } from './safe-path'
 
 interface EncryptionKey {
   id: string
@@ -235,7 +236,7 @@ export class EncryptionService {
    */
   isEncrypted(documentId: string): boolean {
     try {
-      const docPath = path.join(this.encryptedDocsDir, `${documentId}.json`)
+      const docPath = path.join(this.encryptedDocsDir, `${safeIdentifier(documentId)}.json`)
       return fs.existsSync(docPath)
     } catch (error) {
       console.error('Failed to check encrypted status:', error)
@@ -248,7 +249,7 @@ export class EncryptionService {
    */
   getEncryptedDocument(documentId: string): EncryptedDocument | null {
     try {
-      const docPath = path.join(this.encryptedDocsDir, `${documentId}.json`)
+      const docPath = path.join(this.encryptedDocsDir, `${safeIdentifier(documentId)}.json`)
       if (fs.existsSync(docPath)) {
         const data = fs.readFileSync(docPath, 'utf-8')
         return JSON.parse(data)
@@ -265,7 +266,7 @@ export class EncryptionService {
    */
   private saveEncryptedDocument(encrypted: EncryptedDocument): void {
     try {
-      const docPath = path.join(this.encryptedDocsDir, `${encrypted.documentId}.json`)
+      const docPath = path.join(this.encryptedDocsDir, `${safeIdentifier(encrypted.documentId)}.json`)
       fs.writeFileSync(docPath, JSON.stringify(encrypted, null, 2))
 
       // Also store in list
@@ -312,7 +313,7 @@ export class EncryptionService {
    */
   deleteEncryptedDocument(documentId: string): void {
     try {
-      const docPath = path.join(this.encryptedDocsDir, `${documentId}.json`)
+      const docPath = path.join(this.encryptedDocsDir, `${safeIdentifier(documentId)}.json`)
       if (fs.existsSync(docPath)) {
         fs.unlinkSync(docPath)
       }

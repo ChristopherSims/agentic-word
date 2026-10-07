@@ -52,9 +52,12 @@ const BackupManagementPanel = lazy(() => import('./components/BackupManagementPa
 const DocumentEncryptionPanel = lazy(() => import('./components/DocumentEncryptionPanel').then(m => ({ default: m.DocumentEncryptionPanel })))
 const AccessControlPanel = lazy(() => import('./components/AccessControlPanel').then(m => ({ default: m.AccessControlPanel })))
 const AuditLogViewer = lazy(() => import('./components/AuditLogViewer').then(m => ({ default: m.AuditLogViewer })))
-import { useAppStore } from './store/app-store'
+import { useAppStore, publishBackupSnapshots } from './store/app-store'
+import { restoreRecoverySnapshot } from './utils/document-recovery'
 import { calculateTextStats } from './utils/text-stats'
 import { throwIfIpcError } from './utils'
+import { captureVcsDocument, assertVcsDocument } from './utils/vcs-document-scope'
+import { saveDocumentFile } from './utils/document-persistence'
 import { applySmartFormatting } from './utils/smart-formatter'
 import { preparePdfContent, type PdfExportOptions } from './utils/pdf-export'
 import { convertToEpub, convertToLatex, convertToRtf, convertToCSV } from './utils/multi-format-export'
@@ -175,6 +178,29 @@ export const App: React.FC = () => {
     }).catch((err) => useAppStore.getState().addToast('warning', `Failed to get current branch: ${(err as Error).message}`))
   }, [])
 
+  // Restore checkpoints before enabling new recovery writes.
+  useEffect(() => {
+    let mounted = true
+    const unsubscribe = window.wordapp?.on('recovery-error', (data: { message: string }) => {
+      useAppStore.getState().addToast('warning', `Recovery checkpoint failed: ${data.message}`)
+    })
+    void window.wordapp?.recovery?.load().then(async (snapshot) => {
+      if (!mounted) return
+      throwIfIpcError(snapshot)
+      if (snapshot.warning) useAppStore.getState().addToast('warning', snapshot.warning)
+      if (!restoreRecoverySnapshot(snapshot)) {
+        if (snapshot.documents.length) useAppStore.getState().addToast('warning', 'Recovery was postponed because a document is already open. Previous checkpoints were preserved; save current work normally because new recovery checkpoints remain paused.')
+        return
+      }
+      const acknowledged = await window.wordapp.recovery.acknowledge(snapshot.sequence)
+      throwIfIpcError(acknowledged)
+      if (acknowledged.success) publishBackupSnapshots()
+    }).catch((error) => {
+      if (mounted) useAppStore.getState().addToast('warning', `Document recovery failed: ${(error as Error).message}`)
+    })
+    return () => { mounted = false; unsubscribe?.() }
+  }, [])
+
   // Keep the overlay panels aligned with the docked rail by publishing the
   // menu-bar height as a CSS variable they can pin to.
   useEffect(() => {
@@ -279,14 +305,12 @@ export const App: React.FC = () => {
         const state = useAppStore.getState()
         state.markSaving()
         try {
-          const result = await window.wordapp?.file.saveFile(filePath, state.documentContent)
+          const result = await saveDocumentFile(filePath, state.documentContent)
           if (result) {
             throwIfIpcError(result)
             const fileName = filePath.split(/[\\/]/).pop() || filePath
-            useAppStore.getState().setCurrentFilePath(filePath)
-            useAppStore.getState().setDocumentTitle(fileName)
-            useAppStore.getState().markSaved()
-            useAppStore.getState().updateDocTab(state.activeTabId, { title: fileName, filePath, isDirty: false })
+            useAppStore.getState().updateDocTab(state.activeTabId, { title: fileName, filePath })
+            useAppStore.getState().markSaved(state.activeTabId, state.documentContent, filePath)
           } else {
             useAppStore.getState().markSaveFailed('file was not written')
             useAppStore.getState().addToast('error', 'Failed to save file')
@@ -294,7 +318,7 @@ export const App: React.FC = () => {
         } catch (error) {
           console.error('[App] Save-as error:', error)
           const message = error instanceof Error ? error.message : 'Unknown error'
-          useAppStore.getState().markSaveFailed(message)
+          useAppStore.getState().markSaveFailed(message, state.activeTabId)
           useAppStore.getState().addToast('error', 'Failed to save file: ' + message)
         }
       }
@@ -314,7 +338,10 @@ export const App: React.FC = () => {
       useAppStore.getState().setCurrentFilePath(filePath)
       useAppStore.getState().setDocumentTitle(fileName)
       useAppStore.getState().resetSaveStatus()
-      useAppStore.getState().updateDocTab(useAppStore.getState().activeTabId, { title: fileName, filePath, isDirty: false })
+      useAppStore.getState().updateDocTab(useAppStore.getState().activeTabId, {
+        title: fileName, filePath, documentId: args.documentId, isDirty: false
+      })
+      for (const warning of args.warnings || []) useAppStore.getState().addToast('warning', warning)
       
       // Show success toast if file was being opened
       if (isOpeningFile) {
@@ -645,13 +672,23 @@ export const App: React.FC = () => {
   }, [])
 
   const loadVcsLog = async () => {
-    const commits = await window.wordapp.vcs.log()
-    useAppStore.getState().setCommits(commits)
+    const scope = captureVcsDocument()
+    try {
+      const commits = await window.wordapp.vcs.log()
+      throwIfIpcError(commits)
+      assertVcsDocument(scope, false)
+      useAppStore.getState().setCommits(commits)
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
   const loadBranches = async () => {
-    const branches = await window.wordapp.vcs.listBranches()
-    useAppStore.getState().setBranches(branches)
+    const scope = captureVcsDocument()
+    try {
+      const branches = await window.wordapp.vcs.listBranches()
+      throwIfIpcError(branches)
+      assertVcsDocument(scope, false)
+      useAppStore.getState().setBranches(branches)
+    } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
   const handleExportPdf = async () => {

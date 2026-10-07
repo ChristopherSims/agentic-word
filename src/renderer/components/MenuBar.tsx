@@ -3,6 +3,7 @@ import { Box, Stack, Menu, MenuItem, IconButton, LinearProgress } from '@mui/mat
 import { Minimize as MinimizeIcon, CropSquare as MaximizeIcon, Close as CloseIcon } from '@mui/icons-material'
 import { useAppStore } from '../store/app-store'
 import { throwIfIpcError } from '../utils'
+import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
 
 // Menu timing configuration
 const MENU_MIN_OPEN_MS = 300  // Minimum time menu stays open (debounce for immediate close)
@@ -80,12 +81,13 @@ export const MenuBar: React.FC = () => {
   const handleFileOpen = async () => {
     const filePath = await window.wordapp?.file.openDialog()
     if (filePath) {
-      const result = await window.wordapp?.file.importDocx(filePath)
+      const result = await openDocumentFile(filePath)
       if (result) {
         const name = result.filePath.split(/[\\/]/).pop() || 'Untitled'
         useAppStore.getState().addDocTab({ 
           title: name, 
           filePath: result.filePath, 
+          documentId: result.documentId,
           content: result.content, 
           isDirty: false 
         })
@@ -96,21 +98,22 @@ export const MenuBar: React.FC = () => {
 
   const handleFileSaveAs = async () => {
     const state = useAppStore.getState()
+    const snapshot = captureDocumentSnapshot(state.documentContent)
     const filePath = await window.wordapp?.file.saveDialog()
     if (filePath) {
       state.markSaving()
       try {
-        const result = await window.wordapp?.file.saveFile(filePath, state.documentContent)
+        const result = await saveDocumentFile(filePath, state.documentContent, snapshot)
         throwIfIpcError(result)
-        useAppStore.getState().setCurrentFilePath(filePath)
-        useAppStore.getState().markSaved()
+        if (!result) throw new Error('File was not written')
         // Keep the tab and the documentId registry in sync with the new path so
         // stable document identity (memory/sessions) survives Save As
         const fileName = filePath.split(/[\\/]/).pop() || state.documentTitle
-        useAppStore.getState().updateDocTab(state.activeTabId, { title: fileName, filePath, isDirty: false })
+        useAppStore.getState().updateDocTab(state.activeTabId, { title: fileName, filePath })
+        useAppStore.getState().markSaved(state.activeTabId, state.documentContent, filePath)
       } catch (err) {
         const message = (err as Error).message || 'Unknown error'
-        useAppStore.getState().markSaveFailed(message)
+        useAppStore.getState().markSaveFailed(message, state.activeTabId)
         useAppStore.getState().addToast('error', `Save failed: ${message}`)
       }
     }
@@ -137,12 +140,13 @@ export const MenuBar: React.FC = () => {
   }
 
   const handleRecentFileClick = async (filePath: string) => {
-    const result = await window.wordapp?.file.importDocx(filePath)
+    const result = await openDocumentFile(filePath)
     if (result) {
       const name = result.filePath.split(/[\\/]/).pop() || 'Untitled'
       useAppStore.getState().addDocTab({ 
         title: name, 
         filePath: result.filePath, 
+        documentId: result.documentId,
         content: result.content, 
         isDirty: false 
       })

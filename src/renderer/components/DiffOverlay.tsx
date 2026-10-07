@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, type FC } from 'react'
 import { useAppStore } from '../store/app-store'
 import type { PendingChange } from '../types'
+import { boundedWordDiff } from '../../shared/bounded-diff'
 
 /**
  * Computes a simple word-level diff between two HTML strings.
@@ -18,37 +19,10 @@ function computeHtmlDiff(before: string, after: string): DiffSegment[] {
     return [{ type: 'same', content: afterText }]
   }
 
-  const beforeWords = beforeText.split(/(\s+)/)
-  const afterWords = afterText.split(/(\s+)/)
-
-  // Simple LCS-based diff
-  const segments: DiffSegment[] = []
-  const lcs = computeLCS(beforeWords, afterWords)
-
-  let bi = 0, ai = 0
-  for (const op of lcs) {
-    if (op === 'same') {
-      segments.push({ type: 'same', content: beforeWords[bi] })
-      bi++; ai++
-    } else if (op === 'removed') {
-      // Collect consecutive removals
-      let removed = beforeWords[bi]
-      bi++
-      while (bi < beforeWords.length && lcs[bi + ai] === 'removed') {
-        removed += beforeWords[bi]
-        bi++
-      }
-      segments.push({ type: 'removed', content: removed })
-    } else if (op === 'added') {
-      let added = afterWords[ai]
-      ai++
-      while (ai < afterWords.length && lcs[bi + ai - 1] === 'added') {
-        added += afterWords[ai]
-        ai++
-      }
-      segments.push({ type: 'added', content: added })
-    }
-  }
+  const segments: DiffSegment[] = boundedWordDiff(beforeText, afterText).map((part) => ({
+    type: part.type === 'delete' ? 'removed' : part.type === 'add' ? 'added' : 'same',
+    content: part.text
+  }))
 
   // Merge adjacent removed+added into replace segments
   const merged: DiffSegment[] = []
@@ -64,38 +38,6 @@ function computeHtmlDiff(before: string, after: string): DiffSegment[] {
   }
 
   return merged
-}
-
-function computeLCS(a: string[], b: string[]): string[] {
-  const m = a.length, n = b.length
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0))
-
-  for (let i = 1; i <= m; i++) {
-    for (let j = 1; j <= n; j++) {
-      if (a[i - 1] === b[j - 1]) dp[i][j] = dp[i - 1][j - 1] + 1
-      else dp[i][j] = Math.max(dp[i - 1][j], dp[i][j - 1])
-    }
-  }
-
-  // Backtrack
-  const ops: string[] = []
-  let i = m, j = n
-  while (i > 0 && j > 0) {
-    if (a[i - 1] === b[j - 1]) {
-      ops.unshift('same')
-      i--; j--
-    } else if (dp[i - 1][j] >= dp[i][j - 1]) {
-      ops.unshift('removed')
-      i--
-    } else {
-      ops.unshift('added')
-      j--
-    }
-  }
-  while (i > 0) { ops.unshift('removed'); i-- }
-  while (j > 0) { ops.unshift('added'); j-- }
-
-  return ops
 }
 
 function stripTags(html: string): string {

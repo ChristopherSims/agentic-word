@@ -21,7 +21,7 @@ import MicOffIcon from '@mui/icons-material/MicOff'
 import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown'
 import { useAppStore, type AgentEditorOperation } from '../store/app-store'
-import { formatTime, validateInput } from '../utils'
+import { formatTime, validateInput, throwIfIpcError } from '../utils'
 import { createTokenBatcher, type TokenBatcher } from '../utils/token-batcher'
 import type { AgentSession, AgentProfile, AgentMultiRunResult, AgentTask } from '../types'
 import { TaskGraphPanel } from './TaskGraphPanel'
@@ -284,13 +284,15 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       // fixed-length plan, so only the current tool step is displayed
       useAppStore.getState().setAgentStatus(`Working... (tool step ${data.turn})`)
     })
-    const unsubToolApply = window.wordapp?.on('agent-tool-apply', async (data: { tool: string; args: Record<string, unknown>; documentId?: string }) => {
+    const cancelledRequests = new Set<string>()
+    const unsubToolApply = window.wordapp?.on('agent-tool-apply', async (data: { tool: string; args: Record<string, unknown>; documentId?: string; baseContent?: string; requestId?: string; expiresAt?: number }) => {
       const state = useAppStore.getState()
       const args = data.args || {}
 
       // §B/D8: never apply an edit proposed for a different document (stale run
       // or tab switch). The document is part of the agent's originating scope.
       if (data.documentId && useAppStore.getState().getActiveDocumentId() !== data.documentId) {
+        if (data.requestId) window.wordapp?.agent.editReceipt(data.requestId, { status: 'stale' })
         useAppStore.getState().addToast('warning', 'Ignored a stale agent edit for a different document')
         return
       }
@@ -310,17 +312,13 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
         const chars = (op.content?.length ?? 0) + (op.search?.length ?? 0) + (op.replace?.length ?? 0)
         return Math.min(100, Math.ceil(chars / 20))
       }
-      const queueChange = (op: AgentEditorOperation) => {
-        if (threshold >= 100 || (threshold > 0 && changeMagnitude(op) <= threshold)) {
-          state.enqueueEditorOperations([op])
-        } else {
-          state.addAgentReview(op)
-        }
-      }
+      const operations: AgentEditorOperation[] = []
+      const queueChange = (op: AgentEditorOperation) => operations.push(op)
 
+      try {
       switch (data.tool) {
         case 'document_replace':
-          queueChange({ type: 'replace', search: args.search as string, replace: args.replace as string, replaceAll: args.replaceAll as boolean | undefined })
+          queueChange({ type: 'replace', search: args.search as string, replace: args.replace as string, replaceAll: args.replaceAll as boolean | undefined, useRegex: args.useRegex === true })
           break
         case 'document_insert':
           queueChange({ type: 'insert', content: await normalizeContent(args.content as string), position: (args.position as 'end' | 'start' | 'cursor') || 'cursor' })
@@ -340,19 +338,20 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
           const replacements = (args.replacements as Array<{ search?: string; replace?: string }>) || []
           replacements.forEach((r) => {
             if (!r?.search || r.replace === undefined) return
-            queueChange({ type: 'replace', search: r.search, replace: r.replace, replaceAll: true })
+            queueChange({ type: 'replace', search: r.search, replace: r.replace, replaceAll: true, useRegex: args.useRegex === true })
           })
           break
         }
         case 'document_delete': {
           const occurrence = args.occurrence as number | undefined
-          queueChange({ type: 'replace', search: args.search as string, replace: '', replaceAll: occurrence === 0 })
+          queueChange({ type: 'replace', search: args.search as string, replace: '', replaceAll: occurrence === 0, occurrence })
           break
         }
         case 'document_create_list': {
           const items = (args.items as string[]) || []
           const tag = args.type === 'ordered' ? 'ol' : 'ul'
-          const html = `<${tag}>${items.map((i) => `<li>${i}</li>`).join('')}</${tag}>`
+          const escape = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          const html = `<${tag}>${items.map((i) => `<li>${escape(i)}</li>`).join('')}</${tag}>`
           queueChange({ type: 'insert', content: html, position: (args.position as 'end' | 'start') || 'end' })
           break
         }
@@ -377,9 +376,44 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
             format: args.format as AgentEditorOperation['format']
           })
           break
+        case 'edit_tiptap_document':
+          queueChange({ type: 'structured', tiptapOps: args.ops as import('../../shared/tiptap-tool-types').TiptapOp[], content: JSON.stringify(args.ops) })
+          break
+        default:
+          throw new Error(`Unsupported document tool: ${data.tool}`)
+      }
+      const current = useAppStore.getState()
+      if (data.requestId && cancelledRequests.has(data.requestId)) return
+      if (!data.documentId || current.getActiveDocumentId() !== data.documentId ||
+          (data.baseContent !== undefined && (current.editor?.getHTML() ?? current.documentContent) !== data.baseContent)) {
+        if (data.requestId) window.wordapp?.agent.editReceipt(data.requestId, { status: 'stale' })
+        return
+      }
+      if (!operations.length) throw new Error('Tool produced no document operations')
+      const operation: AgentEditorOperation = {
+        ...(operations.length === 1 ? operations[0] : { type: 'batch' as const, operations, content: JSON.stringify(operations) }),
+        documentId: data.documentId, baseContent: data.baseContent, requestId: data.requestId, expiresAt: data.expiresAt
+      }
+      // Structured and compound edits always use the existing review queue.
+      if (operation.type !== 'structured' && operation.type !== 'batch' &&
+          (threshold >= 100 || (threshold > 0 && changeMagnitude(operation) <= threshold))) {
+        current.enqueueEditorOperations([operation])
+      } else {
+        current.addAgentReview(operation)
+      }
+      } catch (error) {
+        if (data.requestId) window.wordapp?.agent.editReceipt(data.requestId, { status: 'failed', error: (error as Error).message })
+        useAppStore.getState().addToast('error', `Document edit failed: ${(error as Error).message}`)
       }
     })
-    return () => { chatBatcherRef.current = null; batcher.flush(); unsubToken?.(); unsubDone?.(); unsubError?.(); unsubToolApply?.(); unsubToolResults?.(); unsubChainTurn?.() }
+    const unsubCancelled = window.wordapp?.on('agent-edit-cancelled', (data: { requestId: string }) => {
+      cancelledRequests.add(data.requestId)
+      useAppStore.setState((state) => ({
+        pendingAgentReviews: state.pendingAgentReviews.filter((review) => review.requestId !== data.requestId),
+        pendingEditorOperations: state.pendingEditorOperations.filter((op) => op.requestId !== data.requestId)
+      }))
+    })
+    return () => { chatBatcherRef.current = null; batcher.flush(); unsubToken?.(); unsubDone?.(); unsubError?.(); unsubToolApply?.(); unsubToolResults?.(); unsubChainTurn?.(); unsubCancelled?.() }
   }, [])
 
   useEffect(() => {
@@ -391,11 +425,13 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
 
   // Task graph live updates
   useEffect(() => {
-    const unsubGraphCreated = window.wordapp?.on('agent-task-graph-created', (data: { graphId: string; tasks: AgentTask[] }) => {
+    const unsubGraphCreated = window.wordapp?.on('agent-task-graph-created', (data: { graphId: string; tasks: AgentTask[]; documentId?: string }) => {
+      if (data.documentId !== useAppStore.getState().getActiveDocumentId()) return
       setActiveGraphId(data.graphId)
       setActiveTaskGraph(data.tasks)
     })
-    const unsubTaskUpdated = window.wordapp?.on('agent-task-updated', (data: { graphId: string; task: AgentTask }) => {
+    const unsubTaskUpdated = window.wordapp?.on('agent-task-updated', (data: { graphId: string; task: AgentTask; documentId?: string }) => {
+      if (data.documentId !== useAppStore.getState().getActiveDocumentId() || data.graphId !== useAppStore.getState().activeGraphId) return
       updateTaskInGraph(data.task)
     })
     return () => { unsubGraphCreated?.(); unsubTaskUpdated?.() }
@@ -495,8 +531,14 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     const userMsg = input.trim(); setInput(''); setMultiAgentResults([]); setChatLoading(true)
     try {
       const docId = useAppStore.getState().getActiveDocumentId()
-      const results = await window.wordapp?.agent.multiRun(docId, userMsg, selectedAgents, { documentContent: documentContent.slice(0, 4000), currentBranch })
-      if (results) setMultiAgentResults(results as AgentMultiRunResult[])
+      const state = useAppStore.getState()
+      const results = await window.wordapp?.agent.multiRun(docId, userMsg, selectedAgents, {
+        documentContent: state.documentContent, currentBranch: state.currentBranch,
+        currentFilePath: state.currentFilePath || undefined, protectedDocument: state.isDocumentProtected(docId)
+      })
+      throwIfIpcError(results)
+      if (results !== undefined && !Array.isArray(results)) throw new Error('Multi-agent request returned invalid results')
+      if (results && useAppStore.getState().getActiveDocumentId() === docId) setMultiAgentResults(results as AgentMultiRunResult[])
     } catch (err) { addToast('error', `Multi-agent error: ${(err as Error).message}`) }
     setChatLoading(false)
   }
@@ -507,10 +549,13 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     try {
       const docId = useAppStore.getState().getActiveDocumentId()
       const results = await window.wordapp?.agent.orchestrate(docId, userMsg, {
-        documentContent: documentContent.slice(0, 4000), currentBranch,
+        documentContent: useAppStore.getState().documentContent, currentBranch: useAppStore.getState().currentBranch,
+        protectedDocument: useAppStore.getState().isDocumentProtected(docId),
         currentFilePath: useAppStore.getState().currentFilePath || undefined
       })
-      if (results) {
+      throwIfIpcError(results)
+      if (results !== undefined && !Array.isArray(results)) throw new Error('Orchestration returned an invalid task graph')
+      if (results && useAppStore.getState().getActiveDocumentId() === docId) {
         setActiveTaskGraph(results as AgentTask[])
         const done = (results as AgentTask[]).filter(t => t.status === 'done')
         if (done.length > 0) {

@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { AgentMemoryApprovalState } from '../shared/types'
+import type { AgentDocumentContext } from '../shared/agent-document-context'
 
 // Increase max listeners to handle many legitimate IPC event listeners
 ipcRenderer.setMaxListeners(50)
@@ -16,9 +17,21 @@ interface PluginManifestInput {
   installed: boolean
 }
 
+const invokeDocument = (channel: string, ...args: unknown[]) =>
+  ipcRenderer.invoke(channel, ...args, { __documentScope: localStorage.getItem('lexicon-active-document-id') || 'default' })
+
 const api = {
+  recovery: {
+    load: () => ipcRenderer.invoke('recovery-load'),
+    acknowledge: (sequence: number) => ipcRenderer.invoke('recovery-acknowledge', sequence)
+  },
+  backupSnapshots: (documents: Array<{ documentId: string; title: string; content: string; isDirty?: boolean }>) =>
+    ipcRenderer.send('backup-document-snapshots', documents),
   // VCS operations
-  vcs: {
+  vcs: (() => {
+    // Keep the existing public API while scoping every invocation, including reads.
+    const ipcRenderer = { invoke: invokeDocument }
+    return {
     commit: (message: string, content: string) => ipcRenderer.invoke('vcs-commit', message, content),
     log: () => ipcRenderer.invoke('vcs-log'),
     diff: (fromId?: string, toId?: string) => ipcRenderer.invoke('vcs-diff', fromId, toId),
@@ -34,6 +47,8 @@ const api = {
     deleteTag: (name: string) => ipcRenderer.invoke('vcs-tag-delete', name),
     listTags: () => ipcRenderer.invoke('vcs-tag-list'),
     graphLanes: () => ipcRenderer.invoke('vcs-graph-lanes'),
+    historySnapshot: (view?: import('../shared/vcs-snapshot').VcsSnapshotView, content?: string) =>
+      ipcRenderer.invoke('vcs-history-snapshot', view, content),
     stashPush: (message?: string) => ipcRenderer.invoke('vcs-stash-push', message),
     stashPop: () => ipcRenderer.invoke('vcs-stash-pop'),
     stashApply: (id: string) => ipcRenderer.invoke('vcs-stash-apply', id),
@@ -63,13 +78,14 @@ const api = {
     mergeWithStrategy: (sourceBranch: string, content: string, options?: Record<string, unknown>) => ipcRenderer.invoke('vcs-merge-with-strategy', sourceBranch, content, options),
     getThreeWayMergeDiff: (sourceBranch: string) => ipcRenderer.invoke('vcs-get-three-way-merge-diff', sourceBranch),
     mergeMergeRequest: (mrId: string) => ipcRenderer.invoke('vcs-merge-with-strategy', mrId)
-  },
+    }
+  })(),
 
   // Agent operations
   agent: {
     chatStream: (messages: Array<{ role: string; content: string }>, context?: { documentContent?: string; currentBranch?: string; selection?: string; sessionId?: string; streamToDocument?: boolean; skill?: string }) => ipcRenderer.invoke('agent-chat-stream', messages, context),
     abort: () => ipcRenderer.invoke('agent-abort'),
-    executeTool: (name: string, args: Record<string, unknown>) => ipcRenderer.invoke('agent-execute-tool', name, args),
+    executeTool: (name: string, args: Record<string, unknown>, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-execute-tool', name, args, context),
     listTools: () => ipcRenderer.invoke('agent-list-tools'),
     configure: (config: { providerId?: string; endpoint?: string; apiKey?: string; model?: string; fastModel?: string; smartModel?: string; modelContextWindow?: number; modelOutputReserve?: number; modelTokenizer?: string }) => ipcRenderer.invoke('agent-configure', config),
     getConfig: () => ipcRenderer.invoke('agent-get-config'),
@@ -92,7 +108,7 @@ const api = {
     profiles: () => ipcRenderer.invoke('agent-profiles'),
     profileAdd: (profile: { name: string; role: string; systemPrompt: string; color: string }) => ipcRenderer.invoke('agent-profile-add', profile),
     profileDelete: (id: string) => ipcRenderer.invoke('agent-profile-delete', id),
-    multiRun: (documentId: string, userMessage: string, agentNames: string[], context?: { documentContent?: string; currentBranch?: string; selection?: string }) => ipcRenderer.invoke('agent-multi-run', documentId, userMessage, agentNames, context),
+    multiRun: (documentId: string, userMessage: string, agentNames: string[], context?: Omit<AgentDocumentContext, 'documentId'>) => ipcRenderer.invoke('agent-multi-run', documentId, userMessage, agentNames, context),
     memoryGet: (documentId: string) => ipcRenderer.invoke('agent-memory-get', documentId),
     memoryDelete: (id: string) => ipcRenderer.invoke('agent-memory-delete', id),
     memoryForget: (id: string) => ipcRenderer.invoke('agent-memory-forget', id) as Promise<{
@@ -151,9 +167,10 @@ const api = {
     bundleImport: (zipFilePath: string) => ipcRenderer.invoke('bundle-import', zipFilePath),
     bundleSaveDialog: () => ipcRenderer.invoke('bundle-save-dialog'),
     bundleOpenDialog: () => ipcRenderer.invoke('bundle-open-dialog'),
-    orchestrate: (documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string }) => ipcRenderer.invoke('agent-orchestrate', documentId, userMessage, context),
+    orchestrate: (documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; protectedDocument?: boolean; sessionId?: string }) => ipcRenderer.invoke('agent-orchestrate', documentId, userMessage, context),
     cancelTaskGraph: (graphId: string) => ipcRenderer.invoke('agent-task-graph-cancel', graphId),
     inlineSuggest: (documentContent: string, cursorPosition: number, contextBefore: string) => ipcRenderer.invoke('agent-inline-suggest', documentContent, cursorPosition, contextBefore),
+    rewriteSelection: (instruction: string, selection: string) => ipcRenderer.invoke('agent-rewrite-selection', instruction, selection),
     summarize: (documentContent: string, style: string, maxLength: number) => ipcRenderer.invoke('agent-summarize', documentContent, style, maxLength),
     // v0.5.3: Streaming insertion methods for real-time LLM text generation
     streamInsertStart: (position: 'end' | 'start' | 'cursor') => ipcRenderer.invoke('agent-stream-insert-start', position),
@@ -171,6 +188,9 @@ const api = {
     validateStream: (sessionId: string, checks?: string[]) => ipcRenderer.invoke('agent-validate-stream', sessionId, checks),
     // v0.5.3: Document intelligence methods
     docContentResponse: (id: string, content: string, stale = false) => ipcRenderer.send('agent-doc-content-response', { id, content, stale }),
+    proactiveSuggest: (text: string) => ipcRenderer.invoke('agent-proactive-suggest', text),
+    editReceipt: (id: string, receipt: { status: 'applied' | 'rejected' | 'stale' | 'failed'; error?: string; affected?: number; snapshotHash?: string }) =>
+      ipcRenderer.send('agent-edit-receipt', { id, receipt }),
     confirmToolApproval: (approved: boolean) => ipcRenderer.invoke('agent-confirm-tool', approved),
     setAgentPermissions: (permissions: Record<string, boolean>) => ipcRenderer.invoke('agent-set-permissions', permissions),
     getAgentPermissions: () => ipcRenderer.invoke('agent-get-permissions'),
@@ -192,7 +212,7 @@ const api = {
     saveDialog: () => ipcRenderer.invoke('dialog-save'),
     saveAsDialog: (formats?: Array<{ name: string; extensions: string[] }>) => ipcRenderer.invoke('dialog-save-as', formats),
     importDocx: (filePath: string) => ipcRenderer.invoke('docx-import', filePath),
-    saveFile: (filePath: string, content: string) => ipcRenderer.invoke('docx-save', filePath, content),
+    saveFile: (filePath: string, content: string, snapshot?: import('../shared/document-sidecar').DocumentSnapshot) => ipcRenderer.invoke('docx-save', filePath, content, snapshot),
     exportPdf: (filePath: string) => ipcRenderer.invoke('export-pdf', filePath),
     exportMarkdown: (filePath: string, htmlContent: string) => ipcRenderer.invoke('export-markdown', filePath, htmlContent),
     exportEpub: (filePath: string, htmlContent: string) => ipcRenderer.invoke('export-epub', filePath, htmlContent),
@@ -281,18 +301,18 @@ const api = {
     syncNow: (provider: string) => ipcRenderer.invoke('cloud:sync-now', provider),
     checkConflicts: (provider: string) => ipcRenderer.invoke('cloud:check-conflicts', provider),
     resolveConflict: (conflictId: string, resolution: 'local' | 'remote' | 'merge') => ipcRenderer.invoke('cloud:resolve-conflict', conflictId, resolution),
-    backupCreate: (title: string, content: string) => ipcRenderer.invoke('cloud:backup-create', title, content),
-    backupList: (documentTitle: string) => ipcRenderer.invoke('cloud:backup-list', documentTitle),
-    backupRestore: (documentTitle: string, backupId: string) => ipcRenderer.invoke('cloud:backup-restore', documentTitle, backupId),
-    backupDelete: (documentTitle: string, backupId: string) => ipcRenderer.invoke('cloud:backup-delete', documentTitle, backupId),
+    backupCreate: (title: string, content: string) => ipcRenderer.invoke('cloud:backup-create', title, content, localStorage.getItem('lexicon-active-document-id')),
+    backupList: (documentTitle: string) => ipcRenderer.invoke('cloud:backup-list', localStorage.getItem('lexicon-active-document-id') || documentTitle),
+    backupRestore: (documentTitle: string, backupId: string) => ipcRenderer.invoke('cloud:backup-restore', localStorage.getItem('lexicon-active-document-id') || documentTitle, backupId),
+    backupDelete: (documentTitle: string, backupId: string) => ipcRenderer.invoke('cloud:backup-delete', localStorage.getItem('lexicon-active-document-id') || documentTitle, backupId),
     backupStats: () => ipcRenderer.invoke('cloud:backup-stats')
   },
 
   // Settings wiring
   settings: {
     setSpellCheckLang: (lang: string) => ipcRenderer.invoke('set-spellcheck-lang', lang),
-    vcsAutoCommit: (message: string, content: string) => ipcRenderer.invoke('vcs-auto-commit', message, content),
-    vcsPruneCommits: (max: number) => ipcRenderer.invoke('vcs-prune-commits', max)
+    vcsAutoCommit: (message: string, content: string, documentId?: string) => ipcRenderer.invoke('vcs-auto-commit', message, content, { __documentScope: documentId || localStorage.getItem('lexicon-active-document-id') || 'default' }),
+    vcsPruneCommits: (max: number) => invokeDocument('vcs-prune-commits', max)
   },
 
   // Doc stats
@@ -364,6 +384,7 @@ const api = {
     const validChannels = [
       'file-new', 'file-save', 'file-save-as', 'file-export-pdf',
       'app-save-before-close',
+      'recovery-error',
       'file-opened', 'vcs-commit', 'vcs-log', 'vcs-branch',
       'vcs-switch', 'vcs-diff', 'vcs-revert',
       'find-open', 'find-replace-open', 'auto-save-trigger',
@@ -378,6 +399,7 @@ const api = {
       'update-available', 'update-progress', 'update-downloaded', 'update-error',
       'agent-suggestion-update',
       'agent-tool-apply',
+      'agent-edit-cancelled',
       'agent-edit-tiptap',
       'agent-doc-content-request',
       'agent-run-scope',

@@ -1,8 +1,15 @@
+import './bootstrap'
 import { app, shell, BrowserWindow, ipcMain, dialog, Menu, session, webContents } from 'electron'
+import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
 import { join, dirname, basename, resolve, sep } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { DocumentStore } from './document-store'
+import type { DocumentSnapshot } from '../shared/document-sidecar'
 import { VcsEngine } from './vcs-engine'
+import { createDocumentVcs } from './document-vcs'
+import { backupService } from './backup-service'
+import { RecoveryJournal } from './recovery-journal'
+import * as collaborationServer from './collab-server'
 import { AgentBridge } from './agent-bridge'
 import { PluginEngine, type PluginManifest } from './plugin-engine'
 import { readFile, writeFile, mkdir, readdir, unlink } from 'fs/promises'
@@ -10,11 +17,15 @@ import { existsSync, readFileSync } from 'fs'
 import { registerCloudIpcHandlers, cleanupCloudHandlers } from './cloud-ipc-handlers'
 import { isRustAvailable, ping as rustPing, analyzeDocument, searchDocuments, checkLanguage, formatDocument, processDocumentParallel } from './rust-bridge'
 import { globalIntervalManager } from './interval-manager'
-import { wrapIpcHandler, errorResponse, logger } from './error-handler'
+import { wrapIpcHandler, errorResponse, logger, setIpcSenderValidator } from './error-handler'
+import { FileCapabilities } from './file-capabilities'
+import { atomicWriteFile } from './atomic-file'
 import { AutoUpdateService } from './auto-update'
 import { accessControlService } from './access-control-service'
 import { encryptionService } from './encryption-service'
 import { assertIdentifier, assertMemoryType, assertContent, assertScope, assertApprovalState, assertConsentPartial, assertBoolean, assertOptionalIdentifier, assertLegacyKey, assertTemplateType, assertQuarantineAction, assertRetentionPolicy, assertChatMessages } from './memory/ipc-validation'
+import { safeIdentifier } from './safe-path'
+import { validateAgentDocumentContext } from './agent-document-context'
 import { resolveLedgerWorkerPath } from './memory/ledger-driver'
 import { fetchModels, fetchModelMetadata } from './model-fetchers'
 import { testConnection, validateModel } from './connection-validator'
@@ -23,10 +34,19 @@ import type { AgentPermissions, AgentMemoryApprovalState } from '../shared/types
 const mainLog = logger('Main')
 
 let mainWindow: BrowserWindow | null = null
+const fileCapabilities = new FileCapabilities()
+const trustedIpcSender = (event: IpcMainEvent | IpcMainInvokeEvent): boolean => !!mainWindow &&
+  event.sender.id === mainWindow.webContents.id && !!event.senderFrame && event.senderFrame === event.sender.mainFrame
+setIpcSenderValidator(trustedIpcSender)
 let autoUpdateService: AutoUpdateService | null = null
 const docStore = new DocumentStore()
-const vcsEngine = new VcsEngine()
+const vcsEngine = createDocumentVcs(join(app.getPath('userData'), 'document-history'))
 const agentBridge = new AgentBridge(vcsEngine, docStore)
+agentBridge.setStoryboardFileAccess(async (rendererId, path, permission) => {
+  const id = rendererId ?? mainWindow?.webContents.id
+  if (id === undefined) throw new Error('No authorized document renderer')
+  return fileCapabilities.storyboard(id, path, permission)
+})
 const pluginEngine = new PluginEngine()
 
 // Recent files — persisted to app data
@@ -72,10 +92,12 @@ let allowClose = false
 const pendingSaveRequests = new Map<string, (ok: boolean) => void>()
 
 ipcMain.on('app-set-unsaved', (_e, unsaved: boolean) => {
+  if (!trustedIpcSender(_e)) return
   hasUnsavedChanges = !!unsaved
 })
 
 ipcMain.on('app-save-before-close-result', (_e, requestId: string, success: boolean) => {
+  if (!trustedIpcSender(_e)) return
   const resolve = pendingSaveRequests.get(requestId)
   if (resolve) {
     pendingSaveRequests.delete(requestId)
@@ -124,7 +146,9 @@ async function confirmCloseWithUnsavedChanges(): Promise<void> {
   }
 }
 
+const recoveryJournal = new RecoveryJournal(app.getPath('userData'))
 function createWindow(): void {
+  recoveryJournal.pause()
   mainWindow = new BrowserWindow({
     width: 1400,
     height: 900,
@@ -140,6 +164,11 @@ function createWindow(): void {
     }
   })
 
+  const rendererId = mainWindow.webContents.id
+  mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
+    if (isMainFrame && !isInPlace) recoveryJournal.pause()
+  })
+  mainWindow.webContents.once('destroyed', () => fileCapabilities.revoke(rendererId))
   mainWindow.on('ready-to-show', () => {
     mainWindow?.show()
   })
@@ -296,8 +325,9 @@ async function handleOpen(): Promise<void> {
 async function openFileByPath(filePath: string): Promise<void> {
   // docStore.openFile returns { content, filePath } — the event contract
   // (FileOpenedEvent) expects content to be the document string itself
-  const { content } = await docStore.openFile(filePath)
-  mainWindow?.webContents.send('file-opened', { filePath, content })
+  const opened = await docStore.openFile(filePath)
+  if (mainWindow) await fileCapabilities.grant(mainWindow.webContents.id, filePath, ['read', 'write'])
+  mainWindow?.webContents.send('file-opened', opened)
   await addRecentFile(filePath)
 }
 
@@ -315,6 +345,7 @@ async function handleExportEpub(): Promise<void> {
     filters: [{ name: 'EPUB', extensions: ['epub'] }]
   })
   if (!result.canceled && result.filePath) {
+    await fileCapabilities.grant(mainWindow!.webContents.id, result.filePath, ['read', 'write'])
     mainWindow?.webContents.send('export-epub', { filePath: result.filePath })
   }
 }
@@ -344,6 +375,7 @@ async function handleSaveAs(): Promise<void> {
         filePath = filePath + '.docx'
       }
     }
+    await fileCapabilities.grant(mainWindow!.webContents.id, filePath, ['read', 'write'])
     mainWindow?.webContents.send('file-save-as', { filePath })
   }
 }
@@ -369,6 +401,7 @@ async function handleExportMarkdown(): Promise<void> {
     filters: [{ name: 'Markdown', extensions: ['md'] }]
   })
   if (!result.canceled && result.filePath) {
+    await fileCapabilities.grant(mainWindow!.webContents.id, result.filePath, ['read', 'write'])
     mainWindow?.webContents.send('export-markdown', { filePath: result.filePath })
   }
 }
@@ -399,6 +432,9 @@ ipcMain.handle('vcs-commit', wrapIpcHandler(async (_e, message: string, content:
 
 ipcMain.handle('vcs-log', wrapIpcHandler(async () => {
   return vcsEngine.log()
+}))
+ipcMain.handle('vcs-history-snapshot', wrapIpcHandler(async (_event, view, content) => {
+  return vcsEngine.historySnapshot(view, content)
 }))
 
 ipcMain.handle('vcs-diff', wrapIpcHandler(async (_e, fromId?: string, toId?: string) => {
@@ -483,6 +519,7 @@ ipcMain.handle('vcs-export-patch', wrapIpcHandler(async (_e, fromId?: string, to
   return vcsEngine.exportPatch(fromId, toId)
 }))
 ipcMain.handle('vcs-export-patch-file', wrapIpcHandler(async (_e, filePath: string, fromId?: string, toId?: string) => {
+  filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   return vcsEngine.exportPatchFile(filePath, fromId, toId)
 }))
 ipcMain.handle('vcs-import-patch', wrapIpcHandler(async (_e, patchContent: string) => {
@@ -562,6 +599,7 @@ ipcMain.handle('plugin-builtin-code', wrapIpcHandler(async (_e, name: string) =>
 }))
 
 ipcMain.handle('agent-chat-stream', wrapIpcHandler(async (e, messages: Array<{ role: string; content: string }>, context?: { documentContent?: string; currentBranch?: string; selection?: string; storyboardContent?: string; currentFilePath?: string; documentId?: string; cursorContext?: string; sessionId?: string; protectedDocument?: boolean; streamToDocument?: boolean; skill?: string }) => {
+  if (context?.currentFilePath) context.currentFilePath = await fileCapabilities.assert(e.sender.id, context.currentFilePath, 'read')
   // Fire-and-forget: results come back via IPC events
   agentBridge.handleChatStream(assertChatMessages(messages), context, e.sender.id)
   return { started: true }
@@ -572,8 +610,10 @@ ipcMain.handle('agent-abort', wrapIpcHandler(async (e) => {
   return { aborted: count > 0, count }
 }))
 
-ipcMain.handle('agent-execute-tool', wrapIpcHandler(async (_e, toolName: string, args: Record<string, unknown>) => {
-  return agentBridge.executeTool(toolName, args)
+ipcMain.handle('agent-execute-tool', wrapIpcHandler(async (_e, toolName: string, args: Record<string, unknown>, context: unknown) => {
+  const captured = validateAgentDocumentContext(context)
+  if (captured.currentFilePath) captured.currentFilePath = await fileCapabilities.assert(_e.sender.id, captured.currentFilePath, 'read')
+  return agentBridge.executeScopedTool(assertIdentifier(toolName, 'toolName'), args, captured, _e.sender.id)
 }))
 
 ipcMain.handle('agent-confirm-tool', wrapIpcHandler(async (e, approved: boolean) => {
@@ -693,6 +733,7 @@ ipcMain.handle('ai-translate', wrapIpcHandler(async (_e, text: string, targetLan
 
 // Export operations
 ipcMain.handle('export-pdf', wrapIpcHandler(async (_e, filePath: string) => {
+  filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   if (!mainWindow) return { success: false, error: 'No window' }
   try {
     const pdfData = await mainWindow.webContents.printToPDF({
@@ -700,8 +741,7 @@ ipcMain.handle('export-pdf', wrapIpcHandler(async (_e, filePath: string) => {
       printBackground: true
     })
     if (pdfData) {
-      const { writeFile } = await import('fs/promises')
-      await writeFile(filePath, pdfData)
+      await atomicWriteFile(filePath, pdfData)
       return { success: true }
     }
     return { success: false, error: 'No PDF data' }
@@ -738,12 +778,13 @@ ipcMain.handle('compute-process-parallel', wrapIpcHandler(async (_e, pmJson: str
 
 
 ipcMain.handle('export-markdown', wrapIpcHandler(async (_e, filePath: string, htmlContent: string) => {
+  filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   try {
     const md = docStore.htmlToMarkdown(htmlContent)
     const { writeFile, mkdir } = await import('fs/promises')
     const { dirname } = await import('path')
     await mkdir(dirname(filePath), { recursive: true })
-    await writeFile(filePath, md, 'utf-8')
+    await atomicWriteFile(filePath, md)
     return { success: true }
   } catch (err) {
     return { success: false, error: (err as Error).message }
@@ -767,6 +808,7 @@ ipcMain.handle('template-list', wrapIpcHandler(async () => {
 }))
 
 ipcMain.handle('template-get', wrapIpcHandler(async (_e, name: string) => {
+  safeIdentifier(name)
   // Check custom templates first
   try {
     await ensureTemplatesDir()
@@ -801,30 +843,37 @@ ipcMain.handle('dialog-save-as', wrapIpcHandler(async (_e, formats?: Array<{ nam
       }
     }
   }
+  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
   return filePath || null
 }))
 
 ipcMain.handle('docx-import', wrapIpcHandler(async (_e, filePath: string) => {
-  return docStore.openFile(filePath)
+  filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'read')
+  const opened = await docStore.openFile(filePath)
+  await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
+  return opened
 }))
 
-ipcMain.handle('docx-save', wrapIpcHandler(async (_e, filePath: string, content: string) => {
-  await docStore.saveFile(filePath, content)
+ipcMain.handle('docx-save', wrapIpcHandler(async (_e, filePath: string, content: string, snapshot?: DocumentSnapshot) => {
+  filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
+  await docStore.saveFile(filePath, content, snapshot)
   await addRecentFile(filePath)
   pluginEngine.emitHook('onDocumentSave', { filePath, content })
   return { success: true }
 }))
 
-ipcMain.handle('dialog-open', wrapIpcHandler(async () => {
+ipcMain.handle('dialog-open', wrapIpcHandler(async (_e) => {
   const result = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openFile'],
     filters: [{ name: 'Documents', extensions: ['docx', 'html', 'txt', 'md'] }]
   })
   if (result.canceled) return null
-  return result.filePaths[0] || null
+  const filePath = result.filePaths[0]
+  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
+  return filePath || null
 }))
 
-ipcMain.handle('dialog-save', wrapIpcHandler(async () => {
+ipcMain.handle('dialog-save', wrapIpcHandler(async (_e) => {
   const result = await dialog.showSaveDialog(mainWindow!, {
     filters: [
       { name: 'Word Document', extensions: ['docx'] },
@@ -841,11 +890,16 @@ ipcMain.handle('dialog-save', wrapIpcHandler(async () => {
       }
     }
   }
+  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
   return filePath || null
 }))
 
-ipcMain.handle('recent-files', wrapIpcHandler(async () => {
-  return loadRecentFiles()
+ipcMain.handle('recent-files', wrapIpcHandler(async (_e) => {
+  const files = await loadRecentFiles()
+  for (const file of files) {
+    try { await fileCapabilities.grant(_e.sender.id, file, ['read']) } catch { /* unavailable recent file */ }
+  }
+  return files
 }))
 
 ipcMain.handle('recent-files-clear', wrapIpcHandler(async () => {
@@ -863,11 +917,13 @@ ipcMain.handle('custom-template-save', wrapIpcHandler(async (_e, name: string, c
 }))
 
 ipcMain.handle('custom-template-delete', wrapIpcHandler(async (_e, name: string) => {
+  safeIdentifier(name)
   const filePath = join(customTemplatesPath, `${name}.html`)
   try { await unlink(filePath); return true } catch { mainLog.warn('Failed to delete file', { filePath }); return false }
 }))
 
 ipcMain.handle('export-epub', wrapIpcHandler(async (_e, filePath: string, htmlContent: string) => {
+  filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   try {
     const { writeFile, mkdir } = await import('fs/promises')
     const { dirname } = await import('path')
@@ -1056,8 +1112,11 @@ ipcMain.handle('agent-profile-add', wrapIpcHandler(async (_e, profile: { name: s
 ipcMain.handle('agent-profile-delete', wrapIpcHandler(async (_e, id: string) => {
   return agentBridge.deleteProfile(id)
 }))
-ipcMain.handle('agent-multi-run', wrapIpcHandler(async (_e, documentId: string, userMessage: string, agentNames: string[], context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; cursorContext?: string }) => {
-  return agentBridge.runMultiAgent(documentId, userMessage, agentNames, context)
+ipcMain.handle('agent-multi-run', wrapIpcHandler(async (_e, documentId: string, userMessage: string, agentNames: string[], context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; protectedDocument?: boolean; sessionId?: string }) => {
+  if (!context || typeof context !== 'object' || Array.isArray(context)) throw new Error('Multi-agent document context is required')
+  const captured = validateAgentDocumentContext({ ...context, documentId })
+  if (captured.currentFilePath) captured.currentFilePath = await fileCapabilities.assert(_e.sender.id, captured.currentFilePath, 'read')
+  return agentBridge.runMultiAgent(captured.documentId, assertContent(userMessage), agentNames, captured, _e.sender.id)
 }))
 
 ipcMain.handle('agent-memory-get', wrapIpcHandler(async (_e, documentId: string) => {
@@ -1203,17 +1262,32 @@ ipcMain.handle('agent-mnesis-set-enabled', wrapIpcHandler(async (_e, enabled: bo
   await agentBridge.setMnesisEnabled(enabled)
   return agentBridge.mnesisStatus()
 }))
-ipcMain.handle('agent-orchestrate', wrapIpcHandler(async (_e, documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string }) => {
-  return agentBridge.orchestrate(documentId, userMessage, context)
+ipcMain.handle('agent-orchestrate', wrapIpcHandler(async (_e, documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; protectedDocument?: boolean; sessionId?: string }) => {
+  assertIdentifier(documentId, 'documentId')
+  assertContent(userMessage)
+  if (context !== undefined && (!context || typeof context !== 'object' || Array.isArray(context))) throw new Error('Invalid orchestration context')
+  if (context?.documentContent !== undefined && (typeof context.documentContent !== 'string' || context.documentContent.length > 16 * 1024 * 1024)) throw new Error('Invalid orchestration document content')
+  if (context?.selection !== undefined && typeof context.selection !== 'string') throw new Error('Invalid orchestration selection')
+  if (context?.currentBranch !== undefined) assertIdentifier(context.currentBranch, 'currentBranch')
+  assertOptionalIdentifier(context?.sessionId, 'sessionId')
+  if (context?.protectedDocument !== undefined) assertBoolean(context.protectedDocument)
+  if (context?.currentFilePath) context.currentFilePath = await fileCapabilities.assert(_e.sender.id, context.currentFilePath, 'read')
+  return agentBridge.orchestrate(documentId, userMessage, context, _e.sender.id)
 }))
 ipcMain.handle('agent-task-graph-cancel', wrapIpcHandler(async (_e, graphId: string) => {
-  agentBridge.cancelTaskGraph(graphId)
-  return { success: true }
+  return { success: agentBridge.cancelTaskGraph(assertIdentifier(graphId, 'graphId'), _e.sender.id) }
 }))
 
 ipcMain.handle('agent-inline-suggest', wrapIpcHandler(async (_e, documentContent: string, cursorPosition: number, contextBefore: string) => {
   return agentBridge.getInlineSuggestion(documentContent, cursorPosition, contextBefore)
 }))
+ipcMain.handle('agent-rewrite-selection', wrapIpcHandler(async (_e, instruction: string, selection: string) => {
+  if (typeof instruction !== 'string' || !instruction.trim() || instruction.length > 4000) throw new Error('Invalid rewrite instruction')
+  assertContent(selection)
+  if (!selection || selection.length > 500000) throw new Error('Invalid rewrite selection')
+  return agentBridge.rewriteSelection(instruction, selection)
+}))
+ipcMain.handle('agent-proactive-suggest', wrapIpcHandler(async (_e, text: string) => agentBridge.getProactiveSuggestion(text)))
 
 ipcMain.handle('agent-summarize', wrapIpcHandler(async (_e, documentContent: string, style: string, maxLength: number) => {
   return agentBridge.handleSummarize(documentContent, style, maxLength)
@@ -1291,10 +1365,37 @@ ipcMain.handle('agent-validate-stream', wrapIpcHandler(async (_e, sessionId: str
 
 // Renderer response to a main-initiated document content request (used by document_search)
 ipcMain.on('agent-doc-content-response', (_e, payload: { id: string; content: string; stale?: boolean }) => {
+  if (!trustedIpcSender(_e)) return
   if (payload && typeof payload.id === 'string' && typeof payload.content === 'string') {
     agentBridge.resolveDocumentTextRequest(payload.id, payload.content, payload.stale === true)
   }
 })
+ipcMain.on('agent-edit-receipt', (event, payload) => {
+  if (!trustedIpcSender(event)) return
+  if (payload && typeof payload.id === 'string') agentBridge.resolveEditReceipt(payload.id, payload.receipt)
+})
+ipcMain.on('backup-document-snapshots', (event, documents) => {
+  if (!trustedIpcSender(event) || !Array.isArray(documents) || documents.length > 50) return
+  let chars = 0
+  for (const doc of documents) {
+    if (!doc || typeof doc.documentId !== 'string' || !doc.documentId || typeof doc.title !== 'string' ||
+        typeof doc.content !== 'string' || (doc.isDirty !== undefined && typeof doc.isDirty !== 'boolean')) return
+    chars += doc.content.length
+    if (chars > 20 * 1024 * 1024) return
+  }
+  backupService.updateDocuments(documents)
+  void Promise.resolve().then(() => recoveryJournal.update(documents.filter((doc) => doc.isDirty === true))).catch((error) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('recovery-error', { message: (error as Error).message })
+  })
+})
+ipcMain.handle('recovery-load', wrapIpcHandler(async () => {
+  await recoveryJournal.flush()
+  return recoveryJournal.getSnapshot()
+}))
+ipcMain.handle('recovery-acknowledge', wrapIpcHandler(async (_event, sequence: number) => {
+  recoveryJournal.acknowledge(sequence)
+  return { success: true }
+}))
 
 ipcMain.handle('doc-stats', wrapIpcHandler(async (_e, htmlContent: string) => {
   // Delegate to Rust analysis when available
@@ -1363,13 +1464,12 @@ ipcMain.handle('doc-stats', wrapIpcHandler(async (_e, htmlContent: string) => {
   }
 }))
 
-let collabServer: { startServer: (port: number) => Record<string, unknown>; stopServer: () => Record<string, unknown>; getStatus: () => { running: boolean; port?: number; rooms?: Array<{ code: string; users: number }> }; generateRoomCode: () => string } | null = null
+let collabServer: typeof collaborationServer | null = null
 
 ipcMain.handle('collab-start', wrapIpcHandler(async (_e, port: number) => {
   try {
-    const serverModule = require('./collab-server')
-    const result = serverModule.startServer(port || 12345)
-    collabServer = serverModule
+    const result = await collaborationServer.startServer(port || 12345)
+    collabServer = collaborationServer
     return { success: true, ...result }
   } catch (err) {
     return { success: false, error: (err as Error).message }
@@ -1489,7 +1589,7 @@ function getResourcePath(subpath: string): string {
   // In development: resources are at project root
   // In production: resources are in the app's resources directory
   if (is.dev) {
-    // In dev, __dirname is out/main, so we need to go up two levels to project root
+    // The development main entry is emitted under out/main.
     return join(__dirname, '../../resources', subpath)
   } else {
     // In production, resources are in the app's resources directory
@@ -1578,7 +1678,7 @@ ipcMain.handle('docs-read', wrapIpcHandler(async (_e, filename: string) => {
 
 // Storyboard: companion .storyboard.md files
 ipcMain.handle('storyboard-read', wrapIpcHandler(async (_e, docFilePath: string) => {
-  const sbPath = docFilePath.replace(/\.\w+$/, '.storyboard.md')
+  const sbPath = await fileCapabilities.storyboard(_e.sender.id, docFilePath, 'read')
   try {
     const content = await readFile(sbPath, 'utf-8')
     return { success: true, content }
@@ -1588,14 +1688,14 @@ ipcMain.handle('storyboard-read', wrapIpcHandler(async (_e, docFilePath: string)
 }))
 
 ipcMain.handle('storyboard-write', wrapIpcHandler(async (_e, docFilePath: string, content: string) => {
-  const sbPath = docFilePath.replace(/\.\w+$/, '.storyboard.md')
-  await writeFile(sbPath, content, 'utf-8')
+  const sbPath = await fileCapabilities.storyboard(_e.sender.id, docFilePath, 'write')
+  await atomicWriteFile(sbPath, content)
   return { success: true }
 }))
 
 // ─── Bundle Export/Import (document + storyboard + memory as .lexiconzip) ───
 
-ipcMain.handle('bundle-save-dialog', wrapIpcHandler(async () => {
+ipcMain.handle('bundle-save-dialog', wrapIpcHandler(async (_e) => {
   const result = await dialog.showSaveDialog(mainWindow!, {
     filters: [{ name: 'Lexicon Bundle', extensions: ['lexiconzip'] }]
   })
@@ -1604,16 +1704,19 @@ ipcMain.handle('bundle-save-dialog', wrapIpcHandler(async () => {
   if (filePath && !filePath.endsWith('.lexiconzip')) {
     filePath = filePath + '.lexiconzip'
   }
+  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
   return filePath
 }))
 
-ipcMain.handle('bundle-open-dialog', wrapIpcHandler(async () => {
+ipcMain.handle('bundle-open-dialog', wrapIpcHandler(async (_e) => {
   const result = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openFile'],
     filters: [{ name: 'Lexicon Bundle', extensions: ['lexiconzip'] }]
   })
   if (result.canceled) return null
-  return result.filePaths[0] || null
+  const filePath = result.filePaths[0]
+  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read'])
+  return filePath || null
 }))
 
 ipcMain.handle('bundle-export', wrapIpcHandler(async (_e, options: {
@@ -1625,6 +1728,7 @@ ipcMain.handle('bundle-export', wrapIpcHandler(async (_e, options: {
   memoryEntries: Array<{ id: string; documentId: string; agentName: string; type: string; content: string; createdAt: number; source?: string; scope: string }>
   sessions?: Array<{ id: string; documentId: string; agentName: string; systemPrompt?: string; messages?: Array<{ role: string; content: string }>; createdAt?: number; updatedAt?: number }>
 }) => {
+  options.filePath = await fileCapabilities.assert(_e.sender.id, options.filePath, 'write')
   try {
     type AdmZipConstructor = new () => {
       addFile: (name: string, buf: Buffer) => void
@@ -1687,7 +1791,7 @@ ipcMain.handle('bundle-export', wrapIpcHandler(async (_e, options: {
     // manifest.json — written last
     zip.addFile('manifest.json', Buffer.from(JSON.stringify(manifest, null, 2), 'utf-8'))
 
-    await writeFile(options.filePath, zip.toBuffer())
+    await atomicWriteFile(options.filePath, zip.toBuffer())
     return { success: true, files: manifest.files }
   } catch (err) {
     return { success: false, error: (err as Error).message }
@@ -1695,6 +1799,7 @@ ipcMain.handle('bundle-export', wrapIpcHandler(async (_e, options: {
 }))
 
 ipcMain.handle('bundle-import', wrapIpcHandler(async (_e, zipFilePath: string) => {
+  zipFilePath = await fileCapabilities.assert(_e.sender.id, zipFilePath, 'read')
   try {
     type AdmZipConstructor = new () => {
       getEntries: () => Array<{ entryName: string; getData: () => Buffer }>
@@ -1830,6 +1935,7 @@ app.whenReady().then(async () => {
   pluginEngine.setMainWindow(mainWindow!)
   pluginEngine.init().catch((err) => console.error('Plugin engine init failed:', err))
   registerCloudIpcHandlers(mainWindow!)
+  backupService.startScheduledBackups()
   startAutoSave()
 
   // Start auto-update service

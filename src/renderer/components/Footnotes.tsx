@@ -13,7 +13,8 @@ const FootnoteReference = Node.create({
   addAttributes() {
     return {
       id: { default: null },
-      number: { default: 1 }
+      number: { default: 1 },
+      content: { default: '' }
     }
   },
 
@@ -39,7 +40,7 @@ const FootnoteReference = Node.create({
           state.doc.descendants((node: { type: { name: string } }) => {
             if (node.type.name === 'footnoteReference') count++
           })
-          const node = this.type.create({ id: `fn-${Date.now()}`, number: count + 1 })
+          const node = this.type.create({ id: `fn-${crypto.randomUUID()}`, number: count + 1 })
           if (dispatch) {
             dispatch(state.tr.replaceSelectionWith(node, false))
           }
@@ -125,7 +126,7 @@ export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
       const fns: Array<{ id: string; number: number; content: string }> = []
       editor.state.doc.descendants((node: any) => {
         if (node.type.name === 'footnoteReference') {
-          fns.push({ id: node.attrs.id, number: node.attrs.number, content: '' })
+          fns.push({ id: node.attrs.id, number: node.attrs.number, content: node.attrs.content || '' })
         }
       })
       setFootnotes(fns)
@@ -150,7 +151,14 @@ export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
             onBlur={(e) => {
               // Update footnote content in the document
               const text = e.currentTarget.textContent || ''
-              setFootnotes((prev) => prev.map((f) => f.id === fn.id ? { ...f, content: text } : f))
+              if (!editor) return
+              const tr = editor.state.tr
+              editor.state.doc.descendants((node, pos) => {
+                if (node.type.name === 'footnoteReference' && node.attrs.id === fn.id) {
+                  tr.setNodeMarkup(pos, undefined, { ...node.attrs, content: text })
+                }
+              })
+              editor.view.dispatch(tr)
             }}
           >
             {fn.content || 'Click to edit...'}

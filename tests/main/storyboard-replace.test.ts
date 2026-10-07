@@ -10,6 +10,7 @@ import { join } from 'path'
 import { AgentBridge } from '../../src/main/agent-bridge'
 import type { VcsEngine } from '../../src/main/vcs-engine'
 import type { DocumentStore } from '../../src/main/document-store'
+import { FileCapabilities } from '../../src/main/file-capabilities'
 
 const harness = vi.hoisted(() => ({ userData: '' }))
 
@@ -46,7 +47,7 @@ const STORYBOARD = [
   'The caravan leaves the mountains.'
 ].join('\n')
 
-beforeEach(() => {
+beforeEach(async () => {
   harness.userData = fs.mkdtempSync(join(tmpdir(), 'lexicon-sb-replace-'))
   vi.spyOn(console, 'log').mockImplementation(() => {})
   vi.spyOn(console, 'warn').mockImplementation(() => {})
@@ -59,6 +60,9 @@ beforeEach(() => {
   sbFile = join(harness.userData, 'novel.storyboard.md')
   fs.writeFileSync(docFile, 'placeholder', 'utf-8')
   fs.writeFileSync(sbFile, STORYBOARD, 'utf-8')
+  const capabilities = new FileCapabilities()
+  await capabilities.grant(1, docFile, ['read', 'write'])
+  bridge.setStoryboardFileAccess((_rendererId, path, permission) => capabilities.storyboard(1, path, permission))
 })
 
 afterEach(() => {

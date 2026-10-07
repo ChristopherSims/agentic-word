@@ -43,10 +43,18 @@ import type { GrammarIssue, ToneAnalysis } from '../utils/grammar-utils'
 import { WritingSuggestion, ReadabilityScore } from '../utils/writing-suggestions-utils'
 import type { ShortcutBinding } from '../utils/keyboard-shortcuts'
 import { getDefaultShortcuts } from '../utils/keyboard-shortcuts'
+import { resolveRevision, readRevisions } from '../extensions/revision-history'
 
 // Structured editor operation produced by agent tools, applied by EditorPanel
 export interface AgentEditorOperation {
-  type: 'insert' | 'replace' | 'format'
+  type: 'insert' | 'replace' | 'format' | 'batch' | 'structured'
+  operations?: AgentEditorOperation[]
+  tiptapOps?: import('../../shared/tiptap-tool-types').TiptapOp[]
+  documentId?: string
+  baseContent?: string
+  requestId?: string
+  expiresAt?: number
+  useRegex?: boolean
   content?: string
   search?: string
   replace?: string
@@ -116,6 +124,17 @@ function registerDocumentId(filePath: string, documentId: string): void {
   if (registry[filePath] === documentId) return
   registry[filePath] = documentId
   saveDocumentIdRegistry(registry)
+}
+function resolveOpenedDocumentId(filePath: string, sidecarId?: string): string {
+  if (!sidecarId) return resolveDocumentId(filePath)
+  const registry = loadDocumentIdRegistry()
+  if (Object.entries(registry).some(([path, id]) => path !== filePath && id === sidecarId)) {
+    // A copied file/sidecar pair must not share another document's memory/history.
+    const id = registry[filePath] && registry[filePath] !== sidecarId ? registry[filePath] : crypto.randomUUID()
+    registerDocumentId(filePath, id)
+    return id
+  }
+  return resolveDocumentId(filePath, sidecarId)
 }
 
 /**
@@ -587,8 +606,8 @@ interface AppState {
   setDirty: (dirty: boolean) => void
   markDirty: () => void
   markSaving: () => void
-  markSaved: () => void
-  markSaveFailed: (message: string) => void
+  markSaved: (tabId?: string, savedContent?: string, filePath?: string) => void
+  markSaveFailed: (message: string, tabId?: string) => void
   resetSaveStatus: () => void
   setFocusMode: (on: boolean) => void
   toggleFocusMode: () => void
@@ -1407,7 +1426,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   autoSyncEnabled: loadSetting('autoSyncEnabled', false),
   syncInterval: loadSetting('syncInterval', 300),
   selectiveSyncFolders: loadSetting('selectiveSyncFolders', []),
-  autoBackupEnabled: loadSetting('autoBackupEnabled', true),
+  autoBackupEnabled: loadSetting('autoBackupEnabled', false),
   backupFrequency: loadSetting('backupFrequency', 60),
   maxBackupVersions: loadSetting('maxBackupVersions', 30),
   backupRetentionDays: loadSetting('backupRetentionDays', 90),
@@ -1505,7 +1524,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     set((s) => ({
       documentContent: content,
       isDirty: true,
-      docTabs: syncActiveTabDirty(s.docTabs, s.activeTabId, true),
+      docTabs: s.docTabs.map((tab) => tab.id === s.activeTabId ? { ...tab, content, isDirty: true } : tab),
       ...(s.saveStatus === 'idle' || s.saveStatus === 'saved'
         ? { saveStatus: 'dirty' as const, saveError: null }
         : {})
@@ -1532,17 +1551,31 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     saveError: null,
     docTabs: syncActiveTabDirty(s.docTabs, s.activeTabId, true)
   })),
-  markSaved: () => set((s) => ({
-    isDirty: false,
-    saveStatus: 'saved' as const,
-    saveError: null,
-    docTabs: syncActiveTabDirty(s.docTabs, s.activeTabId, false)
-  })),
-  markSaveFailed: (message) => set((s) => ({
+  markSaved: (tabId, savedContent, filePath) => set((s) => {
+    const id = tabId ?? s.activeTabId
+    const active = id === s.activeTabId
+    const tab = s.docTabs.find((t) => t.id === id)
+    const content = active ? s.documentContent : tab?.content
+    const clean = savedContent === undefined || savedContent === content
+    const title = filePath?.split(/[\\/]/).pop()
+    return {
+      ...(active ? {
+        isDirty: !clean, saveStatus: clean ? 'saved' as const : 'dirty' as const, saveError: null,
+        ...(filePath ? { currentFilePath: filePath, documentTitle: title || s.documentTitle } : {})
+      } : {}),
+      docTabs: s.docTabs.map((t) => t.id === id ? {
+        ...t, isDirty: !clean,
+        ...(filePath ? { filePath, title: title || t.title } : {})
+      } : t)
+    }
+  }),
+  markSaveFailed: (message, tabId) => set((s) => ({
+    ...(tabId && tabId !== s.activeTabId ? {} : {
     isDirty: true,
     saveStatus: 'error' as const,
     saveError: message,
-    docTabs: syncActiveTabDirty(s.docTabs, s.activeTabId, true)
+    }),
+    docTabs: syncActiveTabDirty(s.docTabs, tabId ?? s.activeTabId, true)
   })),
   resetSaveStatus: () => set((s) => ({
     isDirty: false,
@@ -1592,7 +1625,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
 
   addPendingChange: (change) => {
     const id = crypto.randomUUID()
-    const pending: PendingChange = { ...change, id, timestamp: Date.now(), status: 'pending' }
+    const pending: PendingChange = { documentId: get().getActiveDocumentId(), ...change, id, timestamp: Date.now(), status: 'pending' }
     set((s) => ({ pendingChanges: [...s.pendingChanges, pending], activePendingChangeId: id }))
     return id
   },
@@ -1601,6 +1634,10 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     const state = get()
     const change = state.pendingChanges.find((c) => c.id === id)
     if (!change || change.status !== 'pending') return
+    if (change.documentId !== state.getActiveDocumentId() || change.contentBefore !== state.documentContent) {
+      state.addToast('warning', 'This proposal is stale. Request a new edit against the current document.')
+      return
+    }
     set((s) => ({
       documentContent: change.contentAfter, isDirty: true, saveStatus: 'dirty', saveError: null,
       pendingChanges: s.pendingChanges.map((c) => c.id === id ? { ...c, status: 'accepted' as const } : c),
@@ -1615,7 +1652,6 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     const change = state.pendingChanges.find((c) => c.id === id)
     if (!change || change.status !== 'pending') return
     set((s) => ({
-      documentContent: change.contentBefore,
       pendingChanges: s.pendingChanges.map((c) => c.id === id ? { ...c, status: 'rejected' as const } : c),
       activePendingChangeId: s.pendingChanges.find((c) => c.id !== id && c.status === 'pending')?.id || null
     }))
@@ -1623,25 +1659,16 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
 
   acceptAllPendingChanges: () => {
     const state = get()
-    const pendingChanges = state.pendingChanges.filter((c) => c.status === 'pending')
-    if (pendingChanges.length === 0) return
-    const lastChange = pendingChanges[pendingChanges.length - 1]
-    set({
-      documentContent: lastChange.contentAfter, isDirty: true, saveStatus: 'dirty', saveError: null,
-      pendingChanges: state.pendingChanges.map((c) => c.status === 'pending' ? { ...c, status: 'accepted' as const } : c),
-      activePendingChangeId: null
-    })
-    // Update word counts separately
-    setTimeout(() => updateDocumentStats(lastChange.contentAfter), 0)
+    for (const change of state.pendingChanges.filter((c) => c.status === 'pending')) {
+      get().acceptPendingChange(change.id)
+    }
   },
 
   rejectAllPendingChanges: () => {
     const state = get()
     const pendingChanges = state.pendingChanges.filter((c) => c.status === 'pending')
     if (pendingChanges.length === 0) return
-    const firstChange = pendingChanges[0]
     set({
-      documentContent: firstChange.contentBefore,
       pendingChanges: state.pendingChanges.map((c) => c.status === 'pending' ? { ...c, status: 'rejected' as const } : c),
       activePendingChangeId: null
     })
@@ -1759,7 +1786,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     // Stable identity (memory.md §6.1): reopening a known file path resolves
     // its existing documentId; unsaved documents mint their own. Legacy
     // path-keyed memory is migrated to the documentId on first resolution.
-    const documentId = resolveDocumentId(tab.filePath ?? null, tab.documentId)
+    const documentId = tab.filePath ? resolveOpenedDocumentId(tab.filePath, tab.documentId) : resolveDocumentId(null, tab.documentId)
     if (tab.filePath) rekeyMemory(tab.filePath, documentId)
     // Opened files arrive with content — count immediately, don't wait for the first edit
     const { words, chars } = countWords(tab.content)
@@ -1893,7 +1920,9 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
       // an existing documentId is kept (and registered under the new path);
       // a first save resolves or mints one for the path.
       if (updates.filePath !== undefined) {
-        const documentId = resolveDocumentId(updates.filePath, t.documentId)
+        const documentId = updates.filePath && updates.documentId
+          ? resolveOpenedDocumentId(updates.filePath, updates.documentId)
+          : resolveDocumentId(updates.filePath, t.documentId)
         if (updates.filePath && t.filePath !== updates.filePath) {
           // Save As to a different path: the old file on disk is now a separate
           // document, so unregister it — reopening it mints a fresh identity
@@ -2084,18 +2113,28 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     const id = crypto.randomUUID()
     set((s) => ({ trackedChanges: [...s.trackedChanges, { ...change, id, timestamp: Date.now(), accepted: false, rejected: false }] }))
   },
-  acceptTrackedChange: (id) => set((s) => ({
-    trackedChanges: s.trackedChanges.map((c) => c.id === id ? { ...c, accepted: true } : c)
-  })),
-  rejectTrackedChange: (id) => set((s) => ({
-    trackedChanges: s.trackedChanges.map((c) => c.id === id ? { ...c, rejected: true } : c)
-  })),
-  acceptAllTrackedChanges: () => set((s) => ({
-    trackedChanges: s.trackedChanges.map((c) => c.accepted || c.rejected ? c : { ...c, accepted: true })
-  })),
-  rejectAllTrackedChanges: () => set((s) => ({
-    trackedChanges: s.trackedChanges.map((c) => c.accepted || c.rejected ? c : { ...c, rejected: true })
-  })),
+  acceptTrackedChange: (id) => {
+    const editor = get().editor
+    if (!editor) return
+    resolveRevision(editor, id, false)
+    set({ trackedChanges: readRevisions(editor.state.doc) })
+  },
+  rejectTrackedChange: (id) => {
+    const editor = get().editor
+    if (!editor) return
+    try {
+      resolveRevision(editor, id, true)
+      set({ trackedChanges: readRevisions(editor.state.doc) })
+    } catch (error) {
+      get().addToast('warning', (error as Error).message)
+    }
+  },
+  acceptAllTrackedChanges: () => {
+    for (const change of get().trackedChanges) if (!change.accepted && !change.rejected) get().acceptTrackedChange(change.id)
+  },
+  rejectAllTrackedChanges: () => {
+    for (const change of [...get().trackedChanges].reverse()) if (!change.accepted && !change.rejected) get().rejectTrackedChange(change.id)
+  },
 
   setAutocorrectEnabled: (on) => saveSetting('autocorrectEnabled', on, set, { autocorrectEnabled: on }),
   setSmartQuotesEnabled: (on) => saveSetting('smartQuotesEnabled', on, set, { smartQuotesEnabled: on }),
@@ -2277,6 +2316,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     const state = get()
     const review = state.pendingAgentReviews.find(r => r.id === id)
     if (review) {
+      if (review.requestId) window.wordapp?.agent.editReceipt(review.requestId, { status: 'rejected' })
       // Auto-capture correction from rejected edit
       const description = review.type === 'replace'
         ? `User rejected replacement of "${(review.search || '').slice(0, 60)}" with "${(review.replace || '').slice(0, 60)}"`
@@ -2863,3 +2903,32 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
 
 // Export alias for convenience in components
 export const useStore = useAppStore
+
+// Preload reads this shared-origin key synchronously at invocation time, so
+// history commands cannot inherit the previously selected tab's scope.
+const publishDocumentScope = () => {
+  if (typeof window === 'undefined' || !window.localStorage?.getItem) return
+  const id = useAppStore.getState().getActiveDocumentId()
+  if (window.localStorage.getItem('lexicon-active-document-id') !== id) window.localStorage.setItem('lexicon-active-document-id', id)
+}
+publishDocumentScope()
+useAppStore.subscribe(publishDocumentScope)
+
+let backupSnapshotTimer: ReturnType<typeof setTimeout> | undefined
+export function publishBackupSnapshots(): void {
+  if (typeof window === 'undefined') return
+  const current = useAppStore.getState()
+  const docs = current.autoBackupEnabled ? current.docTabs
+    .filter((tab) => tab.type !== 'storyboard' && tab.documentId && !current.isDocumentProtected(tab.documentId))
+    .map((tab) => ({ documentId: tab.documentId!, title: tab.title, content: tab.content, isDirty: tab.isDirty })) : []
+  window.wordapp?.backupSnapshots?.(docs)
+}
+useAppStore.subscribe((state, previous) => {
+  if (state.documentContent === previous.documentContent && state.docTabs === previous.docTabs &&
+      state.autoBackupEnabled === previous.autoBackupEnabled && state.protectedRevision === previous.protectedRevision) return
+  if (backupSnapshotTimer) return
+  backupSnapshotTimer = setTimeout(() => {
+    backupSnapshotTimer = undefined
+    publishBackupSnapshots()
+  }, 250)
+})

@@ -51,7 +51,7 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
       }
       providerStatuses.set(provider, status)
       mainWindow.webContents.send('cloud:status-changed', Array.from(providerStatuses.values()))
-      return { success: true, token }
+      return { success: true }
     } catch (error) {
       return { success: false, error: (error as Error).message }
     }
@@ -94,6 +94,8 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
    */
   ipcMain.handle('cloud:sync-start', async (_event, provider: string, interval: number) => {
     try {
+      // Refuse before setting status or creating a timer for an unavailable adapter.
+      await cloudStorageService.startSync()
       await oauthService.getAccessToken(provider)
       
       // Stop existing timer if any
@@ -229,9 +231,9 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
   /**
    * Backup: Create manual backup
    */
-  ipcMain.handle('cloud:backup-create', async (_event, title: string, content: string) => {
+  ipcMain.handle('cloud:backup-create', async (_event, title: string, content: string, documentId?: string) => {
     try {
-      const backup = backupService.createBackup(title, content)
+      const backup = backupService.createBackup(title, content, undefined, documentId)
       return { success: true, backup }
     } catch (error) {
       return { success: false, error: (error as Error).message }
@@ -256,6 +258,7 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
   ipcMain.handle('cloud:backup-restore', async (_event, documentTitle: string, backupId: string) => {
     try {
       const backup = backupService.restoreBackup(documentTitle, backupId)
+      if (!backup) return { success: false, error: 'Backup not found' }
       return { success: true, backup }
     } catch (error) {
       return { success: false, error: (error as Error).message }

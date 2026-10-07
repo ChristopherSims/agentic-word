@@ -77,8 +77,8 @@ async function main() {
   const userData = mkdtempSync(join(tmpdir(), 'lexicon-electron-smoke-'))
   const env = {
     ...process.env,
-    // Electron derives app.getPath('userData') from %APPDATA% on Windows (and
-    // HOME/XDG elsewhere) — isolate it so the smoke never touches real data.
+    LEXICON_USER_DATA_DIR: userData,
+    // Environment fallbacks do not reliably change Electron paths on Windows.
     ...(process.platform === 'win32'
       ? { APPDATA: userData, LOCALAPPDATA: userData }
       : { HOME: userData, XDG_CONFIG_HOME: userData }),
@@ -88,6 +88,8 @@ async function main() {
   let app
   try {
     app = await electron.launch({ executablePath, args, env, timeout: TIMEOUT })
+    const actualUserData = await app.evaluate(({ app }) => app.getPath('userData'))
+    if (actualUserData !== userData) throw new Error('This build does not support isolated smoke-test userData; refusing to test its default profile')
     const page = await app.firstWindow({ timeout: TIMEOUT })
     await page.waitForFunction(() => Boolean(window.wordapp?.agent), null, { timeout: TIMEOUT })
     ok('app booted; preload bridge (window.wordapp.agent) is available')

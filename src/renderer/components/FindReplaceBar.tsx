@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback, type FC } from 'react'
 import { type Editor } from '@tiptap/react'
 import { useAppStore } from '../store/app-store'
+import { searchDocument } from '../utils/document-search'
 
 interface FindReplaceBarProps {
   editor: Editor | null
@@ -26,16 +27,10 @@ export const FindReplaceBar: FC<FindReplaceBarProps> = ({ editor }) => {
   const doSearch = useCallback(() => {
     if (!editor || !findQuery) { setFindResults(0, 0); return }
 
-    const doc = editor.state.doc
-    const text = doc.textContent
     let count = 0
 
     try {
-      const flags = findCaseSensitive ? 'g' : 'gi'
-      const pattern = findUseRegex ? findQuery : findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const regex = new RegExp(pattern, flags)
-      const matches = text.match(regex)
-      count = matches ? matches.length : 0
+      count = searchDocument(editor.state.doc, findQuery, findUseRegex, findCaseSensitive).length
     } catch {
       count = 0
     }
@@ -48,34 +43,21 @@ export const FindReplaceBar: FC<FindReplaceBarProps> = ({ editor }) => {
     const nextIdx = findCurrentIndex >= findResults ? 1 : findCurrentIndex + 1
     setFindResults(findResults, nextIdx)
 
-    // Use browser find to select the text
-    const { state } = editor
-    const doc = state.doc
-    const text = doc.textContent
-    try {
-      const flags = findCaseSensitive ? 'g' : 'gi'
-      const pattern = findUseRegex ? findQuery : findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const regex = new RegExp(pattern, flags)
-      let matchIdx = 0
-      let m: RegExpExecArray | null
-      while ((m = regex.exec(text)) !== null) {
-        matchIdx++
-        if (matchIdx === nextIdx && m) {
-          // Find position in the document
-          const pos = findTextPosition(doc, m[0], m.index)
-          if (pos !== null) {
-            editor.chain().focus().setTextSelection({ from: pos, to: pos + m[0].length }).run()
-          }
-          break
-        }
-      }
-    } catch { /* ignore regex errors */ }
+    selectMatch(nextIdx)
   }
 
   const handleFindPrev = () => {
     if (!editor || findResults === 0) return
     const prevIdx = findCurrentIndex <= 1 ? findResults : findCurrentIndex - 1
     setFindResults(findResults, prevIdx)
+    selectMatch(prevIdx)
+  }
+  const selectMatch = (index: number) => {
+    if (!editor) return
+    try {
+      const match = searchDocument(editor.state.doc, findQuery, findUseRegex, findCaseSensitive)[index - 1]
+      if (match) editor.chain().focus().setTextSelection(match).run()
+    } catch { /* invalid query */ }
   }
 
   const handleReplace = () => {
@@ -85,7 +67,9 @@ export const FindReplaceBar: FC<FindReplaceBarProps> = ({ editor }) => {
     const selectedText = state.doc.textBetween(from, to)
 
     if (selectedText && matchesQuery(selectedText)) {
-      editor.chain().focus().insertContentAt({ from, to }, replaceQuery).run()
+      const tr = editor.state.tr
+      tr.insertText(replaceQuery, from, to)
+      editor.view.dispatch(tr)
     }
     handleFindNext()
   }
@@ -93,21 +77,11 @@ export const FindReplaceBar: FC<FindReplaceBarProps> = ({ editor }) => {
   const handleReplaceAll = () => {
     if (!editor || !findQuery) return
 
-    const { state } = editor
-    const doc = state.doc
-    const html = editor.getHTML()
-
     try {
-      const flags = findCaseSensitive ? 'g' : 'gi'
-      const pattern = findUseRegex ? findQuery : findQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      const regex = new RegExp(pattern, flags)
-
-      // Replace in text nodes within the HTML — simple approach via HTML string
-      const newHtml = html.replace(regex, replaceQuery)
-      if (newHtml !== html) {
-        editor.commands.setContent(newHtml)
-        useAppStore.getState().setDocumentContent(newHtml)
-      }
+      const matches = searchDocument(editor.state.doc, findQuery, findUseRegex, findCaseSensitive, replaceQuery)
+      const tr = editor.state.tr
+      for (const match of matches.reverse()) tr.insertText(match.replacement, match.from, match.to)
+      if (tr.docChanged) editor.view.dispatch(tr)
     } catch { /* ignore regex errors */ }
 
     setFindResults(0, 0)
@@ -156,29 +130,4 @@ export const FindReplaceBar: FC<FindReplaceBarProps> = ({ editor }) => {
       </div>
     </div>
   )
-}
-
-function findTextPosition(doc: import('@tiptap/pm/model').Node, searchText: string, textOffset: number): number | null {
-  let currentOffset = 0
-  let foundPos: number | null = null
-
-  doc.descendants((node, pos) => {
-    if (foundPos !== null) return false
-    if (!node.isText) return true
-
-    const nodeText = node.text || ''
-    const nodeStart = currentOffset
-    const nodeEnd = currentOffset + nodeText.length
-
-    if (textOffset >= nodeStart && textOffset < nodeEnd) {
-      const localOffset = textOffset - nodeStart
-      foundPos = pos + localOffset
-      return false
-    }
-
-    currentOffset += nodeText.length
-    return true
-  })
-
-  return foundPos
 }

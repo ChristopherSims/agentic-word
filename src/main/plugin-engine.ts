@@ -3,6 +3,7 @@ import { existsSync } from 'fs'
 import { join } from 'path'
 import { app, BrowserWindow } from 'electron'
 import { v4 as uuid } from 'uuid'
+import { safeIdentifier } from './safe-path'
 import type {
   PluginManifest,
   PluginPermission,
@@ -77,6 +78,7 @@ export class PluginEngine {
     if (!/^[a-z0-9-]+$/.test(manifest.name)) {
       throw new Error('Plugin name must be lowercase alphanumeric with hyphens')
     }
+    if (!/^[a-zA-Z0-9_-]+\.js$/.test(manifest.entry)) throw new Error('Plugin entry must be a JavaScript filename without directories')
     const validPerms: PluginPermission[] = ['document:read', 'document:write', 'clipboard:read', 'clipboard:write', 'ui:toolbar', 'ui:commands', 'vcs:read', 'agent:read']
     for (const p of manifest.permissions || []) {
       if (!validPerms.includes(p)) throw new Error(`Invalid permission: ${p}`)
@@ -87,52 +89,13 @@ export class PluginEngine {
     }
   }
 
-  // Plugins run in a sandboxed context via Function constructor —
-  // they cannot access require, process, or Node globals.
+  // Fail closed until an isolated runtime with brokered capabilities exists.
+  // Neither Function nor node:vm is a security boundary for untrusted plugins.
   private async loadPluginRuntime(pluginName: string): Promise<void> {
     const instance = this.plugins.get(pluginName)
     if (!instance) return
-
-    const entryPath = join(instance.dir, instance.manifest.entry)
-    if (!existsSync(entryPath)) {
-      instance.lastError = `Entry file not found: ${instance.manifest.entry}`
-      return
-    }
-
-    try {
-      const code = await readFile(entryPath, 'utf-8')
-
-      // Create sandboxed API surface based on permissions
-      const api = this.createSandboxedAPI(pluginName, instance.manifest.permissions)
-
-      // Execute in sandboxed context via Function constructor
-      const sandboxedFn = new Function(
-        'api', 'hooks', 'console',
-        `"use strict";\n${code}\nreturn typeof init === 'function' ? init(api, hooks) : {}`
-      )
-
-      const hooks: Record<string, (handler: (data: PluginHookEvent[keyof PluginHookEvent]) => PluginHookEvent[keyof PluginHookEvent] | void) => void> = {}
-      for (const hookName of instance.manifest.hooks) {
-        hooks[hookName] = (handler) => {
-          if (!this.hookHandlers.has(hookName)) {
-            this.hookHandlers.set(hookName, new Map())
-          }
-          this.hookHandlers.get(hookName)!.set(pluginName, handler)
-        }
-      }
-
-      // Safe console
-      const safeConsole = {
-        log: (...args: unknown[]) => console.log(`[plugin:${pluginName}]`, ...args),
-        error: (...args: unknown[]) => console.error(`[plugin:${pluginName}]`, ...args),
-        warn: (...args: unknown[]) => console.warn(`[plugin:${pluginName}]`, ...args)
-      }
-
-      sandboxedFn(api, hooks, safeConsole)
-    } catch (err) {
-      instance.lastError = `Runtime error: ${(err as Error).message}`
-      console.error(`Plugin ${pluginName} runtime error:`, err)
-    }
+    instance.manifest.enabled = false
+    instance.lastError = 'Plugin execution is disabled until an isolated capability-brokered runtime is available.'
   }
 
   private createSandboxedAPI(pluginName: string, permissions: PluginPermission[]): {
@@ -274,6 +237,7 @@ export class PluginEngine {
   }
 
   async uninstallPlugin(name: string): Promise<boolean> {
+    safeIdentifier(name)
     const instance = this.plugins.get(name)
     if (!instance) return false
 
@@ -298,10 +262,9 @@ export class PluginEngine {
   async enablePlugin(name: string): Promise<boolean> {
     const instance = this.plugins.get(name)
     if (!instance) return false
-    instance.manifest.enabled = true
-    await this.savePluginManifest(name)
     await this.loadPluginRuntime(name)
-    return true
+    await this.savePluginManifest(name)
+    return false
   }
 
   async disablePlugin(name: string): Promise<boolean> {

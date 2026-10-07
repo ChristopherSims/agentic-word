@@ -6,6 +6,7 @@ import SettingsIcon from '@mui/icons-material/Settings'
 import NavigateBeforeIcon from '@mui/icons-material/NavigateBefore'
 import NavigateNextIcon from '@mui/icons-material/NavigateNext'
 import { useAppStore } from '../store/app-store'
+import DOMPurify from 'dompurify'
 
 const PAGE_WIDTH = 816  // 8.5" at 96dpi
 const PAGE_HEIGHT = 1056 // 11" at 96dpi
@@ -21,6 +22,7 @@ export const PrintPreview: FC = () => {
   const [hfDialogOpen, setHfDialogOpen] = useState(false)
   const [localHF, setLocalHF] = useState(pageHeaderFooter)
   const previewRef = useRef<HTMLDivElement>(null)
+  const safeContent = DOMPurify.sanitize(documentContent, { FORBID_TAGS: ['iframe', 'object', 'embed', 'form'], FORBID_ATTR: ['srcset'] })
 
   useEffect(() => {
     if (printPreviewOpen) {
@@ -86,7 +88,7 @@ export const PrintPreview: FC = () => {
     const printWin = window.open('', '_blank')
     if (!printWin) return
     printWin.document.write(`
-      <html><head><title>${documentTitle}</title>
+      <html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>${DOMPurify.sanitize(documentTitle, { ALLOWED_TAGS: [] })}</title>
       <style>
         @page { size: letter; margin: 1in; }
         body { font-family: 'Georgia', serif; font-size: 12pt; line-height: 1.5; color: #000; }
@@ -99,7 +101,7 @@ export const PrintPreview: FC = () => {
         [data-page-break] { page-break-after: always; }
         .no-print { display: none; }
       </style></head><body>
-      ${documentContent}
+      ${safeContent}
       </body></html>
     `)
     printWin.document.close()
@@ -125,7 +127,7 @@ export const PrintPreview: FC = () => {
       }}>
         {renderHeader()}
         <Box sx={{ flex: 1, overflow: 'hidden', px: `${MARGIN_LEFT / PAGE_WIDTH * 100}%`, py: 1, fontSize: 11, lineHeight: 1.5, fontFamily: 'Georgia, serif' }}>
-          {p === 1 && <div className="tiptap" dangerouslySetInnerHTML={{ __html: documentContent || '<p></p>' }} style={{ fontSize: 11 }} />}
+          {p === 1 && <div className="tiptap" dangerouslySetInnerHTML={{ __html: safeContent || '<p></p>' }} style={{ fontSize: 11 }} />}
           {p > 1 && <Typography variant="caption" color="text.secondary">[Page {p} content continues]</Typography>}
         </Box>
         {renderFooter(p)}

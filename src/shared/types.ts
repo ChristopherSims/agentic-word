@@ -677,7 +677,7 @@ export interface AttributedEdit {
 
 export interface TrackedChange {
   id: string
-  type: 'insert' | 'delete'
+  type: 'insert' | 'delete' | 'format'
   from: number
   to: number
   text: string
@@ -724,6 +724,7 @@ export interface PageHeaderFooter {
 }
 
 export interface PendingChange {
+  documentId?: string
   id: string
   toolName: string
   args: Record<string, unknown>
@@ -763,6 +764,8 @@ export interface FileSaveAsEvent {
 export interface FileOpenedEvent {
   filePath: string
   content: string
+  documentId?: string
+  warnings?: string[]
 }
 
 /** Export markdown event from main process to renderer */

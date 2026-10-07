@@ -56,6 +56,7 @@ export interface RunHandle {
 
 interface RunState {
   scope: RunScope
+  expectedSnapshotHash: string
   controller: AbortController
   pendingApproval: PendingApproval | null
 }
@@ -80,18 +81,27 @@ export class RunRegistry {
       protected: input.protected ?? false
     }
     const controller = new AbortController()
-    this.runs.set(runId, { scope, controller, pendingApproval: null })
+    this.runs.set(runId, { scope, expectedSnapshotHash: scope.snapshotHash, controller, pendingApproval: null })
     this.order.push(runId)
     return { runId, scope, signal: controller.signal }
   }
 
   end(runId: string): void {
+    this.runs.get(runId)?.pendingApproval?.resolve(false)
     this.runs.delete(runId)
     this.order = this.order.filter((id) => id !== runId)
   }
 
   get(runId: string): RunState | undefined {
     return this.runs.get(runId)
+  }
+  expectedSnapshotHash(runId: string): string {
+    return this.runs.get(runId)?.expectedSnapshotHash || ''
+  }
+  acknowledgeRevision(runId: string, snapshotHash: string): void {
+    const run = this.runs.get(runId)
+    if (!run || run.controller.signal.aborted || !/^[a-f0-9]{64}$/.test(snapshotHash)) throw new Error('Invalid run revision acknowledgment')
+    run.expectedSnapshotHash = snapshotHash
   }
 
   size(): number {
@@ -117,6 +127,9 @@ export class RunRegistry {
   activeSignal(): AbortSignal | undefined {
     const id = this.activeRunId()
     return id ? this.runs.get(id)?.controller.signal : undefined
+  }
+  signalFor(runId: string): AbortSignal | undefined {
+    return this.runs.get(runId)?.controller.signal
   }
 
   isAborted(): boolean {

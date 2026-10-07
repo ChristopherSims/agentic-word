@@ -1,4 +1,4 @@
-import { Extension } from '@tiptap/core'
+import { Extension, Node, Mark, mergeAttributes } from '@tiptap/core'
 import { Plugin, PluginKey } from '@tiptap/pm/state'
 import { type Node as PmNode } from '@tiptap/pm/model'
 import { Decoration, DecorationSet } from '@tiptap/pm/view'
@@ -18,17 +18,19 @@ declare module '@tiptap/core' {
   }
 }
 
-export const PageBreak = Extension.create({
+export const PageBreak = Node.create({
   name: 'pageBreak',
-
-  addOptions() { return { indent: false } },
+  group: 'block',
+  atom: true,
+  parseHTML() { return [{ tag: 'div[data-page-break]' }] },
+  renderHTML() {
+    return ['div', { 'data-page-break': 'true', style: 'page-break-after: always', contenteditable: 'false' }, '--- Page Break ---']
+  },
 
   addCommands() {
     return {
-      insertPageBreak: () => ({ editor }) => {
-        editor.chain().focus().insertContent('<div data-page-break="true" style="page-break-after: always; border: none; border-top: 1px dashed #999; margin: 1em 0; text-align: center; color: #999; font-size: 10px;" contenteditable="false">--- Page Break ---</div><p></p>').run()
-        return true
-      }
+      insertPageBreak: () => ({ commands }) =>
+        commands.insertContent([{ type: this.name }, { type: 'paragraph' }])
     }
   }
 })
@@ -169,13 +171,16 @@ export const Autocorrect = Extension.create({
 
 // ─── Comment Mark extension ───
 // Marks a text range with a comment thread highlight
-export const CommentMark = Extension.create({
+export const CommentMark = Mark.create({
   name: 'commentMark',
 
   addOptions() { return { HTMLAttributes: { class: 'comment-highlight' } } },
+  addAttributes() {
+    return { 'data-comment-id': { default: null } }
+  },
 
   parseHTML() { return [{ tag: 'span[data-comment-id]' }] },
-  renderHTML({ HTMLAttributes }: { HTMLAttributes: Record<string, unknown> }) { return ['span', { ...HTMLAttributes, class: 'comment-highlight' }, 0] },
+  renderHTML({ HTMLAttributes }) { return ['span', mergeAttributes(this.options.HTMLAttributes, HTMLAttributes), 0] },
 
   addCommands() {
     return {

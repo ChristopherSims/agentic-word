@@ -3,43 +3,11 @@ import { Box, Paper, Typography, IconButton, Button, Chip, Tooltip } from '@mui/
 import CloseIcon from '@mui/icons-material/Close'
 import ArrowBackIcon from '@mui/icons-material/ArrowBack'
 import { useAppStore } from '../store/app-store'
+import { boundedWordDiff } from '../../shared/bounded-diff'
 
 // Word-level diff utility
 function wordDiff(oldText: string, newText: string): Array<{ type: 'same' | 'add' | 'delete'; text: string }> {
-  const oldWords = oldText.split(/(\s+)/)
-  const newWords = newText.split(/(\s+)/)
-  const result: Array<{ type: 'same' | 'add' | 'delete'; text: string }> = []
-
-  // Simple LCS-based diff
-  const m = oldWords.length
-  const n = newWords.length
-
-  // Build DP table
-  const dp: number[][] = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0))
-  for (let i = m - 1; i >= 0; i--) {
-    for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] = oldWords[i] === newWords[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
-    }
-  }
-
-  // Backtrack
-  let i = 0, j = 0
-  while (i < m && j < n) {
-    if (oldWords[i] === newWords[j]) {
-      result.push({ type: 'same', text: oldWords[i] })
-      i++; j++
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      result.push({ type: 'delete', text: oldWords[i] })
-      i++
-    } else {
-      result.push({ type: 'add', text: newWords[j] })
-      j++
-    }
-  }
-  while (i < m) { result.push({ type: 'delete', text: oldWords[i++] }) }
-  while (j < n) { result.push({ type: 'add', text: newWords[j++] }) }
-
-  return result
+  return boundedWordDiff(oldText, newText)
 }
 
 // Escape text before injecting into the diff markup.

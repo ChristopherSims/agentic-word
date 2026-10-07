@@ -1,0 +1,8 @@
+{
+  "extends": "./tsconfig.node.json",
+  "compilerOptions": {
+    "composite": false,
+    "rootDir": "."
+  },
+  "include": ["mcp-server.ts", "src/shared/mcp-document.ts", "src/shared/safe-regex.ts", "src/shared/tool-validation.ts"]
+}

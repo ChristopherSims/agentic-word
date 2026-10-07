@@ -13,6 +13,7 @@ let ydoc: Y.Doc | null = null
 let wsProvider: WebsocketProvider | null = null
 let awareness: AwarenessLike | null = null
 let cursorBroadcastInterval: ReturnType<typeof setInterval> | null = null
+let documentId: string | null = null
 
 /**
  * Connect to a collab room.
@@ -20,6 +21,11 @@ let cursorBroadcastInterval: ReturnType<typeof setInterval> | null = null
  */
 export function connectCollab(roomCode: string, userName: string, userColor: string, serverUrl: string): Y.Doc | null {
   try {
+    const destination = new URL(serverUrl)
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(destination.hostname)
+    if (destination.protocol !== 'wss:' && !(destination.protocol === 'ws:' && loopback)) throw new Error('Remote collaboration requires TLS')
+    disconnectCollab()
+    documentId = useAppStore.getState().getActiveDocumentId()
     ydoc = new Y.Doc()
 
     // Connect to WebSocket server
@@ -29,6 +35,9 @@ export function connectCollab(roomCode: string, userName: string, userColor: str
     })
 
     awareness = wsProvider.awareness
+    wsProvider.on('status', ({ status }: { status: string }) => {
+      useAppStore.getState().setCollabConnected(status === 'connected')
+    })
 
     // Set local user info in awareness (used by CollaborationCursor)
     awareness.setLocalStateField('user', { name: userName, color: userColor })
@@ -80,17 +89,10 @@ export function connectCollab(roomCode: string, userName: string, userColor: str
         const pos = editor?.editorView?.state?.selection?.from ?? 0
         const sel = editor?.editorView?.state?.selection
         const selection = sel && sel.from !== sel.to ? { from: sel.from, to: sel.to } : undefined
-        const msg = JSON.stringify({
-          type: 'cursor-update',
-          userId: `local-${Date.now()}`,
-          position: pos,
-          selection
-        })
-        wsProvider.ws.send(msg)
+        awareness?.setLocalStateField('cursor', { position: pos, selection })
       }
     }, 1000)
 
-    useAppStore.getState().setCollabConnected(true)
     useAppStore.getState().setCollabRoomCode(roomCode)
     return ydoc
   } catch (err) {
@@ -104,6 +106,7 @@ export function disconnectCollab(): void {
   if (wsProvider) { wsProvider.destroy(); wsProvider = null }
   if (ydoc) { ydoc.destroy(); ydoc = null }
   awareness = null
+  documentId = null
   useAppStore.getState().setCollabConnected(false)
   useAppStore.getState().setCollabRoomCode(null)
   useAppStore.getState().setCollabCursors([])
@@ -112,5 +115,5 @@ export function disconnectCollab(): void {
 
 /** Get the current Y.Doc (or null if not connected). */
 export function getYDoc(): Y.Doc | null {
-  return ydoc
+  return documentId === useAppStore.getState().getActiveDocumentId() ? ydoc : null
 }

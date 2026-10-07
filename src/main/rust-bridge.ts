@@ -83,22 +83,20 @@ type RustCoreAddon = {
 let _rustCore: RustCoreAddon | null = null
 
 function loadAddon(): RustCoreAddon | null {
-  try {
+  const suffix = process.platform === 'win32' ? `${process.platform}-${process.arch}-msvc`
+    : process.platform === 'linux' ? `${process.platform}-${process.arch}-gnu`
+    : `${process.platform}-${process.arch}`
+  const root = typeof app.getAppPath === 'function' ? join(app.getAppPath(), 'native') : join(__dirname, '../../native')
+  for (const name of [`rust-core.${suffix}.node`, 'rust-core.node']) try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const addon = require(join(__dirname, '../../native/rust-core.node')) as RustCoreAddon
+    const addon = require(join(root, name)) as RustCoreAddon
     if (!app.isPackaged) {
       console.log('[RustCore] Native Rust backend loaded (dev mode)')
     }
     return addon
-  } catch (e) {
-    if (!app.isPackaged) {
-      console.log('[RustCore] Native Rust backend NOT available (dev mode) — using TS fallback')
-      console.log('[RustCore] Build native: napi build --release --js index.js --dts index.d.ts (in native/ dir)')
-    } else {
-      console.warn('[RustCore] Native addon not available — using TypeScript fallback:', (e as Error).message)
-    }
-    return null
-  }
+  } catch { /* try the next known filename */ }
+  console.warn(`[RustCore] Native backend unavailable for ${process.platform}/${process.arch}; using explicit TypeScript fallbacks`)
+  return null
 }
 
 function getAddon(): RustCoreAddon | null {
@@ -153,7 +151,8 @@ export function vcsComputeDiff(fromContent: string, toContent: string): string {
     try {
       // Use diff via temp doc IDs — Rust VCS uses SQLite so we need real docs
       // For ad-hoc diff, we'll compute inline via the `similar` crate which is already a dep
-      return core.vcs_diff_temp(fromContent, toContent) ?? ''
+      if (typeof core.vcsDiffTemp !== 'function') return ''
+      return core.vcsDiffTemp(fromContent, toContent) ?? ''
     } catch { /* fall through */ }
   }
   return '' // caller should fall back to TS diff
@@ -163,7 +162,8 @@ export function vcsMergeContent(base: string, theirs: string, ours: string): str
   const core = getRustCore()
   if (core) {
     try {
-      return core.vcs_merge_3way(base, theirs, ours) ?? null
+      if (typeof core.vcsMerge3way !== 'function') return null
+      return core.vcsMerge3way(base, theirs, ours) ?? null
     } catch { /* fall through */ }
   }
   return null
@@ -182,7 +182,7 @@ export function analyzeDocument(pmJson: string): RustAnalysisResult | null {
   const core = getRustCore()
   if (core) {
     try {
-      const raw = core.analyze_document(pmJson)
+      const raw = core.analyzeDocument(pmJson)
       if (typeof raw === 'string') return JSON.parse(raw)
       return raw
     } catch { /* fall through */ }
@@ -203,7 +203,7 @@ export function searchDocuments(query: string, limit: number = 20): RustSearchRe
   const core = getRustCore()
   if (core) {
     try {
-      const raw = core.search_documents(query, limit)
+      const raw = core.searchDocuments(query, limit)
       if (Array.isArray(raw)) return raw
       if (typeof raw === 'string') return JSON.parse(raw)
     } catch { /* fall through */ }

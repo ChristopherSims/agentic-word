@@ -39,6 +39,8 @@ import type {
   AgentPermissions,
   AgentTask
 } from './types'
+import type { AgentDocumentContext } from '../shared/agent-document-context'
+import type { RecoverySnapshot } from '../shared/document-recovery'
 
 declare global {
   interface Window {
@@ -97,7 +99,13 @@ declare global {
         adjustComplexity: (text: string, level: 'simple' | 'moderate' | 'advanced') => Promise<string>
         translate: (text: string, targetLanguage: string) => Promise<string>
       }
+      recovery: {
+        load: () => Promise<RecoverySnapshot>
+        acknowledge: (sequence: number) => Promise<{ success: boolean }>
+      }
+      backupSnapshots: (documents: Array<{ documentId: string; title: string; content: string; isDirty?: boolean }>) => void
       vcs: {
+        historySnapshot: (view?: import('../shared/vcs-snapshot').VcsSnapshotView, content?: string) => Promise<import('../shared/vcs-snapshot').VcsHistorySnapshot>
         commit: (message: string, content: string) => Promise<{ id: string; message: string; timestamp: number }>
         log: () => Promise<Array<{ id: string; message: string; content: string; timestamp: number; parents: string[]; branch: string; tags: string[]; author?: string }>>
         diff: (fromId?: string, toId?: string) => Promise<{ from: string; to: string; fromContent: string; toContent: string; changes: Array<{ type: string; line: number; content: string }> }>
@@ -144,7 +152,7 @@ declare global {
         mergeMergeRequest: (mrId: string) => Promise<any>
       }
       agent: {
-        executeTool: (name: string, args: Record<string, unknown>) => Promise<unknown>
+        executeTool: (name: string, args: Record<string, unknown>, context?: AgentDocumentContext) => Promise<unknown>
         listTools: () => Promise<Array<{ name: string; description: string }>>
         configure: (config: { providerId?: string; endpoint?: string; apiKey?: string; model?: string; fastModel?: string; smartModel?: string; modelContextWindow?: number; modelOutputReserve?: number; modelTokenizer?: string }) => Promise<{ providerId?: string; endpoint: string; apiKey: string; model: string; fastModel?: string; smartModel?: string; modelContextWindow?: number; modelOutputReserve?: number; modelTokenizer?: string }>
         getConfig: () => Promise<{ providerId?: string; endpoint: string; apiKey: string; model: string; fastModel?: string; smartModel?: string; modelContextWindow?: number; modelOutputReserve?: number; modelTokenizer?: string }>
@@ -169,10 +177,11 @@ declare global {
         profiles: () => Promise<AgentProfile[]>
         profileAdd: (profile: { name: string; role: string; systemPrompt: string; color: string }) => Promise<AgentProfile>
         profileDelete: (id: string) => Promise<boolean>
-        multiRun: (documentId: string, userMessage: string, agentNames: string[], context?: { documentContent?: string; currentBranch?: string; selection?: string }) => Promise<AgentMultiRunResult[]>
-        orchestrate: (documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string }) => Promise<AgentTask[]>
+        multiRun: (documentId: string, userMessage: string, agentNames: string[], context?: Omit<AgentDocumentContext, 'documentId'>) => Promise<AgentMultiRunResult[]>
+        orchestrate: (documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; protectedDocument?: boolean; sessionId?: string }) => Promise<AgentTask[]>
         cancelTaskGraph: (graphId: string) => Promise<void>
         inlineSuggest: (documentContent: string, cursorPosition: number, contextBefore: string) => Promise<string | null>
+        rewriteSelection: (instruction: string, selection: string) => Promise<string>
         summarize: (documentContent: string, style: string, maxLength: number) => Promise<string>
         streamInsertStart: (position: 'end' | 'start' | 'cursor') => Promise<{ success: boolean; sessionId: string; message: string }>
         streamInsertChunk: (sessionId: string, chunk: string) => Promise<{ success: boolean; received: number; message: string }>
@@ -187,6 +196,8 @@ declare global {
         insertMultipleLocations: (insertions: Array<{ position?: string; content: string; afterElement?: string }>) => Promise<{ success: boolean; inserted: number; message: string }>
         validateStream: (sessionId: string, checks?: string[]) => Promise<{ success: boolean; valid: boolean; warnings: Array<{ type: string; message: string }>; stats: { wordCount: number; characterCount: number; readingLevel: string } }>
         docContentResponse: (id: string, content: string, stale?: boolean) => void
+        proactiveSuggest: (text: string) => Promise<{ suggestion: string; action?: string }>
+        editReceipt: (id: string, receipt: { status: 'applied' | 'rejected' | 'stale' | 'failed'; error?: string; affected?: number; snapshotHash?: string }) => void
         confirmToolApproval: (approved: boolean) => Promise<boolean>
         setAgentPermissions: (permissions: Partial<AgentPermissions>) => Promise<boolean>
         getAgentPermissions: () => Promise<AgentPermissions>
@@ -270,8 +281,8 @@ declare global {
         openDialog: () => Promise<string | null>
         saveDialog: () => Promise<string | null>
         saveAsDialog: (formats?: Array<{ name: string; extensions: string[] }>) => Promise<string | null>
-        importDocx: (filePath: string) => Promise<{ filePath: string; content: string; title?: string } | null>
-        saveFile: (filePath: string, content: string) => Promise<boolean>
+        importDocx: (filePath: string) => Promise<import('../shared/document-sidecar').OpenedDocument | null>
+        saveFile: (filePath: string, content: string, snapshot?: import('../shared/document-sidecar').DocumentSnapshot) => Promise<boolean>
         exportPdf: (filePath: string) => Promise<FileExportResult>
         exportMarkdown: (filePath: string, content: string) => Promise<FileExportResult>
         exportEpub: (filePath: string, content: string) => Promise<FileExportResult>
@@ -327,7 +338,7 @@ declare global {
       }
       settings: {
         setSpellCheckLang: (lang: string) => Promise<{ success: boolean }>
-        vcsAutoCommit: (message: string, content: string) => Promise<{ id: string; message: string; timestamp: number }>
+        vcsAutoCommit: (message: string, content: string, documentId?: string) => Promise<{ id: string; message: string; timestamp: number }>
         vcsPruneCommits: (max: number) => Promise<{ pruned: number }>
       }
       docStats: {

@@ -8,6 +8,7 @@ import * as fs from 'fs'
 import * as path from 'path'
 import { BackupVersionSchema, parseConfig, type BackupVersion } from '../shared/schemas'
 import { z } from 'zod'
+import { atomicWriteFileSync } from './atomic-file'
 
 // BackupVersion validated by Zod schema (imported from ../shared/schemas)
 
@@ -22,6 +23,10 @@ export interface BackupSchedule {
 }
 
 export class BackupService {
+  private documents: Array<{ documentId: string; title: string; content: string }> = []
+  updateDocuments(documents: Array<{ documentId: string; title: string; content: string }>): void {
+    this.documents = documents.map((doc) => ({ ...doc }))
+  }
   private backups: Map<string, BackupVersion[]> = new Map()
   private schedule: BackupSchedule = {
     enabled: true,
@@ -43,18 +48,19 @@ export class BackupService {
   /**
    * Create a backup of current document
    */
-  createBackup(documentTitle: string, documentContent: string, cloudProvider?: string): BackupVersion {
+  createBackup(documentTitle: string, documentContent: string, cloudProvider?: string, documentId?: string): BackupVersion {
     const backup: BackupVersion = {
       id: `backup_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
       timestamp: Date.now(),
       documentTitle,
       documentContent,
+      documentId,
       size: documentContent.length,
       cloudProvider,
       version: this.getVersionString(),
     }
 
-    const key = documentTitle || 'untitled'
+    const key = documentId || documentTitle || 'untitled'
     const versions = this.backups.get(key) || []
     versions.unshift(backup) // Most recent first
     
@@ -163,8 +169,9 @@ export class BackupService {
     // Set up scheduled backups
     const checkInterval = 60000 // Check every minute
     this.backupTimer = setInterval(() => {
-      this.checkAndCreateScheduledBackup()
+      try { this.checkAndCreateScheduledBackup() } catch (error) { console.error('Scheduled backup failed:', error) }
     }, checkInterval)
+    this.backupTimer.unref()
   }
 
   /**
@@ -203,8 +210,9 @@ export class BackupService {
     }
 
     if (shouldBackup) {
-      // Scheduled backup triggered (backup service already handles creation)
-      console.log('Scheduled backup triggered for:', this.schedule.frequency)
+      for (const document of this.documents) {
+        this.createBackup(document.title, document.content, undefined, document.documentId)
+      }
     }
   }
 
@@ -300,9 +308,10 @@ export class BackupService {
       for (const [key, versions] of Array.from(this.backups)) {
         data[key] = versions
       }
-      fs.writeFileSync(this.backupsFilePath, JSON.stringify(data, null, 2))
+      atomicWriteFileSync(this.backupsFilePath, JSON.stringify(data))
     } catch (error) {
       console.error('Failed to save backups:', error)
+      throw error
     }
   }
 
@@ -313,6 +322,7 @@ export class BackupService {
         const parsed = parseConfig(data, z.record(z.string(), z.array(BackupVersionSchema)))
         for (const [key, versions] of Object.entries(parsed ?? {})) {
           this.backups.set(key, versions as BackupVersion[])
+          this.lastBackupTime = Math.max(this.lastBackupTime, ...versions.map((version) => version.timestamp))
         }
       }
     } catch (error) {
@@ -322,7 +332,7 @@ export class BackupService {
 
   private saveScheduleToStorage(): void {
     try {
-      fs.writeFileSync(this.scheduleFilePath, JSON.stringify(this.schedule, null, 2))
+      atomicWriteFileSync(this.scheduleFilePath, JSON.stringify(this.schedule))
     } catch (error) {
       console.error('Failed to save backup schedule:', error)
     }

@@ -1,4 +1,4 @@
-import React, { type FC, useState } from 'react'
+import React, { type FC, useState, useRef } from 'react'
 import {
   Box,
   Paper,
@@ -36,6 +36,7 @@ import {
   type SmartSuggestion
 } from '../utils/ai-writing-utils'
 import { SidePanel } from './shared/SidePanel'
+import { insertionProposalHTML } from '../utils/selection-proposal'
 
 export const AIAssistantPanel: FC = () => {
   const {
@@ -72,10 +73,34 @@ export const AIAssistantPanel: FC = () => {
   const [enhanceResult, setEnhanceResult] = useState('')
 
   const [loading, setLoading] = useState(false)
+  type ResultKind = 'outline' | 'generated' | 'enhanced'
+  const origins = useRef<Partial<Record<ResultKind, { id: string; content: string }>>>({})
+  const captureOrigin = () => {
+    const state = useAppStore.getState()
+    return { id: state.getActiveDocumentId(), content: state.documentContent }
+  }
+  const rememberOrigin = (kind: ResultKind, origin: { id: string; content: string }) => {
+    if (useAppStore.getState().getActiveDocumentId() !== origin.id) throw new Error('The originating document is no longer active')
+    origins.current[kind] = origin
+  }
+  const proposeInsertion = (kind: ResultKind, text: string) => {
+    const state = useAppStore.getState()
+    const origin = origins.current[kind]
+    if (!origin || !state.editor || origin.id !== state.getActiveDocumentId() || origin.content !== state.documentContent) {
+      addToast('warning', 'The document changed. Generate the content again before inserting.')
+      return
+    }
+    state.addPendingChange({
+      toolName: 'assistant_insert', args: { documentId: origin.id },
+      contentBefore: origin.content, contentAfter: insertionProposalHTML(state.editor, text),
+      description: 'Insert generated writing at the current selection'
+    })
+  }
 
   if (!aiAssistantOpen) return null
 
   const handleGenerateOutline = async () => {
+    const origin = captureOrigin()
     if (!topic.trim()) {
       addToast('warning', 'Please enter a topic')
       return
@@ -84,6 +109,7 @@ export const AIAssistantPanel: FC = () => {
     try {
       const result = await aiGenerateOutline(topic)
       if (Array.isArray(result)) {
+        rememberOrigin('outline', origin)
         setOutline(result)
         addToast('success', 'Outline generated successfully')
       } else {
@@ -97,6 +123,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleGenerateTitles = async () => {
+    const origin = captureOrigin()
     if (!topic.trim()) {
       addToast('warning', 'Please enter a topic or content')
       return
@@ -105,6 +132,7 @@ export const AIAssistantPanel: FC = () => {
     try {
       const titles = await aiGenerateTitles(topic)
       if (Array.isArray(titles)) {
+        rememberOrigin('generated', origin)
         setGeneratedText(titles.join('\n'))
         addToast('success', 'Title suggestions generated')
       } else {
@@ -118,6 +146,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleGenerateIntro = async () => {
+    const origin = captureOrigin()
     if (!topic.trim()) {
       addToast('warning', 'Please enter a topic')
       return
@@ -125,6 +154,7 @@ export const AIAssistantPanel: FC = () => {
     setLoading(true)
     try {
       const intro = await aiGenerateIntro(topic, 'medium')
+      rememberOrigin('generated', origin)
       setGeneratedText(intro)
       addToast('success', 'Introduction generated')
     } catch (error) {
@@ -135,6 +165,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleGenerateConclusion = async () => {
+    const origin = captureOrigin()
     if (!topic.trim()) {
       addToast('warning', 'Please enter main points')
       return
@@ -143,6 +174,7 @@ export const AIAssistantPanel: FC = () => {
     try {
       const mainPoints = topic.split('\n').filter(p => p.trim())
       const conclusion = await aiGenerateConcl('document', mainPoints, 'medium')
+      rememberOrigin('generated', origin)
       setGeneratedText(conclusion)
       addToast('success', 'Conclusion generated')
     } catch (error) {
@@ -153,6 +185,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleAdjustTone = async () => {
+    const origin = captureOrigin()
     if (!selectedText.trim()) {
       addToast('warning', 'Please select text to adjust')
       return
@@ -160,6 +193,7 @@ export const AIAssistantPanel: FC = () => {
     setLoading(true)
     try {
       const result = await aiAdjustTone(selectedText, targetTone)
+      rememberOrigin('enhanced', origin)
       setEnhanceResult(result)
       addToast('success', `Text adjusted to ${targetTone} tone`)
     } catch (error) {
@@ -170,6 +204,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleParaphrase = async () => {
+    const origin = captureOrigin()
     if (!selectedText.trim()) {
       addToast('warning', 'Please select text to paraphrase')
       return
@@ -178,6 +213,7 @@ export const AIAssistantPanel: FC = () => {
     try {
       const suggestions = await aiParaphrase(selectedText)
       if (Array.isArray(suggestions) && suggestions.length > 0) {
+        rememberOrigin('enhanced', origin)
         setEnhanceResult(suggestions[0])
         addToast('success', 'Paraphrase suggestions generated')
       } else {
@@ -191,6 +227,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleAdjustComplexity = async () => {
+    const origin = captureOrigin()
     if (!selectedText.trim()) {
       addToast('warning', 'Please select text to adjust')
       return
@@ -198,6 +235,7 @@ export const AIAssistantPanel: FC = () => {
     setLoading(true)
     try {
       const result = await aiAdjustComplex(selectedText, targetComplexity)
+      rememberOrigin('enhanced', origin)
       setEnhanceResult(result)
       addToast('success', `Text adjusted to ${targetComplexity} level`)
     } catch (error) {
@@ -208,6 +246,7 @@ export const AIAssistantPanel: FC = () => {
   }
 
   const handleTranslate = async () => {
+    const origin = captureOrigin()
     if (!selectedText.trim()) {
       addToast('warning', 'Please select text to translate')
       return
@@ -215,6 +254,7 @@ export const AIAssistantPanel: FC = () => {
     setLoading(true)
     try {
       const result = await aiTranslate(selectedText, targetLanguage)
+      rememberOrigin('enhanced', origin)
       setEnhanceResult(result)
       addToast('success', `Text translated to ${targetLanguage}`)
     } catch (error) {
@@ -336,7 +376,7 @@ export const AIAssistantPanel: FC = () => {
                   <Typography variant="caption" sx={{ fontSize: 12, fontFamily: 'monospace', whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>
                     {formatOutline(outline)}
                   </Typography>
-                  <Button size="small" startIcon={<ContentCopyIcon />} sx={{ mt: 1, fontSize: 12 }}>
+                  <Button size="small" onClick={() => proposeInsertion('outline', formatOutline(outline))} startIcon={<ContentCopyIcon />} sx={{ mt: 1, fontSize: 12 }}>
                     Copy to Document
                   </Button>
                 </CardContent>
@@ -358,7 +398,7 @@ export const AIAssistantPanel: FC = () => {
                     onChange={(e) => setGeneratedText(e.target.value)}
                     sx={{ fontSize: 12 }}
                   />
-                  <Button size="small" startIcon={<ContentCopyIcon />} sx={{ mt: 1, fontSize: 12 }}>
+                  <Button size="small" onClick={() => proposeInsertion('generated', generatedText)} startIcon={<ContentCopyIcon />} sx={{ mt: 1, fontSize: 12 }}>
                     Copy to Document
                   </Button>
                 </CardContent>
@@ -512,7 +552,7 @@ export const AIAssistantPanel: FC = () => {
                     onChange={(e) => setEnhanceResult(e.target.value)}
                     sx={{ fontSize: 12 }}
                   />
-                  <Button size="small" startIcon={<ContentCopyIcon />} sx={{ mt: 1, fontSize: 12 }}>
+                  <Button size="small" onClick={() => proposeInsertion('enhanced', enhanceResult)} startIcon={<ContentCopyIcon />} sx={{ mt: 1, fontSize: 12 }}>
                     Copy to Document
                   </Button>
                 </CardContent>

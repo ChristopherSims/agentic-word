@@ -3,7 +3,7 @@
  * Handles OAuth 2.0 flows for cloud storage providers
  */
 
-import { BrowserWindow, ipcMain } from 'electron'
+import { BrowserWindow, ipcMain, app, safeStorage } from 'electron'
 import * as crypto from 'crypto'
 
 export interface OAuthProvider {
@@ -29,7 +29,8 @@ export class OAuthService {
 
   constructor() {
     this.initializeProviders()
-    this.loadTokensFromStorage()
+    if (app.isReady()) this.loadTokensFromStorage()
+    else void app.whenReady().then(() => this.loadTokensFromStorage())
   }
 
   private initializeProviders(): void {
@@ -115,18 +116,30 @@ export class OAuthService {
     })
 
     return new Promise((resolve, reject) => {
+      let redirectReceived = false
+      const finish = () => this.pendingAuth.delete(provider)
+      authWindow.on('closed', () => {
+        if (!redirectReceived) {
+          finish()
+          reject(new Error('OAuth authentication cancelled'))
+        }
+      })
       // Store pending auth
       this.pendingAuth.set(provider, { resolve, reject })
 
       authWindow.webContents.on('will-navigate', (event, url) => {
-        if (url.startsWith(providerConfig.redirectUri)) {
+        const target = new URL(url)
+        const expected = new URL(providerConfig.redirectUri)
+        if (target.origin === expected.origin && target.pathname === expected.pathname) {
           event.preventDefault()
+          redirectReceived = true
           authWindow.close()
 
           const authCode = new URL(url).searchParams.get('code')
           const returnedState = new URL(url).searchParams.get('state')
 
           if (!authCode || returnedState !== state) {
+            finish()
             reject(new Error('OAuth state mismatch or missing code'))
             return
           }
@@ -136,13 +149,15 @@ export class OAuthService {
             .then((token) => {
               this.tokens.set(provider, token)
               this.saveTokensToStorage()
+              finish()
               resolve(token)
             })
-            .catch(reject)
+            .catch((error) => { finish(); reject(error) })
         }
       })
 
       authWindow.webContents.on('did-fail-load', () => {
+        finish()
         reject(new Error('Failed to load OAuth page'))
       })
 
@@ -310,10 +325,11 @@ export class OAuthService {
       for (const [key, token] of Array.from(this.tokens)) {
         data[key] = token
       }
-      // In production, use electron-secure-storage or similar
-      const storageDir = require('electron').app.getPath('userData')
+      if (!safeStorage.isEncryptionAvailable()) throw new Error('OS-backed secret storage is unavailable; tokens remain in memory only')
+      const storageDir = app.getPath('userData')
       const fs = require('fs')
-      fs.writeFileSync(`${storageDir}/.auth-tokens`, JSON.stringify(data))
+      const encrypted = safeStorage.encryptString(JSON.stringify(data)).toString('base64')
+      fs.writeFileSync(`${storageDir}/.auth-tokens`, JSON.stringify({ version: 1, encrypted }), { mode: 0o600 })
     } catch (error) {
       console.error('Failed to save tokens:', error)
     }
@@ -324,14 +340,19 @@ export class OAuthService {
    */
   private loadTokensFromStorage(): void {
     try {
-      const storageDir = require('electron').app.getPath('userData')
+      const storageDir = app.getPath('userData')
       const fs = require('fs')
       const path = `${storageDir}/.auth-tokens`
       if (fs.existsSync(path)) {
-        const data = JSON.parse(fs.readFileSync(path, 'utf-8')) as Record<string, AuthToken>
+        if (!safeStorage.isEncryptionAvailable()) return
+        const stored = JSON.parse(fs.readFileSync(path, 'utf-8'))
+        const data = (stored.version === 1 && typeof stored.encrypted === 'string'
+          ? JSON.parse(safeStorage.decryptString(Buffer.from(stored.encrypted, 'base64')))
+          : stored) as Record<string, AuthToken>
         for (const [key, token] of Object.entries(data)) {
           this.tokens.set(key, token)
         }
+        if (stored.version !== 1) this.saveTokensToStorage()
       }
     } catch (error) {
       console.error('Failed to load tokens:', error)
