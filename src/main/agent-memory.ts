@@ -23,6 +23,21 @@ import { AgentLedger, type MemoryLedgerState, type MemoryMigrationManifest } fro
 import { InProcessLedgerDriver, type LedgerDriver } from './memory/ledger-driver'
 import { MemoryError } from './memory/errors'
 
+/**
+ * Order entries by word overlap with the query, newest first on ties. With no
+ * query the input (already newest-first) order is kept.
+ */
+export function rankForQuery(entries: AgentMemoryEntry[], query: string): AgentMemoryEntry[] {
+  const words = new Set(query.toLowerCase().split(/\W+/).filter((w) => w.length > 2))
+  if (words.size === 0) return entries
+  const score = (e: AgentMemoryEntry) =>
+    e.content.toLowerCase().split(/\W+/).filter((w) => words.has(w)).length
+  return entries
+    .map((entry, index) => ({ entry, index, score: score(entry) }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((s) => s.entry)
+}
+
 export class AgentMemoryStore {
   private entries: Map<string, AgentMemoryEntry> = new Map()
   /** Ambiguous legacy records held for user review (§12 step 5) — not merged. */
@@ -1079,12 +1094,12 @@ export class AgentMemoryStore {
     return { removedRejected, removedCandidates }
   }
 
-  formatForPrompt(documentId: string, maxEntries: number = 5, includeGlobal: boolean = true): string {
+  formatForPrompt(documentId: string, maxEntries: number = 5, includeGlobal: boolean = true, query: string = ''): string {
     // Only approved (or legacy) entries are injected into prompts (memory.md §10.1)
     // Global preferences are withheld entirely when cross-document consent is
     // off, including records that predate the opt-out (R3).
-    const globalEntries = includeGlobal ? this.getGlobal().filter(isEligibleForPrompt).slice(0, maxEntries) : []
-    const docEntries = this.getForDocument(documentId).filter(isEligibleForPrompt).slice(0, maxEntries)
+    const globalEntries = includeGlobal ? rankForQuery(this.getGlobal().filter(isEligibleForPrompt), query).slice(0, maxEntries) : []
+    const docEntries = rankForQuery(this.getForDocument(documentId).filter(isEligibleForPrompt), query).slice(0, maxEntries)
 
     const allEntries = [...globalEntries, ...docEntries]
     if (allEntries.length === 0) return ''

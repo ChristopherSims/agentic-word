@@ -26,11 +26,9 @@ export const StoryboardEditor: FC = () => {
 
   const [content, setContent] = useState('')
   const [viewMode, setViewMode] = useState<'edit' | 'preview' | 'split'>('edit')
-  const loadedRef = useRef<string | null>(null)
   const saveTimerRef = useRef<number | undefined>(undefined)
   // Content as last loaded (or saved) from disk. Autosave refuses to write
   // when this no longer matches disk (the agent rewrote it behind the editor)
-  // so stale editor state can never clobber an agent storyboard_update.
   const baselineRef = useRef<string | null>(null)
   const dirtyRef = useRef(false)
   // True when the agent rewrote the file while unsaved edits were pending:
@@ -49,7 +47,6 @@ export const StoryboardEditor: FC = () => {
       setContent(sbContent)
       baselineRef.current = sbContent
       dirtyRef.current = false
-      loadedRef.current = filePath
       setDiverged(false)
       if (showToast) addToast('success', 'Storyboard updated by agent — reloaded')
     } catch {
@@ -57,18 +54,49 @@ export const StoryboardEditor: FC = () => {
     }
   }, [storyboardFilePath, filePath, addToast])
 
-  // Load storyboard content when popup opens
+  // Load storyboard content when popup opens — ALWAYS re-read on open (an
+  // agent storyboard_update may have rewritten the file while the popup was
+  // closed; the old loadedRef guard kept showing the stale pre-edit copy).
   useEffect(() => {
     if (!storyboardOpen) return
-    if (loadedRef.current === filePath) return
 
     if (storyboardFilePath) {
       void loadFromDisk(false)
     } else {
       setContent('')
-      loadedRef.current = filePath
+      baselineRef.current = null
+      dirtyRef.current = false
     }
   }, [storyboardOpen, filePath, loadFromDisk])
+
+  // Belt-and-braces watcher: poll the storyboard file while the popup is open
+  // and reload when the on-disk content diverges from the editor baseline.
+  // This catches agent updates even if the storyboard-updated event is missed
+  // (different window, event ordering) — the file itself is the source of truth.
+  useEffect(() => {
+    if (!storyboardOpen || !storyboardFilePath) return
+    let cancelled = false
+    const poll = async () => {
+      if (cancelled) return
+      try {
+        const result = await window.wordapp?.storyboard.read(storyboardFilePath)
+        if (cancelled) return
+        const disk = result?.content || ''
+        const baseline = baselineRef.current
+        // Reload only when the user has no unsaved edits and the disk
+        // content actually differs from what the editor shows (agent write).
+        if (baseline !== null && !dirtyRef.current && disk !== baseline) {
+          void loadFromDisk(true)
+        } else if (baseline !== null && dirtyRef.current && disk !== baseline) {
+          // Agent rewrote while the user edits: flag, block autosave clobber.
+          baselineRef.current = null
+          setDiverged(true)
+        }
+      } catch { /* file may not exist yet — nothing to compare */ }
+    }
+    const timer = window.setInterval(poll, 2000)
+    return () => { cancelled = true; clearInterval(timer) }
+  }, [storyboardOpen, storyboardFilePath, loadFromDisk])
 
   // The agent's storyboard_update tool rewrites the file behind the editor.
   // Reload automatically when there are no unsaved user edits; otherwise the

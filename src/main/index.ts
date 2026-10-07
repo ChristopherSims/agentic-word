@@ -1122,8 +1122,13 @@ ipcMain.handle('agent-memory-save', wrapIpcHandler(async (_e, documentId: string
   )
 }))
 ipcMain.handle('agent-memory-update', wrapIpcHandler(async (_e, id: string, content: string) => {
-  agentBridge.updateMemory(assertIdentifier(id), assertContent(content))
+  await agentBridge.updateMemory(assertIdentifier(id), assertContent(content))
   return { success: true }
+}))
+ipcMain.handle('agent-memory-create', wrapIpcHandler(async (_e, documentId: string, type: string, content: string) => {
+  return agentBridge.createManualMemory(
+    assertIdentifier(documentId, 'documentId'), assertMemoryType(type), assertContent(content)
+  )
 }))
 ipcMain.handle('agent-memory-consolidate', wrapIpcHandler(async (_e, documentId: string) => {
   return agentBridge.consolidateMemory(assertIdentifier(documentId, 'documentId'))

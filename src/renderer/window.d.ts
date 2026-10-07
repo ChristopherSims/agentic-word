@@ -223,7 +223,8 @@ declare global {
         memoryBackupRemove: (name: string) => Promise<{ removed: boolean }>
         memoryClear: (documentId: string) => Promise<void>
         memorySave: (documentId: string, type: string, content: string, scope?: string) => Promise<AgentMemoryEntry>
-        memoryUpdate: (id: string, content: string) => Promise<void>
+        memoryUpdate: (id: string, content: string) => Promise<{ success: boolean; error?: string }>
+        memoryCreate: (documentId: string, type: AgentMemoryEntry['type'], content: string) => Promise<AgentMemoryEntry | { success: false; error: string }>
         memoryConsolidate: (documentId: string) => Promise<{ consolidated: number; summary: string }>
         memoryTemplate: (documentId: string, templateType: string) => Promise<{ success: boolean; count: number }>
         memorySetApproval: (id: string, state: AgentMemoryApprovalState) => Promise<{ success: boolean }>

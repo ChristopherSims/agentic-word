@@ -115,6 +115,42 @@ async function enableSidecar() {
   await bridge.setMnesisEnabled(true)
 }
 
+describe('tool-chain memory continuity', () => {
+  const toolCallStream = () => new Response(
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'memory_recall', arguments: '{"query":"style"}' } }] } }] })}\n\ndata: [DONE]\n\n`,
+    { headers: { 'Content-Type': 'text/event-stream' } }
+  )
+
+  it('records completed tool chains under the session key and extracts preferences', async () => {
+    await enableSidecar()
+    bridge.setConsent({ automaticMemoryInference: true, rememberDocumentFacts: true })
+    bridge.setPermissions({ memory: true })
+    const session = bridge.getOrCreateSession('doc-tool', 'Default')
+    fetchMock
+      .mockImplementationOnce(async () => toolCallStream())
+      .mockImplementationOnce(async () => completion('TOOL_CHAIN_DONE'))
+      .mockImplementation(async () => completion(JSON.stringify({ type: 'preference', content: 'Always use British spelling' })))
+    await bridge.handleChatStream([{ role: 'user', content: 'Please always use British spelling in edits.' }], {
+      documentId: 'doc-tool', sessionId: session.id
+    })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(harness.histories.get(session.id)).toContainEqual({ role: 'assistant', content: 'TOOL_CHAIN_DONE' })
+    expect(harness.histories.get('doc-tool')).toBeUndefined()
+    const extracted = bridge.getMemoryForDocument('doc-tool').find((e) => e.content === 'Always use British spelling')
+    expect(extracted?.approvalState).toBe('candidate')
+  })
+
+  it('injects the memories most relevant to the request, not only the newest', async () => {
+    bridge.saveMemoryEntry('doc-rank', 'fact', 'The lighthouse keeper is named Orla', 'document', { sourceType: 'user', approvalState: 'approved' })
+    for (let i = 0; i < 12; i++) {
+      bridge.saveMemoryEntry('doc-rank', 'fact', `Unrelated filler note ${i}`, 'document', { sourceType: 'user', approvalState: 'approved' })
+    }
+    fetchMock.mockImplementation(async () => streamResponse())
+    await bridge.handleChatStream([{ role: 'user', content: 'Write a scene with the lighthouse keeper.' }], { documentId: 'doc-rank' })
+    expect(lastBody()).toContain('Orla')
+  })
+})
+
 describe('bridge writing/review flows (§G)', () => {
   it('1. document fact reaches its own document request only', async () => {
     bridge.saveMemoryEntry('doc-a', 'fact', SECRET, 'document', { sourceType: 'user', approvalState: 'approved' })

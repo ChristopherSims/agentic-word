@@ -15,6 +15,7 @@ import { LedgerWorkerServer } from '../../src/main/memory/ledger-worker-server'
 import type { VcsEngine } from '../../src/main/vcs-engine'
 import type { DocumentStore } from '../../src/main/document-store'
 import type { AgentSession } from '../../src/shared/types'
+import type { DocumentPolicy } from '../../src/main/memory/document-policy'
 
 const harness = vi.hoisted(() => ({ userData: '' }))
 
@@ -75,6 +76,36 @@ afterEach(() => {
 })
 
 describe('bridge session ledger on the worker driver (§A)', () => {
+  it('durably saves explicit manual memory and preserves approval when editing', async () => {
+    bridge.setConsent({ rememberDocumentFacts: true })
+    const entry = await bridge.createManualMemory('doc-1', 'fact', 'Manual fact')
+    expect(entry).toMatchObject({ sourceType: 'user', approvalState: 'approved', scope: 'document' })
+    expect(ledger.loadMemoryState().entries).toContainEqual(expect.objectContaining({ id: entry.id, content: 'Manual fact' }))
+    store.setApproval(entry.id, 'candidate')
+    await bridge.updateMemory(entry.id, 'Revised fact')
+    expect(store.getEntry(entry.id)).toMatchObject({ content: 'Revised fact', approvalState: 'candidate' })
+    expect(ledger.loadMemoryState().entries).toContainEqual(expect.objectContaining({ id: entry.id, content: 'Revised fact' }))
+  })
+
+  it('rejects missing entries, disabled consent and failed durable saves', async () => {
+    await expect(bridge.updateMemory('missing', 'New text')).rejects.toMatchObject({ code: 'not-found' })
+    bridge.setConsent({ rememberDocumentFacts: false })
+    await expect(bridge.createManualMemory('doc-1', 'fact', 'No consent')).rejects.toMatchObject({ code: 'consent-required' })
+    bridge.setConsent({ rememberDocumentFacts: true })
+    vi.spyOn(store, 'flush').mockRejectedValueOnce(new Error('Disk full'))
+    await expect(bridge.createManualMemory('doc-1', 'fact', 'Fail commit')).rejects.toThrow('Disk full')
+  })
+
+  it('refuses both creation and editing when the document is protected', async () => {
+    bridge.setConsent({ rememberDocumentFacts: true })
+    const entry = await bridge.createManualMemory('doc-1', 'fact', 'Before protection')
+    const policy = (bridge as unknown as { documentPolicy: DocumentPolicy }).documentPolicy
+    policy.protect('doc-1')
+    await expect(bridge.createManualMemory('doc-1', 'fact', 'Blocked')).rejects.toMatchObject({ code: 'protected-document' })
+    await expect(bridge.updateMemory(entry.id, 'Blocked')).rejects.toMatchObject({ code: 'protected-document' })
+    expect(store.getEntry(entry.id)?.content).toBe('Before protection')
+  })
+
   it('loads sessions from the single writer during startup', () => {
     expect(store.isWorkerBacked()).toBe(true)
     expect(bridge.getOrCreateSession('doc-1', 'Writer').messages).toEqual([{ role: 'user', content: 'seeded' }])

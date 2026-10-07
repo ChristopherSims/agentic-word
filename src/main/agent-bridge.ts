@@ -325,7 +325,7 @@ export class AgentBridge {
     const writeTools = ['document_write', 'document_prepend', 'document_append', 'document_insert_multiple_locations', 'document_insert_after_element']
     const editTools = ['document_replace', 'document_batch_replace', 'document_delete', 'document_format', 'document_create_list']
     const saveTools = ['document_save']
-    const storyboardTools = ['storyboard_read', 'storyboard_update']
+    const storyboardTools = ['storyboard_read', 'storyboard_update', 'storyboard_replace']
     const vcsTools = ['vcs_commit', 'vcs_log', 'vcs_diff']
     const webTools = ['web_fetch', 'web_search']
     const memoryTools = ['memory_save', 'memory_recall', 'memory_clear']
@@ -565,7 +565,10 @@ export class AgentBridge {
         // character budget so their combined size stays predictable.
         const memoryKey = context?.documentId || context?.currentFilePath
         const memoryContext = memoryKey && this.memoryAllowedForRun(memoryKey, runProtected)
-      ? this.memory.formatForPrompt(memoryKey, 5, this.consent.crossDocumentPreferences)
+      ? this.memory.formatForPrompt(
+          memoryKey, 10, this.consent.crossDocumentPreferences,
+          [...messages].reverse().find((m) => m.role === 'user')?.content ?? ''
+        )
       : ''
         // Per-model context profile (memory.md §8.4): small/local models get a
         // smaller budget weighted toward selection and constraints.
@@ -1157,6 +1160,22 @@ export class AgentBridge {
     }
   }
 
+  /**
+   * Record a completed tool chain under the run's session key, matching the
+   * key later reads use, and run the same preference extraction as plain chat.
+   */
+  private finishToolChainTurn(userMessage: string, assistantContent: string): void {
+    const documentId = this.currentDocumentId()
+    const runProtected = this.currentDocumentProtected()
+    const projectionKey = currentRunScope()?.sessionId || null
+    this.recordTurn(documentId, userMessage, assistantContent, { protected: runProtected, projectionKey })
+    this.recordTurnToSession(documentId, userMessage, assistantContent, projectionKey)
+    if (userMessage.length >= 20 && this.permissions.memory && this.memoryAllowedForRun(documentId, runProtected)) {
+      this.autoExtractPreferences(userMessage, assistantContent, documentId).catch(() => {})
+      this.autoClusterCorrections(documentId).catch(() => {})
+    }
+  }
+
   // Implements the OpenAI tool-use loop: after the model calls a tool, its result
   // is fed back so the model can decide whether to call another tool or respond.
   private async handleMultiTurn(
@@ -1169,8 +1188,7 @@ export class AgentBridge {
     if (this.ollamaFormat) {
       this.send('agent-stream-done', { fullContent: assistantContent, toolCalls: [], chainComplete: true })
       const lastUser = originalMessages.filter((m) => m.role === 'user').pop()?.content || ''
-      this.recordTurn(this.currentDocumentId(), lastUser, assistantContent)
-      this.recordTurnToSession(this.currentDocumentId(), lastUser, assistantContent)
+      this.finishToolChainTurn(lastUser, assistantContent)
       return
     }
 
@@ -1330,8 +1348,7 @@ export class AgentBridge {
           // No more tool calls — chain complete
           this.send('agent-stream-done', { fullContent: aggregatedContent, toolCalls: [], chainComplete: true })
           const lastUser = originalMessages.filter((m) => m.role === 'user').pop()?.content || ''
-          this.recordTurn(this.currentDocumentId(), lastUser, aggregatedContent)
-          this.recordTurnToSession(this.currentDocumentId(), lastUser, aggregatedContent)
+          this.finishToolChainTurn(lastUser, aggregatedContent)
           return  // Return directly instead of break + fallthrough to agent-chain-complete
         }
       } catch (err) {
@@ -1822,6 +1839,57 @@ export class AgentBridge {
         // silently clobber this write with the stale baseline.
         this.send('storyboard-updated', { path: sbPath })
         return { success: true, section: args.section || 'full' }
+      } catch (err) {
+        return { success: false, error: (err as Error).message }
+      }
+    })
+
+    // Surgical storyboard edits: find/replace on the companion file without
+    // the model having to reproduce the full storyboard text (which risks
+    // truncation on long storyboards and pays full-content tokens per edit).
+    this.registerTool({
+      name: 'storyboard_replace',
+      description: 'Surgically edit the document\'s storyboard with find/replace — no need to rewrite the whole file. Use this for small targeted changes: updating a chapter status, renaming a character, tweaking a beat. Read the storyboard first (storyboard_read) so the search text matches exactly.',
+      parameters: {
+        type: 'object',
+        properties: {
+          search: { type: 'string', description: 'Exact text to find in the storyboard (verbatim, including any markdown formatting)' },
+          replace: { type: 'string', description: 'Replacement text' },
+          all: { type: 'boolean', description: 'Replace every occurrence (default: first occurrence only)' }
+        },
+        required: ['search', 'replace']
+      }
+    }, async (args) => {
+      try {
+        const fs = await import('fs/promises')
+        const docPath = this.currentDocumentPath()
+        if (!docPath) return { success: false, error: 'No document path available' }
+        const sbPath = docPath.replace(/\.\w+$/, '.storyboard.md')
+        const search = args.search as string
+        const replace = args.replace as string
+        const all = args.all === true
+        let content: string
+        try {
+          content = await fs.readFile(sbPath, 'utf-8')
+        } catch {
+          return { success: false, error: 'No storyboard exists yet. Create one with storyboard_update first.' }
+        }
+        if (!search) return { success: false, error: 'Empty search text' }
+        if (!content.includes(search)) {
+          // Surface near-miss context so the model can correct itself without
+          // another blind round-trip.
+          const idx = content.toLowerCase().indexOf(search.toLowerCase())
+          const hint = idx >= 0
+            ? ` The closest match (case differs) is at offset ${idx}: "${content.slice(idx, idx + 60).replace(/\n/g, ' ')}…"`
+            : ''
+          return { success: false, error: `Search text not found in storyboard.${hint}` }
+        }
+        const updated = all
+          ? content.split(search).join(replace)
+          : content.replace(search, replace)
+        await fs.writeFile(sbPath, updated, 'utf-8')
+        this.send('storyboard-updated', { path: sbPath })
+        return { success: true, replaced: all ? content.split(search).length - 1 : 1 }
       } catch (err) {
         return { success: false, error: (err as Error).message }
       }
@@ -4565,7 +4633,34 @@ Return ONLY the JSON array, no other text. If no improvements needed, return an 
     return this.memory.removeMigrationBackup(name)
   }
 
-  updateMemory(id: string, content: string): void { this.memory.update(id, content); this.flushMemory() }
+  private assertManualMemoryWrite(documentId: string, scope: 'document' | 'global'): void {
+    if (!this.memoryAllowedForRun(documentId, false)) {
+      throw new MemoryError('protected-document', 'Memory is read-only for protected or revoked documents.')
+    }
+    if (!this.consent.rememberDocumentFacts || (scope === 'global' && !this.consent.crossDocumentPreferences)) {
+      throw new MemoryError('consent-required', 'Enable the corresponding memory consent in Privacy settings before saving.')
+    }
+  }
+
+  /** An explicit panel action, separate from inferred/imported memory saves. */
+  async createManualMemory(documentId: string, type: AgentMemoryEntry['type'], content: string): Promise<AgentMemoryEntry> {
+    this.assertManualMemoryWrite(documentId, 'document')
+    const entry = this.memory.add(documentId, 'You', type, content, 'explicit', 'document', {
+      sourceType: 'user', approvalState: 'approved'
+    })
+    await this.memory.flush()
+    this.send('memory-updated', { documentId })
+    return entry
+  }
+
+  async updateMemory(id: string, content: string): Promise<void> {
+    const entry = this.memory.getEntry(id)
+    if (!entry) throw new MemoryError('not-found', 'This memory no longer exists. Refresh the list and try again.')
+    this.assertManualMemoryWrite(entry.documentId, entry.scope)
+    this.memory.update(id, content)
+    await this.memory.flush()
+    this.send('memory-updated', { documentId: entry.documentId })
+  }
   saveMemoryEntry(
     documentId: string,
     type: string,

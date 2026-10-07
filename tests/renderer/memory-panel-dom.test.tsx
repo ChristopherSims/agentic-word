@@ -48,6 +48,7 @@ const mocks = {
   memoryForget: vi.fn(),
   memoryClear: vi.fn(),
   memoryUpdate: vi.fn(),
+  memoryCreate: vi.fn(),
   memoryConsolidate: vi.fn(),
   memoryTemplate: vi.fn(),
   memoryQuarantine: vi.fn(),
@@ -66,6 +67,9 @@ const mocks = {
 
 const installMocks = () => {
   mocks.memoryGet.mockResolvedValue([])
+  mocks.memoryUpdate.mockResolvedValue({ success: true })
+  mocks.memorySetApproval.mockResolvedValue({ success: true })
+  mocks.memoryCreate.mockResolvedValue(mockEntry({ sourceType: 'user' }))
   mocks.memoryQuarantine.mockResolvedValue([])
   mocks.memoryBackups.mockResolvedValue([])
   mocks.mnesisStatus.mockResolvedValue(null)
@@ -91,7 +95,8 @@ const render = async (ui: React.ReactElement): Promise<HTMLElement> => {
 }
 
 beforeEach(() => {
-  vi.clearAllMocks()
+  vi.resetAllMocks()
+  vi.spyOn(window, 'confirm').mockReturnValue(true)
   installMocks()
 })
 
@@ -138,7 +143,7 @@ describe('MemoryPanel document binding and states (§14)', () => {
     const card = container.querySelector('.MuiCard-root')
     const buttons = card!.querySelectorAll('button')
     const forgetButton = buttons[buttons.length - 1]
-    expect(forgetButton.getAttribute('aria-label')).toContain('Forget (§11)')
+    expect(forgetButton.getAttribute('aria-label')).toBe('Forget memory')
     await act(async () => {
       forgetButton.click()
     })
@@ -146,8 +151,8 @@ describe('MemoryPanel document binding and states (§14)', () => {
     expect(mocks.memoryForget).toHaveBeenCalledWith('mem_1')
     expect(mocks.memoryDelete).not.toHaveBeenCalled()
     // …and the honest-limits notice is shown afterwards.
-    expect(container.textContent).toContain('did and did not erase')
-    expect(container.textContent).toContain('NOT erased')
+    expect(container.textContent).toContain('does and does not erase')
+    expect(container.textContent).toContain('Not erased')
     expect(container.textContent).toContain('remote AI provider')
   })
 
@@ -159,6 +164,83 @@ describe('MemoryPanel document binding and states (§14)', () => {
     const container = await render(<MemoryPanel documentId="doc-bound" />)
     expect(container.textContent).toContain('Quarantined legacy memory')
     expect(container.textContent).toContain('orphaned legacy preference')
+  })
+})
+
+const button = (container: HTMLElement, text: string) => {
+  const found = Array.from(container.querySelectorAll('button')).find((item) => item.textContent === text)
+  if (!found) throw new Error(`Missing button: ${text}`)
+  return found
+}
+const click = async (element: HTMLElement) => { await act(async () => { element.click() }) }
+const fill = async (container: HTMLElement, text: string) => {
+  const input = container.querySelector('textarea')!
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+describe('manual memory editing', () => {
+  it('creates a document-bound memory and rejects blank input', async () => {
+    const container = await render(<MemoryPanel documentId="doc-bound" />)
+    await click(button(container, 'Add memory'))
+    expect(button(container, 'Save memory').disabled).toBe(true)
+    await fill(container, '  Use short sentences.  ')
+    await click(button(container, 'Save memory'))
+    expect(mocks.memoryCreate).toHaveBeenCalledWith('doc-bound', 'fact', 'Use short sentences.')
+    expect(container.querySelector('textarea')).toBeNull()
+  })
+
+  it('edits content without changing approval and supports cancel', async () => {
+    mocks.memoryGet.mockResolvedValue([mockEntry({ approvalState: 'candidate' })])
+    const container = await render(<MemoryPanel documentId="doc-bound" />)
+    await click(button(container, 'Edit'))
+    await fill(container, 'New preference')
+    await click(button(container, 'Cancel'))
+    expect(mocks.memoryUpdate).not.toHaveBeenCalled()
+    await click(button(container, 'Edit'))
+    await fill(container, 'New preference')
+    await click(button(container, 'Save changes'))
+    expect(mocks.memoryUpdate).toHaveBeenCalledWith('mem_1', 'New preference')
+    expect(mocks.memorySetApproval).not.toHaveBeenCalled()
+  })
+
+  it.each(['resolved', 'rejected'])('keeps the draft after a %s save failure', async (mode) => {
+    if (mode === 'resolved') mocks.memoryCreate.mockResolvedValue({ success: false, error: 'Disk full' })
+    else mocks.memoryCreate.mockRejectedValue(new Error('Disk full'))
+    const container = await render(<MemoryPanel documentId="doc-bound" />)
+    await click(button(container, 'Add memory'))
+    await fill(container, 'Keep this draft')
+    await click(button(container, 'Save memory'))
+    expect(container.textContent).toContain('Disk full')
+    expect(container.querySelector('textarea')!.value).toBe('Keep this draft')
+    expect(button(container, 'Save memory').disabled).toBe(false)
+  })
+
+  it('disables actions while a save is pending', async () => {
+    let finish!: (value: unknown) => void
+    mocks.memoryCreate.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
+    const container = await render(<MemoryPanel documentId="doc-bound" />)
+    await click(button(container, 'Add memory'))
+    await fill(container, 'A pending memory')
+    await click(button(container, 'Save memory'))
+    expect(button(container, 'Saving…').disabled).toBe(true)
+    expect(button(container, 'Cancel').disabled).toBe(true)
+    await act(async () => { finish(mockEntry({})) })
+    expect(container.querySelector('textarea')).toBeNull()
+  })
+
+  it('discards the old document draft when the bound document changes', async () => {
+    const container = await render(<MemoryPanel documentId="doc-bound" />)
+    await click(button(container, 'Add memory'))
+    await fill(container, 'Old document draft')
+    await act(async () => { root!.render(<MemoryPanel documentId="doc-other" />) })
+    expect(container.querySelector('textarea')).toBeNull()
+    await click(button(container, 'Add memory'))
+    await fill(container, 'New document draft')
+    await click(button(container, 'Save memory'))
+    expect(mocks.memoryCreate).toHaveBeenCalledWith('doc-other', 'fact', 'New document draft')
   })
 })
 

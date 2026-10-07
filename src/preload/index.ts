@@ -127,6 +127,7 @@ const api = {
     memoryClear: (documentId: string) => ipcRenderer.invoke('agent-memory-clear', documentId),
     memorySave: (documentId: string, type: string, content: string, scope?: string) => ipcRenderer.invoke('agent-memory-save', documentId, type, content, scope),
     memoryUpdate: (id: string, content: string) => ipcRenderer.invoke('agent-memory-update', id, content),
+    memoryCreate: (documentId: string, type: string, content: string) => ipcRenderer.invoke('agent-memory-create', documentId, type, content),
     memoryConsolidate: (documentId: string) => ipcRenderer.invoke('agent-memory-consolidate', documentId),
     memoryTemplate: (documentId: string, templateType: string) => ipcRenderer.invoke('agent-memory-template', documentId, templateType),
     memorySetApproval: (id: string, state: AgentMemoryApprovalState) => ipcRenderer.invoke('agent-memory-approve', id, state),

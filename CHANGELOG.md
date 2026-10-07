@@ -5,6 +5,23 @@ All notable changes to **Agentic Word** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.4.2]
+
+### Added
+
+- **Manual agent memory management** -- add document memories directly and edit existing entries with explicit Save/Cancel controls, content validation, and saving indicators. Failed saves keep the draft and display an error. Manually created memories are approved; edits preserve the existing approval status. Saves await durable storage and respect memory consent and document protection.
+
+### Changed
+
+- **Agent Memory UI** -- refreshed the panel and dialog with theme-aware colors, clearer labels, readable spacing, search, status tabs, and collapsible settings and migration tools. Destructive forget and clear actions now request confirmation.
+- **Relevance-ranked memory injection** -- approved memories sent with a request are now ranked by word overlap with the latest user message (newest first on ties) instead of newest only, and up to 10 document and 10 global entries are included, still subject to the context budget.
+
+### Fixed
+
+- **Chat scrolled to the top when returning from another tab** -- activating the Chat tab now scrolls to the latest message and resumes following new replies. Scrolling up while staying in Chat still lets you read earlier messages without being pulled back down.
+- **Document-editing conversations were missing from session history** -- when the agent edited the document through tools, the completed exchange was recorded to Mnesis under the document ID, while later chats read history by session ID, so those exchanges were invisible to the session's curated history. Tool-chain turns are now recorded under the run's session key and respect the run's protection state.
+- **Preferences stated during document edits were never learned** -- automatic preference/correction extraction ran only for plain chat replies, not for exchanges that ended through a tool chain. Both paths now run the same extraction, under the same memory permission, consent, and protection gates; extracted memories remain suggestions awaiting approval.
+
 ## [0.7.4.1]
 
 ### Fixed
@@ -16,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Editor settings were not persisted (AI inline suggestions and others)** -- the batch save/load of settings to localStorage covered most keys but omitted all six inline-suggestion settings (the master toggle plus trigger/context/debounce/timeout/cooldown values), so the AI inline suggestions switch reverted to "on" on every app restart. The same audit found five more user-toggled preferences with the identical bug: Track Changes, Stream into editor, side-by-side diff, and the three Performance toggles (virtual scrolling, lazy media loading, document compression). All eleven keys now persist across restarts.
 - **Agent-saved memories were invisible in the Memory panel** -- the `memory_save` tool worked (entries persisted to disk) but two display bugs hid them: global-scope entries (writing-style preferences that apply to all documents) were filtered out of the panel's read path entirely, and the panel only loaded memory on open, so mid-session saves never appeared without reopening the panel. Global entries now show in every document's Memory panel (they apply to it), the panel refreshes live when the agent saves, and new entries land as candidates awaiting your approval — which is by design: candidates are excluded from prompts until approved in the panel.
 - **Pressing space at the end of a line duplicated the line** -- the autocorrect handler's smart-quote and em-dash branches built replacements spanning the whole line (the full text before the cursor with the closing quote re-typed) but applied them over a range covering only the last word, re-inserting everything before that word back into the document. Any line ending in a straight quote, apostrophe, or double hyphen -- dialogue-heavy fiction, constantly -- duplicated its prefix on every space. Each correction branch now computes the exact range it replaces: typos replace the word, smart quotes replace the trailing quote character, em-dashes replace the two hyphens. Pinned by five regression tests driving the ProseMirror input pipeline.
+- **Storyboard still showed stale content after agent updates (popup closed)** -- the earlier storyboard-updated event only refreshed a popup that was open at the moment the agent wrote; an update made while the popup was closed was then skipped on reopen by a same-document guard, so the stale pre-edit copy kept showing. The editor now re-reads the file from disk every time the popup opens, and while it is open it polls the file every 2 seconds and reloads when the on-disk content diverges from the editor baseline — the file itself is the source of truth, so an agent update is picked up regardless of event delivery. The unsaved-edits protection is unchanged: if you were typing, the divergence is flagged and your text is never clobbered.
+
+### Added
+
+- **`storyboard_replace` agent tool** -- surgical find/replace on the document's storyboard without rewriting the whole file. Parameters: `search` (exact text), `replace`, and optional `all` (first occurrence by default). Targeted for small edits -- updating a chapter status, renaming a character, tweaking a beat -- and avoids both the token cost and the truncation risk of regenerating an entire long storyboard through `storyboard_update`. On a miss the tool returns a case-mismatch hint with the closest match's offset so the model can correct itself without another blind attempt; the file is left untouched on any failure. Permission-gated under the existing Storyboard category, emits `storyboard-updated` so an open storyboard editor refreshes, and the storyboard editor's file watcher picks the change up regardless.
 
 ## [0.7.4] - 2026-09-12
 

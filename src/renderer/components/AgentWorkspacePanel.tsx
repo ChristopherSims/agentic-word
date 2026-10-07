@@ -401,6 +401,15 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     return () => { unsubGraphCreated?.(); unsubTaskUpdated?.() }
   }, [])
 
+  // Switching tabs remounts the chat messages without changing their data.
+  // Treat returning to chat as a fresh request to follow the latest reply.
+  useEffect(() => {
+    if (tab !== 'chat') return
+    stickToBottomRef.current = true
+    setShowScrollBtn(false)
+    messagesEndRef.current?.scrollIntoView({ behavior: 'auto' })
+  }, [tab])
+
   // Auto-scroll only while the user is pinned to the bottom (see the scroll
   // listener); scrolling up to read during a stream is never yanked back, and
   // the FAB offers a manual jump down.
