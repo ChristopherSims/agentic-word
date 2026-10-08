@@ -68,6 +68,64 @@ describe('explicit agent request isolation', () => {
     expect(send).toHaveBeenCalledWith('agent-tool-apply', expect.objectContaining({ requestId: 'receipt', chatRequestId: 'chat' }))
     expect(internals.runs.size()).toBe(0)
   })
+  it('owns single-chat graphs and publishes terminal cancellation before releasing the run', async () => {
+    const send = vi.fn()
+    bridge.setMainWindow({ isDestroyed: () => false, webContents: { send } } as unknown as BrowserWindow)
+    let entered!: () => void
+    const requested = new Promise<void>(resolve => { entered = resolve })
+    vi.spyOn(internals.gateway, 'post').mockImplementation(request => {
+      const signal = (request as { signal: AbortSignal }).signal
+      entered()
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(new DOMException('Cancelled', 'AbortError')), { once: true })
+      })
+    })
+    const pending = bridge.handleScopedChatStream([{ role: 'user', content: 'Hello' }], { ...context, requestId: 'chat' }, 17)
+    await requested
+    const created = send.mock.calls.find(([channel]) => channel === 'agent-task-graph-created')![1]
+    expect(created).toMatchObject({ documentId: 'origin', runId: expect.any(String) })
+    expect(bridge.cancelTaskGraph(created.graphId, 99)).toBe(false)
+    expect(bridge.cancelTaskGraph(created.graphId, 17, 'another-document')).toBe(false)
+    expect(bridge.cancelTaskGraph(created.graphId, 17)).toBe(true)
+    await pending
+    const task = bridge.getTaskGraph(created.graphId)[0]
+    expect(task).toMatchObject({ status: 'cancelled', completedAt: expect.any(Number) })
+    bridge.updateTaskStatus(created.graphId, task.id, 'done', 'Late result')
+    expect(task.status).toBe('cancelled')
+    expect(send).toHaveBeenCalledWith('agent-task-updated', expect.objectContaining({
+      documentId: 'origin', task: expect.objectContaining({ status: 'cancelled' })
+    }))
+    expect(internals.runs.size()).toBe(0)
+    expect((bridge as unknown as { taskGraphRuns: Map<string, unknown> }).taskGraphRuns.size).toBe(0)
+  })
+  it('releases single-chat graph ownership when context setup fails before provider dispatch', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const setup = bridge as unknown as { buildConversationMessages: (...args: unknown[]) => Promise<never> }
+    vi.spyOn(setup, 'buildConversationMessages').mockRejectedValue(new Error('Context setup failed'))
+    const post = vi.spyOn(internals.gateway, 'post')
+    await bridge.handleScopedChatStream([{ role: 'user', content: 'Hello' }], { ...context, requestId: 'chat' }, 17)
+    expect(post).not.toHaveBeenCalled()
+    expect(internals.runs.size()).toBe(0)
+    const graphs = bridge as unknown as {
+      taskGraphRuns: Map<string, unknown>
+      taskGraphs: Map<string, Map<string, { status: string }>>
+    }
+    expect(graphs.taskGraphRuns.size).toBe(0)
+    expect([...graphs.taskGraphs.values()][0].values().next().value?.status).toBe('error')
+  })
+  it('bounds completed single-chat graph retention independently of orchestration', async () => {
+    vi.spyOn(internals.gateway, 'post').mockImplementation(async () => new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'Hello' } }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } }
+    ))
+    for (let index = 0; index < 35; index++) {
+      await bridge.handleScopedChatStream([{ role: 'user', content: 'Hello' }], { ...context, requestId: `chat_${index}` }, 17)
+    }
+    const graphs = bridge as unknown as { taskGraphRuns: Map<string, unknown>; taskGraphs: Map<string, unknown> }
+    expect(graphs.taskGraphs.size).toBe(32)
+    expect(graphs.taskGraphRuns.size).toBe(0)
+    expect(internals.runs.size()).toBe(0)
+  })
   it('registers cancellation before file authorization and refuses dispatch after a tab cancellation', async () => {
     let release!: () => void
     const gate = new Promise<void>((resolve) => { release = resolve })
@@ -325,10 +383,9 @@ describe('explicit agent request isolation', () => {
     expect(bridge.listSessions('origin').map((s) => s.id).sort()).toEqual(['origin:Reviewer', 'origin:Writer'])
     internals2.sessionDriver = null
   })
-  it('keeps an owned orchestration graph active when a synthetic chat graph is created', () => {
+  it('rejects unowned graph creation and publishes document-owned graphs without a shared selection slot', () => {
     const graphInternals = bridge as unknown as {
       taskGraphRuns: Map<string, { runId: string; rendererId: number | null }>
-      activeGraphId: string | null
     }
     const owner = internals.runs.begin({ documentId: 'origin', rendererId: 17 })
     const task = (id: string, graphId: string) => ({
@@ -338,14 +395,11 @@ describe('explicit agent request isolation', () => {
     try {
       graphInternals.taskGraphRuns.set('graph-owned', { runId: owner.runId, rendererId: 17 })
       bridge.createTaskGraph('graph-owned', [task('graph-owned_task_0', 'graph-owned')])
-      expect(graphInternals.activeGraphId).toBe('graph-owned')
-      // A concurrent single-agent chat graph must not steal the active slot.
-      bridge.createTaskGraph('single_a', [task('single_a_main', 'single_a')])
-      expect(graphInternals.activeGraphId).toBe('graph-owned')
-      // Once the owned graph finishes, synthetic graphs adopt the slot again.
+      expect(bridge.getTaskGraph('graph-owned')).toHaveLength(1)
+      expect(() => bridge.createTaskGraph('single_a', [task('single_a_main', 'single_a')])).toThrow('live owned run')
+      expect(bridge.getTaskGraph('single_a')).toEqual([])
       graphInternals.taskGraphRuns.delete('graph-owned')
-      bridge.createTaskGraph('single_b', [task('single_b_main', 'single_b')])
-      expect(graphInternals.activeGraphId).toBe('single_b')
+      expect(() => bridge.createTaskGraph('single_b', [task('single_b_main', 'single_b')])).toThrow('live owned run')
     } finally {
       graphInternals.taskGraphRuns.delete('graph-owned')
       internals.runs.end(owner.runId)

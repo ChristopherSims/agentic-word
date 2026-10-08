@@ -24,6 +24,7 @@ import { useAppStore, type AgentEditorOperation } from '../store/app-store'
 import { requestStandaloneCompletion } from '../utils/standalone-completion'
 import { requestChatStream, acceptsChatEvent, finishChatRequest, currentChatRequestId } from '../utils/chat-request'
 import { formatTime, validateInput, throwIfIpcError } from '../utils'
+import { captureSessionScope, assertSessionScope, isSessionScopeCurrent, refreshDocumentSessions, loadDocumentSession } from '../utils/agent-session-scope'
 import { createTokenBatcher, type TokenBatcher } from '../utils/token-batcher'
 import type { AgentSession, AgentProfile, AgentMultiRunResult, AgentTask } from '../types'
 import { TaskGraphPanel } from './TaskGraphPanel'
@@ -108,13 +109,13 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
   const backgroundTasks = useAppStore(s => s.backgroundTasks)
   const addBackgroundTask = useAppStore(s => s.addBackgroundTask)
   const updateBackgroundTask = useAppStore(s => s.updateBackgroundTask)
+  const activeDocumentId = useAppStore(s => s.getActiveDocumentId())
   const agentSessions = useAppStore(s => s.agentSessions)
   const agentActiveSessionId = useAppStore(s => s.agentActiveSessionId)
   const agentProfiles = useAppStore(s => s.agentProfiles)
   const multiAgentMode = useAppStore(s => s.multiAgentMode)
   const multiAgentActiveNames = useAppStore(s => s.multiAgentActiveNames)
   const multiAgentResults = useAppStore(s => s.multiAgentResults)
-  const setAgentSessions = useAppStore(s => s.setAgentSessions)
   const setAgentActiveSessionId = useAppStore(s => s.setAgentActiveSessionId)
   const setAgentProfiles = useAppStore(s => s.setAgentProfiles)
   const setMultiAgentMode = useAppStore(s => s.setMultiAgentMode)
@@ -227,11 +228,17 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }
 
-  // Load sessions on mount
+  // Refresh on identity changes, not merely when the workspace first mounts.
   useEffect(() => {
-    window.wordapp?.agent.sessionList().then((sessions: AgentSession[] | undefined) => {
-      if (sessions) setAgentSessions(sessions as AgentSession[])
-    }).catch((err: unknown) => addToast('warning', `Failed to load sessions: ${(err as Error).message}`))
+    const scope = captureSessionScope()
+    setInput('')
+    refreshDocumentSessions().catch(err => {
+      if (isSessionScopeCurrent(scope)) addToast('warning', `Failed to load sessions: ${(err as Error).message}`)
+    })
+  }, [activeDocumentId])
+
+  // Global profiles/config are not document sessions.
+  useEffect(() => {
     window.wordapp?.agent.profiles().then((profiles: AgentProfile[] | undefined) => {
       if (profiles) setAgentProfiles(profiles as AgentProfile[])
     }).catch((err: unknown) => addToast('warning', `Failed to load agent profiles: ${(err as Error).message}`))
@@ -286,9 +293,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       state.setChatLoading(false); state.setAgentStatus('')
       // The main process may have auto-created/updated this document's session
       // while recording the turn — keep the Sessions tab in sync.
-      window.wordapp?.agent.sessionList(useAppStore.getState().getActiveDocumentId()).then((sessions) => {
-        if (sessions) setAgentSessions(sessions as AgentSession[])
-      }).catch(() => {})
+      refreshDocumentSessions().catch(() => {})
     })
     const unsubError = window.wordapp?.on('agent-stream-error', (data: { error: string }) => {
       if (!acceptsChatEvent(data)) return
@@ -501,23 +506,33 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
   // ─── Handlers (same as before) ───
   const handleSend = async () => {
     if (!validateInput(input) || chatLoading) return
+    const sessionScope = captureSessionScope()
+    const { documentContent, currentBranch, currentFilePath, chatMessages } = useAppStore.getState()
     stickToBottomRef.current = true // sending implies the user wants to follow the reply
     const userMsg = input.trim(); setInput('')
     addChatMessage({ id: crypto.randomUUID(), role: 'user' as const, content: userMsg, timestamp: Date.now() })
     // Auto-create a session for this document on first chat so the turn is
     // retained (the main process also records completed turns to the session).
-    let activeSessionId = agentActiveSessionId
+    let activeSessionId = useAppStore.getState().agentActiveSessionId
+    try {
     if (!activeSessionId) {
-      const docId = useAppStore.getState().getActiveDocumentId()
-      const session = await window.wordapp?.agent.sessionGetOrCreate(docId, 'Default')
+      const docId = sessionScope.documentId
+      const session = throwIfIpcError(await window.wordapp?.agent.sessionGetOrCreate(docId, 'Default'))
+      if (!isSessionScopeCurrent(sessionScope)) return
       if (session) {
+        if (session.documentId !== docId) throw new Error('Agent session belongs to another document')
         activeSessionId = (session as AgentSession).id
         setAgentActiveSessionId(activeSessionId)
-        const sessions = await window.wordapp?.agent.sessionList(docId)
-        if (sessions) setAgentSessions(sessions as AgentSession[])
+        await refreshDocumentSessions()
+        if (!isSessionScopeCurrent(sessionScope)) return
       }
     }
-    if (activeSessionId) window.wordapp?.agent.sessionAddMessage(activeSessionId, 'user', userMsg)
+    assertSessionScope(sessionScope)
+    } catch (error) {
+      if (isSessionScopeCurrent(sessionScope)) addChatErrorMessage(`Session error: ${(error as Error).message}`)
+      return
+    }
+    if (activeSessionId) window.wordapp?.agent.sessionAddMessage(activeSessionId, 'user', userMsg).catch(() => {})
     const assistantId = crypto.randomUUID()
     addChatMessage({ id: assistantId, role: 'assistant' as const, content: '', streaming: true, timestamp: Date.now() })
     setChatStreamingId(assistantId); setChatLoading(true)
@@ -528,6 +543,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       if (currentFilePath) {
         try { const result = await window.wordapp?.storyboard.read(currentFilePath); storyboardContent = result?.content || '' } catch {}
       }
+      assertSessionScope(sessionScope)
       await requestChatStream(
         [...chatMessages.map((m) => ({ role: m.role, content: m.content })), { role: 'user', content: userMsg }],
         {
@@ -550,7 +566,10 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
           streamToDocument: agentStreamToDocument
         }
       )
-    } catch (err) { addChatErrorMessage(`Agent error: ${(err as Error).message}`); setChatLoading(false); finishDocumentStream() }
+    } catch (err) {
+      if (!isSessionScopeCurrent(sessionScope)) return
+      addChatErrorMessage(`Agent error: ${(err as Error).message}`); setChatLoading(false); finishDocumentStream()
+    }
   }
 
   const handleStop = () => {
@@ -690,33 +709,33 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
   }
 
   const handleNewSession = async (agentName: string) => {
-    const docId = useAppStore.getState().getActiveDocumentId()
-    const session = await window.wordapp?.agent.sessionGetOrCreate(docId, agentName)
+    const scope = captureSessionScope()
+    try {
+    const docId = scope.documentId
+    const session = throwIfIpcError(await window.wordapp?.agent.sessionGetOrCreate(docId, agentName))
+    if (!isSessionScopeCurrent(scope)) return
     if (session) {
+      if (session.documentId !== docId) throw new Error('Agent session belongs to another document')
       setAgentActiveSessionId((session as AgentSession).id)
-      const sessions = await window.wordapp?.agent.sessionList(docId)
-      if (sessions) setAgentSessions(sessions as AgentSession[])
+      await refreshDocumentSessions()
     }
+    } catch (error) { if (isSessionScopeCurrent(scope)) addToast('error', `Failed to create session: ${(error as Error).message}`) }
   }
 
   const handleDeleteSession = async (sessionId: string) => {
-    await window.wordapp?.agent.sessionDelete(sessionId)
+    const scope = captureSessionScope()
+    try {
+    throwIfIpcError(await window.wordapp?.agent.sessionDelete(sessionId))
+    if (!isSessionScopeCurrent(scope)) return
     if (agentActiveSessionId === sessionId) setAgentActiveSessionId(null)
-    const sessions = await window.wordapp?.agent.sessionList()
-    if (sessions) setAgentSessions(sessions as AgentSession[])
+    await refreshDocumentSessions()
+    } catch (error) { if (isSessionScopeCurrent(scope)) addToast('error', `Failed to delete session: ${(error as Error).message}`) }
   }
 
   const handleLoadSession = async (sessionId: string) => {
-    setAgentActiveSessionId(sessionId)
-    const messages = await window.wordapp?.agent.sessionMessages(sessionId)
-    if (messages) {
-      const chatMsgs = (messages as Array<{ role: string; content: string }>).map((m) => ({
-        id: crypto.randomUUID(), role: (m.role as 'user' | 'assistant' | 'system' | 'error') || 'assistant',
-        content: m.content, streaming: false, timestamp: Date.now()
-      }))
-      useAppStore.getState().clearChat()
-      for (const msg of chatMsgs) addChatMessage(msg)
-    }
+    const scope = captureSessionScope()
+    try { await loadDocumentSession(sessionId) }
+    catch (error) { if (isSessionScopeCurrent(scope)) addToast('error', `Failed to load session: ${(error as Error).message}`) }
   }
 
   if (!chatSidebarOpen && !embedded) return null

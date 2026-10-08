@@ -1,12 +1,12 @@
 import { open, unlink } from 'fs/promises'
 
 /** Cooperating writers fail closed; a crash leaves the lock for explicit recovery. */
-export async function withVcsWriteLock<T>(path: string, operation: () => Promise<T>): Promise<T> {
+export async function withVcsWriteLock<T>(path: string, operation: () => Promise<T>, label = 'VCS'): Promise<T> {
   let handle
   try {
     handle = await open(path, 'wx', 0o600)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('VCS writer lock is held; another writer or interrupted publication requires recovery')
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error(`${label} writer lock is held; another writer or interrupted publication requires recovery`)
     throw error
   }
   try {

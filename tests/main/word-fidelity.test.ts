@@ -9,7 +9,11 @@ const document = (body: string, extra: Array<{ name: string; data: Buffer }> = [
 const body = (bytes: Buffer) => readZipParts(bytes).find(part => part.name === 'word/document.xml')!.data.toString()
 const change = (model: Record<string, unknown>, text: string) => {
   const result = structuredClone(model) as any
-  result.content[0].content = [{ type: 'text', text }]
+  const original = result.content[0].content
+  if (original.length === 1) result.content[0].content = [{ ...original[0], text }]
+  else if (text.startsWith('Before') && text.endsWith(' end')) {
+    result.content[0].content = [{ ...original[0], text: text.slice(0, -4) }, { ...original[1], text: ' end' }]
+  } else result.content[0].content = [{ type: 'text', text }]
   return result
 }
 describe('source-bound lossless Word body editing', () => {
@@ -69,5 +73,25 @@ describe('source-bound lossless Word body editing', () => {
     const model = importWordFidelity(bytes)
     expect(body(exportWordFidelity(bytes, model, change(model, 'Before! end')))).toContain('Before!')
     expect(() => exportWordFidelity(bytes, model, change(model, 'Before\tend'))).toThrow('controls')
+  })
+  it('imports explicit run marks and authors whole-run changes without losing unrelated properties', () => {
+    const bytes = document('<w:p><w:r><w:rPr w:rsidRPr="00AB"><w:b/><w:u w:val="double"/><w:sz w:val="26"/></w:rPr><w:t>Before</w:t></w:r></w:p>')
+    const baseline = importWordFidelity(bytes)
+    expect(canonicalModelHTML(baseline)).toContain('<strong>')
+    const next = structuredClone(baseline) as any
+    next.content[0].content[0].marks.push({ type: 'italic' })
+    const output = exportWordFidelity(bytes, baseline, next)
+    expect(body(output)).toContain('<w:u w:val="double"/>')
+    expect(body(output)).toContain('w:rsidRPr="00AB"')
+    expect(body(output)).toContain('<w:sz w:val="26"/>')
+    expect(body(output)).toContain('<w:i w:val="1"/>')
+    expect(canonicalModelHTML(importWordFidelity(output))).toContain('<em>')
+    const partial = structuredClone(baseline) as any
+    const run = partial.content[0].content[0]
+    partial.content[0].content = [{ ...run, text: 'Befo' }, { ...run, text: 're', marks: [{ type: 'bold' }] }]
+    expect(() => exportWordFidelity(bytes, baseline, partial)).toThrow('run splitting')
+    const removed = structuredClone(baseline) as any
+    removed.content[0].content[0].marks = [{ type: 'underline' }]
+    expect(body(exportWordFidelity(bytes, baseline, removed))).toContain('<w:b w:val="0"/>')
   })
 })

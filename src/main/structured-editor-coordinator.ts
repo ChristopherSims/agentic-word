@@ -52,6 +52,8 @@ export class StructuredEditorCoordinator {
       validateModel: model => { canonicalModelHTML(model as Record<string, unknown>) }
     })
     if (result.status !== 'applied' || !result.model) return { ...result, status: result.status }
+    const targets = Array.from(new Set(((request as { ops: Array<{ target: { blockId: string } }> }).ops)
+      .map(op => op.target.blockId)))
     if (result.modelHash === baseHash) return { status: 'rejected', error: 'Structured edit made no change' }
     const assignIds = (node: CanonicalNode): void => {
       if (identityNodeTypes.includes(node.type) && !node.attrs?.blockId) node.attrs = { ...node.attrs, blockId: randomUUID() }
@@ -81,7 +83,7 @@ export class StructuredEditorCoordinator {
           hashDocumentContent(JSON.stringify(after.model)) === result.modelHash)
       const status = valid ? applied.status : 'failed'
       const resultHash = status === 'applied' && after ? hashDocumentContent(JSON.stringify(after.model)) : undefined
-      this.log.record(runId, { tool: 'structured_document_edit', status, baseHash, resultHash,
+      this.log.record(runId, { tool: 'structured_document_edit', status, baseHash, resultHash, targets,
         error: valid ? applied.error : 'Editor receipt did not match the canonical snapshot' })
       return { status, runId, modelHash: resultHash, error: valid ? applied.error : 'Editor receipt mismatch' }
     } catch (error) {

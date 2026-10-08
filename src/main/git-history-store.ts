@@ -170,6 +170,55 @@ export class GitHistoryStore {
     if (value === undefined) throw new Error('Missing Git document content')
     return value
   }
+  async archiveWordSource(bytes: Buffer, baseline: Record<string, unknown>, signal?: AbortSignal): Promise<{ ref: string; packageHash: string; modelHash: string }> {
+    signal?.throwIfAborted()
+    if (!Buffer.isBuffer(bytes) || bytes.length > 64 * 1024 * 1024) throw new Error('Word archive exceeds package budget')
+    const model = Buffer.from(JSON.stringify(baseline))
+    if (model.length > 32 * 1024 * 1024) throw new Error('Word archive exceeds model budget')
+    if (!existsSync(this.repositoryPath)) {
+      mkdirSync(this.root, { recursive: true, mode: 0o700 })
+      mkdirSync(this.repositoryPath, { mode: 0o700 })
+      this.run(['init', '--bare', '--initial-branch=main'])
+    }
+    const packageHash = createHash('sha256').update(bytes).digest('hex')
+    const modelHash = createHash('sha256').update(model).digest('hex')
+    const ref = `refs/lexicon/word-sources/${packageHash}/${modelHash}`
+    const objects: string[] = []
+    const manifest = Buffer.from(JSON.stringify({ format: 'lexicon-word-source', version: 1, packageHash, modelHash }))
+    for (const input of [bytes, model, manifest]) {
+      signal?.throwIfAborted()
+      const object = (await this.runAsync(['hash-object', '-w', '--stdin'], input)).toString().trim()
+      if (!oid(object)) throw new Error('Invalid Word archive object')
+      objects.push(object)
+    }
+    const tree = (await this.runAsync(['mktree'], Buffer.from(
+      `100644 blob ${objects[0]}\toriginal.docx\n100644 blob ${objects[1]}\tbaseline.json\n100644 blob ${objects[2]}\tmanifest.json\n`
+    ))).toString().trim()
+    if (!oid(tree)) throw new Error('Invalid Word archive tree')
+    let existing: string | null = null
+    try { existing = this.run(['rev-parse', '--verify', '--quiet', ref]).toString().trim() }
+    catch (error) { if ((error as { status?: number }).status !== 1) throw error }
+    if (existing && existing !== tree) throw new Error('Word archive identity collision')
+    signal?.throwIfAborted()
+    if (!existing) await this.runAsync(['update-ref', ref, tree, '0'.repeat(tree.length)], Buffer.alloc(0))
+    return { ref, packageHash, modelHash }
+  }
+  readWordSourceArchive(ref: string): { bytes: Buffer; baseline: Record<string, unknown>; packageHash: string } {
+    if (!/^refs\/lexicon\/word-sources\/[a-f0-9]{64}\/[a-f0-9]{64}$/.test(ref)) throw new Error('Invalid Word archive reference')
+    const bytes = this.run(['show', ref + ':original.docx'])
+    const model = this.run(['show', ref + ':baseline.json'])
+    const manifest = parseJSON(this.run(['show', ref + ':manifest.json']).toString()) as {
+      format: string; version: number; packageHash: string; modelHash: string
+    }
+    if (bytes.length > 64 * 1024 * 1024 || model.length > 32 * 1024 * 1024 ||
+        manifest.format !== 'lexicon-word-source' || manifest.version !== 1 ||
+        createHash('sha256').update(bytes).digest('hex') !== manifest.packageHash ||
+        createHash('sha256').update(model).digest('hex') !== manifest.modelHash ||
+        ref !== `refs/lexicon/word-sources/${manifest.packageHash}/${manifest.modelHash}`) {
+      throw new Error('Word archive integrity mismatch')
+    }
+    return { bytes, baseline: parseJSON(model.toString()) as Record<string, unknown>, packageHash: manifest.packageHash }
+  }
   async exportPatch(before: string, after: string): Promise<string> {
     if (before === after) return ''
     const first = (await this.runAsync(['hash-object', '-w', '--stdin'], Buffer.from(before))).toString().trim()

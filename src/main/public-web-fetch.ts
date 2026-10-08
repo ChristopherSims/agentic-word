@@ -18,7 +18,14 @@ export function isPublicAddress(address: string): boolean {
 }
 
 /** Resolve, validate and pin each hop. Never let fetch follow an unchecked redirect. */
-export async function fetchPublicText(input: string, maxBytes = 2 * 1024 * 1024): Promise<string> {
+export interface PublicTextEvidence { requestedUrl: string; finalUrl: string; text: string; status: number }
+
+export async function fetchPublicText(input: string, maxBytes = 2 * 1024 * 1024, signal?: AbortSignal): Promise<string> {
+  return (await fetchPublicTextEvidence(input, maxBytes, signal)).text
+}
+
+export async function fetchPublicTextEvidence(input: string, maxBytes = 2 * 1024 * 1024, signal?: AbortSignal): Promise<PublicTextEvidence> {
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > 2 * 1024 * 1024) throw new Error('Invalid web response budget')
   let url = new URL(input)
   const deadline = Date.now() + 15000
   for (let hop = 0; hop <= 4; hop++) {
@@ -26,7 +33,17 @@ export async function fetchPublicText(input: string, maxBytes = 2 * 1024 * 1024)
       throw new Error('Only public HTTP(S) URLs without credentials are allowed')
     }
     const host = url.hostname.replace(/^\[|\]$/g, '')
-    const addresses = await lookup(host, { all: true })
+    signal?.throwIfAborted()
+    const addresses = await new Promise<Array<{ address: string; family: number }>>((resolve, reject) => {
+      const abort = () => reject(new DOMException('Web fetch cancelled', 'AbortError'))
+      const timer = setTimeout(() => reject(new Error('Web fetch timed out')), Math.max(1, deadline - Date.now()))
+      signal?.addEventListener('abort', abort, { once: true })
+      lookup(host, { all: true }).then(resolve, reject).finally(() => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+      })
+    })
+    signal?.throwIfAborted()
     if (!addresses.length || addresses.some((a) => !isPublicAddress(a.address))) {
       throw new Error('Blocked private, internal, or reserved destination')
     }
@@ -54,6 +71,14 @@ export async function fetchPublicText(input: string, maxBytes = 2 * 1024 * 1024)
           body: Buffer.concat(chunks).toString('utf8')
         }))
       })
+      const abort = () => request.destroy(new DOMException('Web fetch cancelled', 'AbortError'))
+      const timer = setTimeout(() => request.destroy(new Error('Web fetch timed out')), remaining)
+      signal?.addEventListener('abort', abort, { once: true })
+      request.once('close', () => {
+        clearTimeout(timer)
+        signal?.removeEventListener('abort', abort)
+      })
+      if (signal?.aborted) abort()
       request.setTimeout(remaining, () => request.destroy(new Error('Web fetch timed out')))
       request.on('error', reject)
       request.end()
@@ -63,7 +88,7 @@ export async function fetchPublicText(input: string, maxBytes = 2 * 1024 * 1024)
       continue
     }
     if (result.status < 200 || result.status >= 300) throw new Error(`HTTP ${result.status}`)
-    return result.body
+    return { requestedUrl: input, finalUrl: url.href, text: result.body, status: result.status }
   }
   throw new Error('Too many redirects')
 }

@@ -176,7 +176,6 @@ export class AgentBridge {
   private mnesisStartPromise: Promise<boolean> | null = null
   /** Structural document index (memory.md §7) — chunks + FTS ranking */
   private docIndex = new DocumentIndex()
-  private activeGraphId: string | null = null
   private profiles: AgentProfile[] = [
     { id: 'writer', name: 'Writer', role: 'writer', systemPrompt: 'You are a creative writing assistant. Focus on improving prose, expanding ideas, and generating content. Be expressive and help the user develop their document.', color: '#89b4fa' },
     { id: 'reviewer', name: 'Reviewer', role: 'reviewer', systemPrompt: 'You are a critical reviewer and editor. Focus on clarity, grammar, consistency, and logic. Point out issues and suggest improvements. Be constructive but thorough.', color: '#f38ba8' },
@@ -377,7 +376,10 @@ export class AgentBridge {
         const data = fs.readFileSync(this.configPath, 'utf-8')
         console.log('[AgentBridge] Config file size:', data.length, 'bytes')
         const loaded = (parseConfig(data, AgentConfigSchema.partial()) as (Partial<AgentConfig> & { providerApiKeys?: Record<string, string> }) | null) || {}
-        console.log('[AgentBridge] Loaded config:', { ...loaded, apiKey: loaded.apiKey ? `[${loaded.apiKey.length} chars]` : '[empty]' })
+        console.log('[AgentBridge] Config loaded:', {
+          providerId: loaded.providerId, model: loaded.model, hasApiKey: !!loaded.apiKey,
+          configuredProviderCount: Object.keys(loaded.providerApiKeys || {}).length
+        })
         if (loaded.providerApiKeys) {
           this.providerApiKeys = {}
           for (const [providerId, encryptedValue] of Object.entries(loaded.providerApiKeys)) {
@@ -534,7 +536,7 @@ export class AgentBridge {
 
     // Check if endpoint is configured
     if (!this.config.endpoint) {
-      console.error('[AgentBridge] Endpoint not configured:', this.config)
+      console.error('[AgentBridge] Endpoint not configured')
       this.send('agent-stream-error', {
         error: '❌ AI Endpoint Not Configured\n\nPlease configure your AI provider in Settings > Agent tab:\n\n📌 Ollama (Local): http://localhost:11434/v1/chat/completions\n📌 OpenAI: https://api.openai.com/v1/chat/completions\n📌 Other: Your full chat completions endpoint URL\n\nThen enter your Model name and click "Save Agent Config"'
       })
@@ -543,6 +545,10 @@ export class AgentBridge {
 
     const chatRun = this.runs.begin({ documentId: runDocumentId, documentPath: context?.currentFilePath ?? '', branchId: context?.currentBranch ?? '', sessionId: runProjectionKey ?? '', rendererId: rendererId ?? null, snapshotHash: documentSnapshotHash(context?.documentContent), protected: runProtected })
     this.bindChatCancellation(chatRun.runId)
+    if (chatRun.signal.aborted) {
+      this.runs.end(chatRun.runId)
+      return
+    }
     // Bind the run to its session so delete-during-run tombstones the key and
     // this run's writes stay attributed (and droppable once the run closes).
     if (runProjectionKey) this.sessionLifecycle.acquire(chatRun.runId, runProjectionKey)
@@ -564,8 +570,19 @@ export class AgentBridge {
       dependencies: [],
       startedAt: Date.now()
     }
+    this.taskGraphRuns.set(singleGraphId, { runId: chatRun.runId, rendererId: rendererId ?? null })
     this.createTaskGraph(singleGraphId, [singleTask])
+    const cancelSingleGraph = () => {
+      for (const task of this.getTaskGraph(singleGraphId)) {
+        if (task.status === 'pending' || task.status === 'running') {
+          this.updateTaskStatus(singleGraphId, task.id, 'cancelled')
+        }
+      }
+    }
+    chatRun.signal.addEventListener('abort', cancelSingleGraph, { once: true })
+    if (chatRun.signal.aborted) cancelSingleGraph()
 
+    try {
     const systemParts: string[] = []
     if (!this.ollamaFormat) {
       const toolDefs = this.listTools()
@@ -751,7 +768,6 @@ export class AgentBridge {
           serializedLength
         )
 
-    try {
       console.log(`[AgentBridge] POST ${this.config.endpoint} | model=${this.config.model} | ollama=${ollama} | messages=${messages.length}`)
       const response = await this.gateway.post({
         endpoint: this.config.endpoint,
@@ -766,11 +782,13 @@ export class AgentBridge {
       if (!response.ok) {
         const text = await response.text()
         console.error(`[AgentBridge] API error ${response.status} (${text.length} chars) — response body withheld from logs`)
+        this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'error', undefined, `HTTP ${response.status}`)
         this.send('agent-stream-error', { error: `API request failed (HTTP ${response.status})` })
         return
       }
 
       if (!response.body) {
+        this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'error', undefined, 'No streaming response body')
         this.send('agent-stream-error', { error: 'No response body — streaming not supported by this endpoint' })
         return
       }
@@ -892,15 +910,14 @@ export class AgentBridge {
         // Multi-turn: send tool results back and continue the conversation.
         // The frozen system prompt + accepted history keeps follow-up turns
         // within the same authorized scope.
-        await runWithScope(chatRun.scope, () => this.handleMultiTurn(
+        const chainStatus = await runWithScope(chatRun.scope, () => this.handleMultiTurn(
           [{ role: 'system', content: systemContent }, ...conversationMessages],
           fullContent,
           completedToolCalls,
           results
         ))
-        // handleMultiTurn sends its own stream-done/error events; mark the synthetic
-        // task finished either way so the task popup closes
-        this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'done', fullContent)
+        this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, chainStatus, fullContent,
+          chainStatus === 'error' ? 'Tool chain did not complete' : undefined)
       } else {
         // No tool calls — stream is done
         this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'done', fullContent)
@@ -929,16 +946,19 @@ export class AgentBridge {
       }
 
     } catch (err) {
-          console.error(`[AgentBridge] Stream error:`, err)
           if ((err as Error).name === 'AbortError') {
             console.log('[AgentBridge] Aborted by user')
             this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'cancelled')
             this.send('agent-stream-done', { fullContent: '', toolCalls: [] })
             return
           }
+          console.error(`[AgentBridge] Stream error:`, { name: (err as Error).name, message: (err as Error).message })
           this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'error', undefined, (err as Error).message)
           this.send('agent-stream-error', { error: `Connection failed: ${(err as Error).message}. Make sure the AI endpoint is running at ${this.config.endpoint}` })
         } finally {
+          chatRun.signal.removeEventListener('abort', cancelSingleGraph)
+          this.taskGraphRuns.delete(singleGraphId)
+          this.pruneCompletedTaskGraphs()
           if (runProjectionKey) this.sessionLifecycle.release(chatRun.runId, runProjectionKey)
           this.runs.end(chatRun.runId)
         }
@@ -1247,13 +1267,13 @@ export class AgentBridge {
     assistantContent: string,
     originalToolCalls: Array<{ id: string; name: string; arguments: string }>,
     toolResults: Array<{ toolCallId: string; toolName: string; result: ToolExecutionResult }>
-  ): Promise<void> {
+  ): Promise<'done' | 'cancelled' | 'error'> {
     // Ollama native format doesn't support tools — multi-turn is not applicable
     if (this.ollamaFormat) {
       this.send('agent-stream-done', { fullContent: assistantContent, toolCalls: [], chainComplete: true })
       const lastUser = originalMessages.filter((m) => m.role === 'user').pop()?.content || ''
       this.finishToolChainTurn(lastUser, assistantContent)
-      return
+      return 'done'
     }
 
     const MAX_TURNS = this.maxToolTurns
@@ -1413,13 +1433,13 @@ export class AgentBridge {
           this.send('agent-stream-done', { fullContent: aggregatedContent, toolCalls: [], chainComplete: true })
           const lastUser = originalMessages.filter((m) => m.role === 'user').pop()?.content || ''
           this.finishToolChainTurn(lastUser, aggregatedContent)
-          return  // Return directly instead of break + fallthrough to agent-chain-complete
+          return 'done'
         }
       } catch (err) {
         if ((err as Error).name === 'AbortError') {
           console.log('[AgentBridge] Multi-turn chain aborted by user')
           this.send('agent-stream-done', { fullContent: aggregatedContent, toolCalls: [], chainComplete: false })
-          return
+          return 'cancelled'
         }
         const msg = (err as Error).message
         console.error(`[AgentBridge] Multi-turn chain error at turn ${turn + 1}:`, { error: msg, endpoint: this.config.endpoint })
@@ -1428,12 +1448,13 @@ export class AgentBridge {
         })
         // Still fire stream-done so the renderer finalizes the message
         this.send('agent-stream-done', { fullContent: aggregatedContent, toolCalls: [], chainComplete: false })
-        return
+        return 'error'
       }
     }
 
     // Fallthrough: max turns exhausted without completion
     this.send('agent-stream-done', { fullContent: aggregatedContent, toolCalls: [], chainComplete: false })
+    return 'error'
   }
 
   // Reads a follow-up completion, SSE or plain JSON, fully buffered with no
@@ -2124,7 +2145,7 @@ export class AgentBridge {
     }, async (args) => {
         const url = args.url as string
         try {
-          const html = await fetchPublicText(url)
+          const html = await fetchPublicText(url, 2 * 1024 * 1024, this.ownedToolSignal())
           // Simple readability: strip tags, normalize whitespace, truncate
           const text = html
             .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
@@ -2695,18 +2716,14 @@ export class AgentBridge {
 
   /** Create a new task graph from an orchestrator plan */
   createTaskGraph(graphId: string, tasks: AgentTask[]): void {
+    const owner = this.taskGraphRuns.get(graphId)
+    const scope = owner && this.runs.scopeOf(owner.runId)
+    if (!owner || !scope) throw new Error('Task graph requires a live owned run')
     const graph = new Map<string, AgentTask>()
     for (const t of tasks) graph.set(t.id, t)
     this.taskGraphs.set(graphId, graph)
-    const owner = this.taskGraphRuns.get(graphId)
-    // Ownership rule: an owned (orchestration) graph always becomes active; an
-    // unowned synthetic single-chat graph only adopts the active slot when no
-    // owned graph is running, so a concurrent chat cannot steal the renderer's
-    // selected orchestration view.
-    if (owner || !this.activeGraphId || !this.taskGraphRuns.has(this.activeGraphId)) {
-      this.activeGraphId = graphId
-    }
-    this.send('agent-task-graph-created', { graphId, tasks, documentId: owner ? this.runs.scopeOf(owner.runId)?.documentId : undefined, runId: owner?.runId })
+    // Selection belongs to the document-scoped renderer, not a shared main slot.
+    this.send('agent-task-graph-created', { graphId, tasks, documentId: scope.documentId, runId: owner.runId })
   }
 
   /** Update a task's status and notify renderer */
@@ -2715,11 +2732,12 @@ export class AgentBridge {
     if (!graph) return
     const task = graph.get(taskId)
     if (!task) return
+    if (task.status === 'cancelled' && status !== 'cancelled') return
     task.status = status
     if (result !== undefined) task.result = result
     if (error !== undefined) task.error = error
     if (status === 'running' && !task.startedAt) task.startedAt = Date.now()
-    if (status === 'done' || status === 'error') task.completedAt = Date.now()
+    if (status === 'done' || status === 'error' || status === 'cancelled') task.completedAt = Date.now()
     const owner = this.taskGraphRuns.get(graphId)
     this.send('agent-task-updated', { graphId, task, documentId: owner ? this.runs.scopeOf(owner.runId)?.documentId : undefined, runId: owner?.runId })
   }
@@ -2744,9 +2762,10 @@ export class AgentBridge {
   }
 
   /** Cancel all pending/running tasks in a graph */
-  cancelTaskGraph(graphId: string, rendererId?: number): boolean {
+  cancelTaskGraph(graphId: string, rendererId?: number, documentId?: string): boolean {
     const owner = this.taskGraphRuns.get(graphId)
     if (rendererId !== undefined && (!owner || owner.rendererId !== rendererId)) return false
+    if (documentId !== undefined && (!owner || this.runs.scopeOf(owner.runId)?.documentId !== documentId)) return false
     if (owner) this.runs.abort(owner.runId)
     const graph = this.taskGraphs.get(graphId)
     if (!graph) return !!owner
@@ -2779,7 +2798,6 @@ export class AgentBridge {
     }
     const graphId = `graph_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`
     if (this.taskGraphRuns.size >= 8) throw new Error('Too many active orchestration graphs')
-    this.activeGraphId = graphId
     const orchestrationRun = this.runs.begin({
       documentId, documentPath: context?.currentFilePath ?? '', branchId: context?.currentBranch ?? '',
       rendererId: rendererId ?? null, snapshotHash: documentSnapshotHash(context?.documentContent),
@@ -2836,11 +2854,14 @@ export class AgentBridge {
     } finally {
       this.taskGraphRuns.delete(graphId)
       this.runs.end(orchestrationRun.runId)
-      if (this.activeGraphId === graphId) this.activeGraphId = null
-      for (const id of Array.from(this.taskGraphs.keys())) {
-        if (this.taskGraphs.size <= 32) break
-        if (!this.taskGraphRuns.has(id)) this.taskGraphs.delete(id)
-      }
+      this.pruneCompletedTaskGraphs()
+    }
+  }
+
+  private pruneCompletedTaskGraphs(): void {
+    for (const id of Array.from(this.taskGraphs.keys())) {
+      if (this.taskGraphs.size <= 32) break
+      if (!this.taskGraphRuns.has(id)) this.taskGraphs.delete(id)
     }
   }
 

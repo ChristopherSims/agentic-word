@@ -3,7 +3,7 @@ import { StarterKit } from '@tiptap/starter-kit'
 import { Underline } from '@tiptap/extension-underline'
 import { Link } from '@tiptap/extension-link'
 import { Image } from '@tiptap/extension-image'
-import { Table } from '@tiptap/extension-table'
+import { PortableTable } from '../shared/portable-table'
 import { TableRow } from '@tiptap/extension-table-row'
 import { TableCell } from '@tiptap/extension-table-cell'
 import { TableHeader } from '@tiptap/extension-table-header'
@@ -34,10 +34,6 @@ const FootnoteContent = Node.create({
   name: 'footnoteContent', group: 'block', content: 'inline*', defining: true,
   addAttributes: () => ({ id: { default: null }, number: { default: 1 } }),
   renderHTML: ({ HTMLAttributes }) => ['div', mergeAttributes({ class: 'footnote-content', 'data-footnote-id': HTMLAttributes.id }, HTMLAttributes), 0]
-})
-// Server serialization must not instantiate the browser table node view.
-const PortableTable = Table.extend({
-  renderHTML: ({ HTMLAttributes }) => ['table', mergeAttributes(HTMLAttributes), ['tbody', 0]]
 })
 const schema = getSchema([
   StarterKit.configure({ heading: { levels: [1, 2, 3] } }), Underline,

@@ -16,8 +16,10 @@ import { EditorDocumentTransport } from './editor-document-transport'
 import { LiveEditorMcpCoordinator } from './live-editor-mcp'
 import { hashDocumentContent } from '../shared/document-hash'
 import { StructuredEditorCoordinator } from './structured-editor-coordinator'
-import { capturePlanningContext } from './document-context-planner'
+import { capturePlanningContext, capturePlanningWindow } from './document-context-planner'
 import { structuredEditToolSchema } from '../shared/structured-backend-tools'
+import { verifyDocumentCitations, type CitationQuote } from './citation-verification'
+import { ResumableDocumentTasks } from './document-tasks'
 import { readBoundedAssetFile } from './asset-verification'
 import { LocalMcpTransport } from './local-mcp-transport'
 import { currentRunScope } from './memory/run-context'
@@ -82,15 +84,98 @@ agentBridge.registerTool(structuredEditToolSchema(), async args => {
   return { success: result.status === 'applied', result }
 })
 agentBridge.registerTool({
-  name: 'document_planning_context',
-  description: 'Read a bounded canonical outline and table context for the current owned document.',
+  name: 'verify_document_citations',
+  description: 'Fetch public document citation URLs and check supplied exact quotations. Reports source hashes and retrieval limitations, never proof of truth.',
+  parameters: { type: 'object', properties: { quotes: { type: 'array', items: {
+    type: 'object', properties: { sourceId: { type: 'string' }, text: { type: 'string' } },
+    required: ['sourceId', 'text']
+  } } } }
+}, async args => {
+  const documentId = backendToolDocument()
+  const signal = agentBridge.ownedToolSignal()
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  if (!snapshot) throw new Error('Canonical editor unavailable')
+  const result = await verifyDocumentCitations(snapshot.model, (args.quotes ?? []) as CitationQuote[], signal)
+  const after = await editorDocumentTransport.readSnapshot(documentId)
+  signal.throwIfAborted()
+  return { success: true, result: { ...result, documentId,
+    stale: !after || hashDocumentContent(JSON.stringify(after.model)) !== result.modelHash } }
+})
+const documentTasks = new ResumableDocumentTasks(join(app.getPath('userData'), 'document-tasks'))
+agentBridge.registerTool({
+  name: 'archive_word_source',
+  description: 'Archive the current selected original Word package (including its embedded assets) and canonical baseline in this document Git repository. Requires VCS permission; protected documents are refused.',
   parameters: { type: 'object', properties: {} }
 }, async () => {
+  backendToolDocument()
+  const scope = currentRunScope()!
+  const signal = agentBridge.ownedToolSignal()
+  if (scope.protected || scope.rendererId === null || !scope.documentPath.toLowerCase().endsWith('.docx')) {
+    throw new Error('Word archive requires a non-protected selected Word document')
+  }
+  const path = await fileCapabilities.assert(scope.rendererId, scope.documentPath, 'read')
+  const source = await docStore.openedWordSource(path)
+  signal.throwIfAborted()
+  if (!source) throw new Error('Original Word source unavailable')
+  return { success: true, result: await vcsEngine.archiveWordSource(source.bytes, source.baseline, signal) }
+})
+agentBridge.registerTool({
+  name: 'restore_word_archive',
+  description: 'Restore the exact original Word package from this document Git archive to a separately selected new .docx path. Never overwrites an existing file or uses an archive from another document.',
+  parameters: { type: 'object', properties: { ref: { type: 'string' }, outputPath: { type: 'string' } },
+    required: ['ref', 'outputPath'] }
+}, async args => {
+  backendToolDocument()
+  const scope = currentRunScope()!
+  const signal = agentBridge.ownedToolSignal()
+  if (scope.protected || scope.rendererId === null || typeof args.outputPath !== 'string' || !/\.docx$/i.test(args.outputPath)) {
+    throw new Error('Word restore requires a non-protected document and separately selected Word destination')
+  }
+  const output = await fileCapabilities.assert(scope.rendererId, args.outputPath, 'write')
+  const archive = vcsEngine.archivedWordSource(args.ref as string)
+  signal.throwIfAborted()
+  await atomicWriteFile(output, archive.bytes, true)
+  return { success: true, result: { packageHash: archive.packageHash,
+    restoredOriginal: true } }
+})
+for (const action of ['start', 'resume', 'acknowledge'] as const) {
+  agentBridge.registerTool({
+    name: 'document_task_' + action,
+    description: action === 'start'
+      ? 'Persist a bounded task over explicit canonical top-level blockIds. Does not perform edits. Protected documents are refused.'
+      : action === 'resume'
+        ? 'Resume a durable document task only against its exact checkpoint model. Returns the next target batch; changed documents require explicit replanning.'
+        : 'Advance a task batch using the runId of a main-verified accepted structured edit touching every batch target. Never accepts model-supplied success claims.',
+    parameters: { type: 'object', properties: {
+      taskId: { type: 'string' }, runId: { type: 'string' }, objective: { type: 'string' },
+      blockIds: { type: 'array', items: { type: 'string' } }, batchSize: { type: 'number' }
+    }, required: action === 'start' ? ['objective', 'blockIds'] : action === 'resume' ? ['taskId'] : ['taskId', 'runId'] }
+  }, async args => {
+    const documentId = backendToolDocument()
+    const signal = agentBridge.ownedToolSignal()
+    if (currentRunScope()?.protected) throw new Error('Protected documents cannot use retained task checkpoints')
+    const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+    if (!snapshot) throw new Error('Canonical editor unavailable')
+    signal.throwIfAborted()
+    const result = action === 'start'
+      ? await documentTasks.start(documentId, args.objective as string, snapshot.model, args.blockIds as string[], (args.batchSize ?? 32) as number, signal)
+      : action === 'resume' ? documentTasks.resume(documentId, args.taskId as string, snapshot.model)
+        : await documentTasks.acknowledge(documentId, args.taskId as string, snapshot.model,
+          structuredEditor.coverage(args.runId as string, documentId), signal)
+    return { success: true, result }
+  })
+}
+agentBridge.registerTool({
+  name: 'document_planning_context',
+  description: 'Read a bounded canonical outline and table context for the current owned document.',
+  parameters: { type: 'object', properties: { offsetBlock: { type: 'number' }, limitBlocks: { type: 'number' } } }
+}, async args => {
   const documentId = backendToolDocument()
   const snapshot = await editorDocumentTransport.readSnapshot(documentId)
   agentBridge.ownedToolSignal()
   if (!snapshot) throw new Error('Canonical editor unavailable')
-  return { success: true, result: { ...capturePlanningContext(snapshot.model), documentId, baseModelHash: hashDocumentContent(JSON.stringify(snapshot.model)) } }
+  return { success: true, result: { ...capturePlanningWindow(snapshot.model, (args.offsetBlock ?? 0) as number,
+    (args.limitBlocks ?? 32) as number), documentId, baseModelHash: hashDocumentContent(JSON.stringify(snapshot.model)) } }
 })
 agentBridge.registerTool({
   name: 'run_action_coverage',
@@ -1482,7 +1567,9 @@ ipcMain.handle('agent-orchestrate', wrapIpcHandler(async (_e, documentId: string
   return agentBridge.orchestrate(documentId, userMessage, context, _e.sender.id)
 }))
 ipcMain.handle('agent-task-graph-cancel', wrapIpcHandler(async (_e, graphId: string) => {
-  return { success: agentBridge.cancelTaskGraph(assertIdentifier(graphId, 'graphId'), _e.sender.id) }
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('Task graph cancellation requires explicit document scope')
+  return { success: agentBridge.cancelTaskGraph(assertIdentifier(graphId, 'graphId'), _e.sender.id, documentId) }
 }))
 
 ipcMain.handle('agent-inline-suggest', wrapIpcHandler(scopedCompletion(async (_e, documentContent: string, cursorPosition: number, contextBefore: string) => {

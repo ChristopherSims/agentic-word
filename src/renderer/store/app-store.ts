@@ -1178,7 +1178,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
 
   commandPaletteOpen: false,
 
-  docTabs: [{ id: 'default', title: 'Untitled', filePath: null, content: '', isDirty: false, documentId: 'default' }],
+  docTabs: [{ id: 'default', title: 'Untitled', filePath: null, content: '', isDirty: false, documentId: crypto.randomUUID() }],
   activeTabId: 'default',
 
   // Storyboard popup
@@ -1879,7 +1879,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   closeDocTab: (id) => set((s) => {
     const tabs = s.docTabs.filter((t) => t.id !== id)
     if (tabs.length === 0) return { 
-      docTabs: [{ id: 'default', title: 'Untitled', filePath: null, content: '', isDirty: false, documentId: 'default' }],
+      docTabs: [{ id: 'default', title: 'Untitled', filePath: null, content: '', isDirty: false, documentId: crypto.randomUUID() }],
       activeTabId: 'default',
       splitViewRightTabId: null,
       documentContent: '',
@@ -2149,8 +2149,11 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
 
   setPageBreakCount: (count) => set({ pageBreakCount: count }),
 
-  setAgentSessions: (sessions) => set({ agentSessions: sessions }),
-  setAgentActiveSessionId: (id) => set({ agentActiveSessionId: id }),
+  setAgentSessions: (sessions) => set({ agentSessions: sessions.filter(session => session.documentId === get().getActiveDocumentId()) }),
+  setAgentActiveSessionId: (id) => {
+    if (id !== null && !id.startsWith(`${get().getActiveDocumentId()}:`)) throw new Error('Agent session belongs to another document')
+    set({ agentActiveSessionId: id })
+  },
   setAgentProfiles: (profiles) => set({ agentProfiles: profiles }),
   setMultiAgentMode: (on) => set({ multiAgentMode: on }),
   setMultiAgentActiveNames: (names) => set({ multiAgentActiveNames: names }),
@@ -2920,6 +2923,19 @@ const publishDocumentScope = () => {
 }
 publishDocumentScope()
 useAppStore.subscribe(publishDocumentScope)
+
+// Session/chat state is document-owned even when the workspace stays mounted.
+let sessionDocumentId = useAppStore.getState().getActiveDocumentId()
+useAppStore.subscribe(state => {
+  const documentId = state.getActiveDocumentId()
+  if (documentId === sessionDocumentId) return
+  sessionDocumentId = documentId
+  useAppStore.setState({
+    agentSessions: [], agentActiveSessionId: null, chatMessages: [],
+    chatLoading: false, chatStreamingId: null, agentStatus: '', multiAgentResults: [],
+    activeGraphId: null, activeTaskGraph: [], orchestrationMode: false
+  })
+})
 
 let backupSnapshotTimer: ReturnType<typeof setTimeout> | undefined
 export function publishBackupSnapshots(): void {

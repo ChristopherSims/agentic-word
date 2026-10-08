@@ -279,6 +279,20 @@ export class VcsEngine {
     const captured = model === undefined ? undefined : structuredClone(model)
     return this.mutate(() => this.commitNow(message, content, branchName, captured))
   }
+  async archiveWordSource(bytes: Buffer, baseline: Record<string, unknown>, signal?: AbortSignal) {
+    if (!this.gitHistory) throw new Error('Word archives require the Git document backend')
+    const captured = Buffer.from(bytes)
+    const model = structuredClone(baseline)
+    return this.mutate(async () => {
+      await mkdir(this.storePath, { recursive: true })
+      return withVcsWriteLock(join(this.storePath, 'vcs.writer.lock'),
+        () => this.gitHistory!.archiveWordSource(captured, model, signal))
+    })
+  }
+  archivedWordSource(ref: string) {
+    if (!this.gitHistory) throw new Error('Word archives require the Git document backend')
+    return this.gitHistory.readWordSourceArchive(ref)
+  }
   historySnapshot(view: VcsSnapshotView = 'history', content = ''): VcsHistorySnapshot {
     if (!['history', 'graph', 'stash', 'blame'].includes(view)) throw new Error('Invalid VCS snapshot view')
     if (typeof content !== 'string' || content.length > 2 * 1024 * 1024) {

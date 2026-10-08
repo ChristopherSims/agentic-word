@@ -8,6 +8,23 @@ interface ModelNode {
   type: string; attrs?: Record<string, unknown>; text?: string
   marks?: unknown[]; content?: ModelNode[]
 }
+const runMarks: Record<string, string> = { bold: 'w:b', italic: 'w:i', underline: 'w:u', strike: 'w:strike' }
+function directMarks(run: XmlNode): Array<{ type: string }> {
+  const properties = children(run).find(node => name(node) === 'w:rPr')
+  return Object.entries(runMarks).filter(([, tag]) => {
+    const property = properties && children(properties).find(node => name(node) === tag)
+    const value = property && 'attribs' in property ? property.attribs['w:val'] : undefined
+    return !!property && !['0', 'false', 'off', 'none'].includes(value || '')
+  }).map(([type]) => ({ type }))
+}
+function inlineModel(block: XmlNode): ModelNode[] {
+  return children(block).filter(node => name(node) === 'w:r').flatMap(run => {
+    const marks = directMarks(run)
+    return children(run).filter(node => name(node) === 'w:t').map(node => ({
+      type: 'text', text: text(node), ...(marks.length ? { marks } : {})
+    })).filter(node => !!node.text)
+  })
+}
 const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex')
 const children = (node: XmlNode): XmlNode[] => 'children' in node ? node.children : []
 const name = (node: XmlNode) => 'name' in node ? node.name : ''
@@ -59,7 +76,7 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
     const visible = find(block, 'w:t').map(text).join('')
     if (editable(block)) return {
       type: 'paragraph', attrs: { wordBlock: index, blockId: randomUUID() },
-      ...(visible ? { content: [{ type: 'text', text: visible }] } : {})
+      ...(visible ? { content: inlineModel(block) } : {})
     }
     return { type: 'wordPreservedBlock', attrs: {
       wordBlock: index, blockId: randomUUID(), checksum: `sha256:${digest(raw(xml, block))}`,
@@ -81,9 +98,19 @@ const withoutIdentity = (value: ModelNode): ModelNode => {
 }
 const plainModelText = (node: ModelNode): string =>
   (node.content ?? []).map(child => {
-    if (child.type !== 'text' || child.marks?.length) throw new Error('Lossless Word blocks currently allow text edits only')
+    if (child.type !== 'text' || child.marks?.some(mark => !runMarks[(mark as { type: string }).type])) {
+      throw new Error('Unsupported Word inline content or marks')
+    }
     return child.text || ''
   }).join('')
+function markSegments(node: ModelNode): Array<{ start: number; end: number; types: string[] }> {
+  let offset = 0
+  return (node.content ?? []).map(child => {
+    const start = offset
+    offset += (child.text || '').length
+    return { start, end: offset, types: (child.marks ?? []).map(mark => (mark as { type: string }).type).sort() }
+  })
+}
 
 /** Source-bound text replacements preserve every unedited part and XML range. */
 export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unknown>, model: Record<string, unknown>): Buffer {
@@ -115,7 +142,41 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     if (!block || previous.attrs?.wordBlock !== index || !editable(block) || node.type !== 'paragraph') throw new Error('Preserved Word objects cannot be changed')
     const oldText = plainModelText(previous)
     const newText = plainModelText(node)
+    if (oldText === newText) {
+      const ranges = markSegments(node)
+      let offset = 0
+      for (const run of children(block).filter(item => name(item) === 'w:r')) {
+        const length = children(run).filter(item => name(item) === 'w:t').map(text).join('').length
+        const start = offset; offset += length
+        const applicable = ranges.filter(range => range.start < offset && range.end > start)
+        if (!length) continue
+        const choices = new Set(applicable.map(range => JSON.stringify(range.types)))
+        if (choices.size !== 1) throw new Error('Partial Word run formatting requires run splitting')
+        const types = applicable[0].types
+        const original = directMarks(run).map(mark => mark.type)
+        const changed = Object.entries(runMarks).filter(([type]) => types.includes(type) !== original.includes(type))
+        if (!changed.length) continue
+        const properties = children(run).find(item => name(item) === 'w:rPr')
+        const retained = properties ? children(properties).filter(item => !changed.some(([, tag]) => tag === name(item)))
+          .map(item => raw(source.xml, item)).join('') : ''
+        const controls = changed.map(([type, tag]) =>
+          `<${tag} w:val="${types.includes(type) ? (type === 'underline' ? 'single' : '1') : (type === 'underline' ? 'none' : '0')}"/>`).join('')
+        const propertyOpening = properties
+          ? raw(source.xml, properties).match(/^<w:rPr\b[^>]*>/)?.[0].replace(/\/>$/, '>') : '<w:rPr>'
+        if (!propertyOpening) throw new Error('Word run properties range unavailable')
+        const value = `${propertyOpening}${retained}${controls}</w:rPr>`
+        if (properties) replacements.push({ start: properties.startIndex!, end: properties.endIndex! + 1, value })
+        else {
+          const opening = raw(source.xml, run).match(/^<w:r\b[^>]*>/)?.[0]
+          if (!opening) throw new Error('Word run range unavailable')
+          replacements.push({ start: run.startIndex! + opening.length, end: run.startIndex! + opening.length, value })
+        }
+      }
+      return
+    }
     if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F\n\r\t\uFFFE\uFFFF]|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(newText)) throw new Error('Word run text contains unsupported controls')
+    if (JSON.stringify(markSegments(previous).map(range => range.types)) !==
+        JSON.stringify(markSegments(node).map(range => range.types))) throw new Error('Word text edit crosses incompatible run formatting or combines text and format edits')
     const runs = find(block, 'w:t')
     if (runs.map(text).join('') !== oldText || !runs.length) throw new Error('Word source text does not match the baseline')
     // Preserve formatting boundaries outside the edited range. Refuse edits
@@ -150,5 +211,12 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   let xml = source.xml
   replacements.sort((a, b) => b.start - a.start).forEach(change => { xml = xml.slice(0, change.start) + change.value + xml.slice(change.end) })
   source.part.data = Buffer.from(xml, 'utf8')
-  return writeZipParts(source.parts)
+  const output = writeZipParts(source.parts)
+  const projected = importWordFidelity(output) as unknown as ModelNode
+  newBlocks.forEach((node, index) => {
+    if (node.type === 'paragraph' && JSON.stringify(markSegments(node)) !== JSON.stringify(markSegments(projected.content![index]))) {
+      throw new Error('Word output formatting does not match the canonical editor model')
+    }
+  })
+  return output
 }

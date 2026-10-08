@@ -95,6 +95,13 @@ export class DocumentStore {
     this.assertWordCapacity(path, baseline)
     this.wordSources.set(this.pathKey(path), { hash, baseline: structuredClone(baseline) })
   }
+  async openedWordSource(filePath: string): Promise<{ bytes: Buffer; baseline: Record<string, unknown> } | null> {
+    const source = this.wordSources.get(this.pathKey(filePath))
+    if (!source) return null
+    const bytes = await readFile(filePath)
+    if (createHash('sha256').update(bytes).digest('hex') !== source.hash) throw new Error('Word source changed before archival')
+    return { bytes, baseline: structuredClone(source.baseline) }
+  }
 
   async openFile(filePath: string): Promise<OpenedDocument> {
     const ext = filePath.split('.').pop()?.toLowerCase()

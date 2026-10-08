@@ -26,6 +26,40 @@ export interface PlanningContextOptions {
   maxDepth?: number
 }
 
+/** Bounded pagination exposes canonical targets without sending the full document. */
+export function capturePlanningWindow(model: Record<string, unknown>, offset = 0, limit = 32) {
+  if (!Array.isArray(model.content) || !Number.isInteger(offset) || offset < 0 || offset > model.content.length ||
+      !Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('Invalid planning window')
+  const all = model.content as Array<{ type: string; attrs?: { blockId?: string }; content?: unknown[] }>
+  let count = Math.min(limit, all.length - offset)
+  const preview = (node: unknown): string => {
+    const stack = [node]
+    let output = '', visited = 0
+    while (stack.length && output.length < 80 && visited++ < 2000) {
+      const current = stack.pop() as { text?: string; content?: unknown[] }
+      if (typeof current?.text === 'string') output += current.text
+      if (Array.isArray(current?.content)) {
+        for (let index = Math.min(current.content.length, 2000) - 1; index >= 0; index--) stack.push(current.content[index])
+      }
+    }
+    return output.slice(0, 80)
+  }
+  while (true) {
+    const content = all.slice(offset, offset + count)
+    const context = capturePlanningContext({ type: 'doc', content }, { maxTextChars: 2000 })
+    const result = { ...context,
+      outline: context.outline.map(entry => ({ ...entry, blockIndex: entry.blockIndex + offset })),
+      tables: context.tables.map(entry => ({ ...entry, blockIndex: entry.blockIndex + offset })),
+      blocks: content.map((node, index) => ({ type: node.type, blockId: node.attrs?.blockId ?? null,
+        blockIndex: offset + index, preview: preview(node) })),
+      window: { offset, count, totalBlocks: all.length, nextOffset: offset + count < all.length ? offset + count : null }
+    }
+    if (JSON.stringify(result).length <= 10000) return result
+    if (count <= 1) throw new Error('Planning window exceeds context budget')
+    count--
+  }
+}
+
 export interface OutlineEntry {
   kind: 'heading'
   blockId: string | null
