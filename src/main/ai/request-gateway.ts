@@ -73,6 +73,7 @@ export class RequestGateway {
    */
   async post(req: GatewayRequest): Promise<Response> {
     req = this.deps.prepare?.(req) ?? req
+    if (req.signal?.aborted) throw new Error('Provider request cancelled before dispatch')
     if (!this.deps.remoteAllowed(req.endpoint)) throw new ProviderConsentError()
     const body = req.body ?? JSON.stringify(req.payload)
     if (req.budgetChars !== undefined && body.length > req.budgetChars) {

@@ -45,6 +45,17 @@ import type { RecoverySnapshot } from '../shared/document-recovery'
 declare global {
   interface Window {
     wordapp: {
+      backendTools: {
+        edit: (request: unknown) => Promise<{ status: string; runId?: string; modelHash?: string; error?: string }>
+        context: () => Promise<unknown>
+        coverage: (runId: string) => Promise<unknown>
+      }
+      liveMcp: {
+        startTransport: (authorize: boolean) => Promise<{ enabled: boolean; connectionFile?: string; documentId?: string }>
+        stopTransport: () => Promise<{ enabled: boolean }>
+        message: (message: string) => Promise<string | null>
+        respondRead: (reply: { id: string; documentId: string; snapshot?: { content: string; model: Record<string, unknown> } }) => void
+      }
       window: {
         minimize: () => Promise<{ success: boolean }>
         maximize: () => Promise<{ maximized: boolean }>
@@ -90,38 +101,48 @@ declare global {
         builtinCode: (name: string) => Promise<string | null>
       }
       ai: {
-        generateOutline: (topic: string, depth?: number) => Promise<unknown>
-        generateTitles: (topic: string, count?: number) => Promise<unknown>
-        generateIntroduction: (topic: string, style?: 'brief' | 'medium' | 'detailed') => Promise<string>
-        generateConclusion: (docType: string, mainPoints: string[], style?: 'brief' | 'medium' | 'detailed') => Promise<string>
-        adjustTone: (text: string, targetTone: 'formal' | 'casual' | 'professional') => Promise<string>
-        paraphrase: (text: string, count?: number) => Promise<string[]>
-        adjustComplexity: (text: string, level: 'simple' | 'moderate' | 'advanced') => Promise<string>
-        translate: (text: string, targetLanguage: string) => Promise<string>
+        generateOutline: (topic: string, depth?: number, context?: AgentDocumentContext) => Promise<unknown>
+        generateTitles: (topic: string, count?: number, context?: AgentDocumentContext) => Promise<unknown>
+        generateIntroduction: (topic: string, style?: 'brief' | 'medium' | 'detailed', context?: AgentDocumentContext) => Promise<string>
+        generateConclusion: (docType: string, mainPoints: string[], style?: 'brief' | 'medium' | 'detailed', context?: AgentDocumentContext) => Promise<string>
+        adjustTone: (text: string, targetTone: 'formal' | 'casual' | 'professional', context?: AgentDocumentContext) => Promise<string>
+        paraphrase: (text: string, count?: number, context?: AgentDocumentContext) => Promise<string[]>
+        adjustComplexity: (text: string, level: 'simple' | 'moderate' | 'advanced', context?: AgentDocumentContext) => Promise<string>
+        translate: (text: string, targetLanguage: string, context?: AgentDocumentContext) => Promise<string>
       }
       recovery: {
+        diagnose: () => Promise<import('../shared/document-recovery').RecoveryDiagnosis>
+        repair: (action: import('../shared/document-recovery').RecoveryRepairAction) => Promise<import('../shared/document-recovery').RecoveryRepairResult>
         load: () => Promise<RecoverySnapshot>
         acknowledge: (sequence: number) => Promise<{ success: boolean }>
+        recordEdit: (edit: import('../shared/document-recovery').RecoveryEdit) => Promise<{ success: boolean; sequence?: number; id?: string; error?: string }>
       }
       backupSnapshots: (documents: Array<{ documentId: string; title: string; content: string; isDirty?: boolean }>) => void
       vcs: {
+        prepareApplication: (input: Omit<import('../shared/vcs-application').VcsApplicationPrepare, 'documentId'>) => Promise<import('../shared/vcs-application').VcsApplicationRecord>
+        acknowledgeApplication: (id: string, afterHash: string) => Promise<import('../shared/vcs-application').VcsApplicationRecord>
+        abortApplication: (id: string, reason?: string) => Promise<import('../shared/vcs-application').VcsApplicationRecord>
+        applicationSnapshot: () => Promise<import('../shared/vcs-application').VcsApplicationSnapshot>
+        reloadApplications: () => Promise<import('../shared/vcs-application').VcsApplicationSnapshot>
         historySnapshot: (view?: import('../shared/vcs-snapshot').VcsSnapshotView, content?: string) => Promise<import('../shared/vcs-snapshot').VcsHistorySnapshot>
-        commit: (message: string, content: string) => Promise<{ id: string; message: string; timestamp: number }>
-        log: () => Promise<Array<{ id: string; message: string; content: string; timestamp: number; parents: string[]; branch: string; tags: string[]; author?: string }>>
+        quarantineOrphanedBlobs: () => Promise<{ quarantined: string[]; skipped: number }>
+        commit: (message: string, content: string, model?: Record<string, unknown>) => Promise<{ id: string; message: string; timestamp: number }>
+        commitSnapshot: (commitId: string) => Promise<import('../shared/types').VcsCommit | null>
+        log: () => Promise<Array<{ id: string; message: string; timestamp: number; parents: string[]; branch: string; tags: string[]; author?: string }>>
         diff: (fromId?: string, toId?: string) => Promise<{ from: string; to: string; fromContent: string; toContent: string; changes: Array<{ type: string; line: number; content: string }> }>
         createBranch: (name: string) => Promise<{ name: string; head: string }>
-        switchBranch: (name: string) => Promise<boolean>
+        switchBranch: (name: string, expectedHead?: string) => Promise<boolean>
         listBranches: () => Promise<Array<{ name: string; head: string; current: boolean }>>
         deleteBranch: (name: string) => Promise<boolean>
         revert: (commitId: string) => Promise<string | null>
         currentBranch: () => Promise<string>
         merge: (sourceBranch: string, content: string, message?: string) => Promise<VcsMergeResult>
-        cherryPick: (commitId: string) => Promise<string | null>
+        cherryPick: (commitId: string, workingContent?: string) => Promise<VcsMergeResult>
         createTag: (name: string, commitId?: string) => Promise<{ name: string; commitId: string }>
         deleteTag: (name: string) => Promise<boolean>
         listTags: () => Promise<Array<{ name: string; commitId: string; timestamp: number }>>
         graphLanes: () => Promise<VcsGraphLanesResult>
-        stashPush: (message?: string) => Promise<VcsStashEntry>
+        stashPush: (message?: string, content?: string, model?: Record<string, unknown>) => Promise<VcsStashEntry>
         stashPop: () => Promise<VcsStashEntry | null>
         stashApply: (id: string) => Promise<VcsStashEntry | null>
         stashDrop: (id: string) => Promise<boolean>
@@ -132,7 +153,7 @@ declare global {
         blame: (content: string) => Promise<VcsBlameLine[]>
         exportPatch: (fromId?: string, toId?: string) => Promise<string>
         exportPatchFile: (filePath: string, fromId?: string, toId?: string) => Promise<{ success: boolean }>
-        importPatch: (patchContent: string) => Promise<VcsImportPatchResult>
+        importPatch: (patchContent: string, baseContent?: string) => Promise<VcsImportPatchResult>
         getHooks: () => Promise<VcsHooks>
         setHooks: (hooks: VcsHooks) => Promise<VcsHooks>
         validateCommit: (message: string) => Promise<VcsValidateCommitResult>
@@ -159,7 +180,8 @@ declare global {
         getProviderApiKey: (providerId: string) => Promise<string>
         configureAdvanced: (opts: { maxToolTurns?: number; temperature?: number; ollamaFormat?: boolean }) => Promise<{ success: boolean }>
         getAdvanced: () => Promise<{ maxToolTurns: number; temperature: number }>
-        suggest: (docContent: string) => Promise<Array<{ type: string; message: string; context: string }>>
+        cancelCompletion: (requestId: string) => Promise<boolean>
+        suggest: (docContent: string, context?: AgentDocumentContext) => Promise<Array<{ type: string; message: string; context: string }>>
         chatStream: (messages: Array<{ role: string; content: string }>, context: Record<string, unknown>) => Promise<void>
         abort: () => Promise<{ aborted: boolean; count: number }>
         getPresets: () => Promise<Array<{ id: string; name: string; endpoint: string; apiKey: string; model: string }>>
@@ -180,9 +202,9 @@ declare global {
         multiRun: (documentId: string, userMessage: string, agentNames: string[], context?: Omit<AgentDocumentContext, 'documentId'>) => Promise<AgentMultiRunResult[]>
         orchestrate: (documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; protectedDocument?: boolean; sessionId?: string }) => Promise<AgentTask[]>
         cancelTaskGraph: (graphId: string) => Promise<void>
-        inlineSuggest: (documentContent: string, cursorPosition: number, contextBefore: string) => Promise<string | null>
-        rewriteSelection: (instruction: string, selection: string) => Promise<string>
-        summarize: (documentContent: string, style: string, maxLength: number) => Promise<string>
+        inlineSuggest: (documentContent: string, cursorPosition: number, contextBefore: string, context?: AgentDocumentContext) => Promise<string | null>
+        rewriteSelection: (instruction: string, selection: string, context?: AgentDocumentContext) => Promise<string>
+        summarize: (documentContent: string, style: string, maxLength: number, context?: AgentDocumentContext) => Promise<string>
         streamInsertStart: (position: 'end' | 'start' | 'cursor') => Promise<{ success: boolean; sessionId: string; message: string }>
         streamInsertChunk: (sessionId: string, chunk: string) => Promise<{ success: boolean; received: number; message: string }>
         streamInsertEnd: (sessionId: string) => Promise<{ success: boolean; message: string }>
@@ -196,9 +218,9 @@ declare global {
         insertMultipleLocations: (insertions: Array<{ position?: string; content: string; afterElement?: string }>) => Promise<{ success: boolean; inserted: number; message: string }>
         validateStream: (sessionId: string, checks?: string[]) => Promise<{ success: boolean; valid: boolean; warnings: Array<{ type: string; message: string }>; stats: { wordCount: number; characterCount: number; readingLevel: string } }>
         docContentResponse: (id: string, content: string, stale?: boolean) => void
-        proactiveSuggest: (text: string) => Promise<{ suggestion: string; action?: string }>
+        proactiveSuggest: (text: string, context?: AgentDocumentContext) => Promise<{ suggestion: string; action?: string }>
         editReceipt: (id: string, receipt: { status: 'applied' | 'rejected' | 'stale' | 'failed'; error?: string; affected?: number; snapshotHash?: string }) => void
-        confirmToolApproval: (approved: boolean) => Promise<boolean>
+        confirmToolApproval: (approved: boolean, identity: { runId: string; approvalId: string; documentId: string }) => Promise<boolean>
         setAgentPermissions: (permissions: Partial<AgentPermissions>) => Promise<boolean>
         getAgentPermissions: () => Promise<AgentPermissions>
         memoryGet: (documentId: string) => Promise<AgentMemoryEntry[]>

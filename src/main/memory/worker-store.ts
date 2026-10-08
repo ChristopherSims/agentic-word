@@ -34,7 +34,12 @@ export async function createWorkerBackedStore(
     workerPath: input.workerPath,
     timeoutMs: input.timeoutMs
   })
-  const store = new AgentMemoryStore(input.jsonPath, { driver, skipLoad: true })
-  await store.initFromDriver()
-  return { store, dispose: () => driver.close() }
+  try {
+    const store = new AgentMemoryStore(input.jsonPath, { driver, skipLoad: true })
+    await store.initFromDriver()
+    return { store, dispose: () => driver.close() }
+  } catch (error) {
+    await driver.close()
+    throw error
+  }
 }

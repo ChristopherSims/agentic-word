@@ -1,5 +1,6 @@
 import { useEffect, useRef } from 'react'
 import { useAppStore } from '../store/app-store'
+import { requestStandaloneCompletion } from '../utils/standalone-completion'
 
 /**
  * Proactive Agent — watches document content changes and after a period
@@ -46,7 +47,7 @@ export function useProactiveAgent() {
 
       try {
         const snippet = textContent.slice(-3000) // Analyze last ~3000 chars
-        const json = await window.wordapp?.agent.proactiveSuggest(snippet)
+        const json = await requestStandaloneCompletion(ctx => window.wordapp.agent.proactiveSuggest(snippet, ctx))
         if (!json?.suggestion || useAppStore.getState().documentContent !== documentContent) return
 
         // Show suggestion toast with action button

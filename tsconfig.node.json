@@ -12,5 +12,5 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["src/main/**/*", "src/preload/**/*", "src/shared/**/*", "src/shared/**/*.json"]
+  "include": ["src/main/**/*", "src/preload/**/*", "src/shared/**/*", "src/shared/**/*.json", "src/renderer/extensions.ts", "src/renderer/extensions/revision-history.ts"]
 }

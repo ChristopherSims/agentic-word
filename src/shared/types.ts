@@ -12,6 +12,7 @@ export interface VcsCommit {
   branch: string
   tags: string[]
   author?: string
+  model?: Record<string, unknown>
 }
 
 export interface VcsBranch {
@@ -125,6 +126,7 @@ export interface VcsStashEntry {
   branch: string
   message: string
   timestamp: number
+  model?: Record<string, unknown>
 }
 
 export interface VcsHooks {
@@ -540,10 +542,10 @@ export interface PluginHookEvent {
 // ─── Chat Types ───
 
 // Tool execution result type — can be success object, error object, or string
-export type ToolExecutionResult = 
-  | string 
-  | number 
-  | boolean 
+export type ToolExecutionResult =
+  | string
+  | number
+  | boolean
   | { [key: string]: unknown }
   | { error: string }
   | null
@@ -611,7 +613,7 @@ export interface CommentThread {
   resolved: boolean
   createdBy: string // v0.4.5: Track creator
   createdAt: number // v0.4.5: Track creation time
-  replies: Array<{ 
+  replies: Array<{
     id: string
     author: string
     authorId: string // v0.4.5: Track author ID
@@ -740,6 +742,7 @@ export interface DocTab {
   title: string
   filePath: string | null
   content: string
+  model?: Record<string, unknown>
   isDirty: boolean
   /** 'document' (default) | 'storyboard' — companion markdown file */
   type?: 'document' | 'storyboard'
@@ -766,6 +769,7 @@ export interface FileOpenedEvent {
   content: string
   documentId?: string
   warnings?: string[]
+  model?: Record<string, unknown>
 }
 
 /** Export markdown event from main process to renderer */
@@ -840,7 +844,7 @@ export interface PluginNotificationEvent {
 }
 
 /** All IPC event data types */
-export type IpcEventData = 
+export type IpcEventData =
   | FileSaveAsEvent
   | FileOpenedEvent
   | ExportMarkdownEvent

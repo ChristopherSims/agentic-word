@@ -76,9 +76,11 @@ import { memoryEngineAvailability } from './memory/engine-availability'
 import { resolveModelLimits, checkTokenBudget } from './memory/model-budget'
 import { RequestGateway } from './ai/request-gateway'
 import { NativeProviderAdapter } from './ai/provider-adapter'
-import { atomicWriteFile } from './atomic-file'
+import { atomicWriteFile, atomicWriteFileSync } from './atomic-file'
 import type { AgentDocumentContext } from '../shared/agent-document-context'
 import { validateAgentDocumentContext } from './agent-document-context'
+import { AgentSessionLifecycle } from './agent-session-lifecycle'
+import { currentChatRequest, withChatRequest } from './chat-request-context'
 import { SafeRegex } from '../shared/safe-regex'
 import { toolPermission } from '../shared/tool-policy'
 import { validateToolArguments } from '../shared/tool-validation'
@@ -142,13 +144,16 @@ export class AgentBridge {
    */
   private _currentDocProtected: boolean = false
 
-  private sessions: Map<string, AgentSession> = new Map()
   /**
-   * Messages added while retention consent is off are held transiently and
-   * never serialized with the retained sessions (R1). Kept separate so no
-   * serializer can flush an opted-out buffer into agent-sessions.json.
+   * Chat-session store with lifecycle isolation (agent-session-lifecycle.ts):
+   * owns the retained map, the never-serialized ephemeral buffer (R1), run
+   * references/tombstones so CRUD cannot race in-flight runs, and epoch-based
+   * merge so asynchronous loads never clobber newer local mutations.
    */
-  private ephemeralSessionMessages: Map<string, Array<{ role: string; content: string }>> = new Map()
+  private sessionLifecycle = new AgentSessionLifecycle<AgentSession>({
+    retentionAllowed: (documentId) => this.sessionRetentionAllowed(documentId),
+    persist: (sessions) => this.persistSessions(sessions)
+  })
   /**
    * Projection key of the most recently selected session (R12). Live Mnesis
    * projections are keyed by session identity so Writer/Reviewer and session
@@ -223,7 +228,17 @@ export class AgentBridge {
     const adapter = new NativeProviderAdapter(() => this.config)
     this.gateway = new RequestGateway({
       remoteAllowed: (endpoint) => this.remoteInferenceAllowed(endpoint),
-      prepare: (request) => adapter.prepare(request),
+      prepare: (request) => {
+        const scope = currentRunScope()
+        const chat = currentChatRequest()
+        if (chat && this.runs.scopeOf(chat.rootScope.runId) !== chat.rootScope) throw new Error('Provider request belongs to a closed chat')
+        if (scope && this.runs.scopeOf(scope.runId) !== scope) throw new Error('Provider request belongs to a closed run')
+        const runSignal = scope ? this.runs.signalFor(scope.runId) : undefined
+        const signal = runSignal && request.signal && runSignal !== request.signal
+          ? AbortSignal.any([runSignal, request.signal])
+          : runSignal ?? request.signal
+        return adapter.prepare({ ...request, signal })
+      },
       normalize: (response, request) => adapter.normalize(response, request.protocol || 'openai')
     })
     this.projections = new ProjectionCoordinator(
@@ -308,7 +323,8 @@ export class AgentBridge {
     return { ...this.permissions }
   }
 
-  resolveToolApproval(approved: boolean, rendererId?: number): boolean {
+  resolveToolApproval(approved: boolean, rendererId?: number, identity?: { runId: string; approvalId: string; documentId: string }): boolean {
+    if (identity && rendererId !== undefined) return this.runs.resolveApprovalRequestFor(rendererId, approved, identity)
     return this.runs.resolveApprovalFor(rendererId, approved)
   }
 
@@ -502,7 +518,7 @@ export class AgentBridge {
       // run must not be able to flip protection or the document mid-flight.
       // The session/projection key comes from the request when supplied, so a
       // concurrent session change cannot redirect this run's retention (R12).
-      const runProjectionKey = context?.sessionId || this._currentProjectionKey
+      const runProjectionKey = currentChatRequest() ? context?.sessionId ?? null : context?.sessionId || this._currentProjectionKey
 
       // Delegate to Rust reactor when available (skip for Ollama native format).
       // memory.md §8.5: the reactor manages its own multi-turn loop and only
@@ -525,13 +541,17 @@ export class AgentBridge {
       return
     }
 
-    const chatRun = this.runs.begin({ documentId: runDocumentId, documentPath: context?.currentFilePath ?? '', sessionId: runProjectionKey ?? '', rendererId: rendererId ?? null, snapshotHash: documentSnapshotHash(context?.documentContent), protected: runProtected })
+    const chatRun = this.runs.begin({ documentId: runDocumentId, documentPath: context?.currentFilePath ?? '', branchId: context?.currentBranch ?? '', sessionId: runProjectionKey ?? '', rendererId: rendererId ?? null, snapshotHash: documentSnapshotHash(context?.documentContent), protected: runProtected })
+    this.bindChatCancellation(chatRun.runId)
+    // Bind the run to its session so delete-during-run tombstones the key and
+    // this run's writes stay attributed (and droppable once the run closes).
+    if (runProjectionKey) this.sessionLifecycle.acquire(chatRun.runId, runProjectionKey)
     // §B: publish the immutable run scope so the renderer can pin proposals to
     // the originating document/revision.
     this.send('agent-run-scope', { ...chatRun.scope })
 
     // Create a synthetic task graph for single-agent mode (for the popup)
-    const singleGraphId = `single_${Date.now()}`
+    const singleGraphId = `single_${crypto.randomUUID()}`
     const singleTask: AgentTask = {
       id: `${singleGraphId}_main`,
       graphId: singleGraphId,
@@ -687,6 +707,7 @@ export class AgentBridge {
               `Shorten the request or raise the model limit.`
           })
           this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'error', undefined, 'request-over-budget')
+          if (runProjectionKey) this.sessionLifecycle.release(chatRun.runId, runProjectionKey)
           this.runs.end(chatRun.runId)
           return
         }
@@ -707,6 +728,7 @@ export class AgentBridge {
               `${tokenReport.safetyMargin} safety > ${tokenReport.limit} tokens (${tokenReport.estimator} estimate).`
           })
           this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'error', undefined, 'request-over-budget')
+          if (runProjectionKey) this.sessionLifecycle.release(chatRun.runId, runProjectionKey)
           this.runs.end(chatRun.runId)
           return
         }
@@ -917,6 +939,7 @@ export class AgentBridge {
           this.updateTaskStatus(singleGraphId, `${singleGraphId}_main`, 'error', undefined, (err as Error).message)
           this.send('agent-stream-error', { error: `Connection failed: ${(err as Error).message}. Make sure the AI endpoint is running at ${this.config.endpoint}` })
         } finally {
+          if (runProjectionKey) this.sessionLifecycle.release(chatRun.runId, runProjectionKey)
           this.runs.end(chatRun.runId)
         }
   }
@@ -1049,7 +1072,10 @@ export class AgentBridge {
     }
 
     // Per-run abort controller for cancellation (updates-2.md §B)
-    const reactorRun = this.runs.begin({ documentId: context?.documentId || context?.currentFilePath || 'default', documentPath: context?.currentFilePath ?? '', sessionId: context?.sessionId ?? '', rendererId: rendererId ?? null, snapshotHash: documentSnapshotHash(context?.documentContent), protected: this.currentDocumentProtected() })
+    const reactorRun = this.runs.begin({ documentId: context?.documentId || context?.currentFilePath || 'default', documentPath: context?.currentFilePath ?? '', branchId: context?.currentBranch ?? '', sessionId: context?.sessionId ?? '', rendererId: rendererId ?? null, snapshotHash: documentSnapshotHash(context?.documentContent), protected: this.currentDocumentProtected() })
+    this.bindChatCancellation(reactorRun.runId)
+    // Same session lifecycle binding as the TypeScript path.
+    if (context?.sessionId) this.sessionLifecycle.acquire(reactorRun.runId, context.sessionId)
     this.send('agent-run-scope', { ...reactorRun.scope })
     const signal = reactorRun.signal
 
@@ -1155,14 +1181,17 @@ export class AgentBridge {
               })
               resolved = true
               // Persist the completed turn to the chat session (Sessions tab)
-              // so it survives restart — parity with the TS path.
-              const turnUser = [...messages].reverse().find((m) => m.role === 'user')?.content ?? ''
-              const turnAssistant = data.fullContent || ''
-              await runWithScope(reactorRun.scope, () => this.recordTurnToSession(
-                context?.documentId || context?.currentFilePath || 'default',
-                turnUser,
-                turnAssistant
-              ))
+              // so it survives restart — parity with the TS path. A 'done'
+              // event racing a cancellation must not retain the turn.
+              if (!signal.aborted) {
+                const turnUser = [...messages].reverse().find((m) => m.role === 'user')?.content ?? ''
+                const turnAssistant = data.fullContent || ''
+                await runWithScope(reactorRun.scope, () => this.recordTurnToSession(
+                  context?.documentId || context?.currentFilePath || 'default',
+                  turnUser,
+                  turnAssistant
+                ))
+              }
               resolve()
               return
             }
@@ -1190,6 +1219,7 @@ export class AgentBridge {
         }, POLL_INTERVAL_MS)
       })
     } finally {
+      if (context?.sessionId) this.sessionLifecycle.release(reactorRun.runId, context.sessionId)
       this.runs.end(reactorRun.runId)
     }
   }
@@ -1960,7 +1990,7 @@ export class AgentBridge {
       description: 'Show version control commit history',
       parameters: { type: 'object', properties: {}, required: [] }
     }, async () => {
-      const commits = await this.vcs.log()
+      const commits = await this.vcs.logMetadata()
       return { commits }
     })
 
@@ -2329,7 +2359,7 @@ export class AgentBridge {
     try {
       // Ledger first: authoritative once materialized.
       if (this.sessionLedger.isInitialized(AgentLedger.sessionsMetaKey())) {
-        for (const s of this.sessionLedger.loadSessions()) this.sessions.set(s.id, s)
+        this.sessionLifecycle.replaceAll(this.sessionLedger.loadSessions())
         return
       }
     } catch (err) {
@@ -2340,35 +2370,40 @@ export class AgentBridge {
       if (fs.existsSync(this.sessionsPath)) {
         const data = JSON.parse(fs.readFileSync(this.sessionsPath, 'utf-8'))
         const arr: AgentSession[] = data.sessions || []
-        for (const s of arr) { this.sessions.set(s.id, s) }
+        this.sessionLifecycle.replaceAll(arr)
       }
       // Materialize the ledger so subsequent loads are authoritative.
-      this.sessionLedger.writeSessions(Array.from(this.sessions.values()))
+      this.sessionLedger.writeSessions(this.sessionLifecycle.all())
     } catch {
       // Corrupted or missing session file — start fresh
       console.warn('Failed to load agent sessions, starting with empty sessions')
     }
   }
 
-  private saveSessions(): void {
-    const arr = Array.from(this.sessions.values())
-    // Compatibility mirror first (legacy commit point), ledger commit second.
-    fs.writeFileSync(this.sessionsPath, JSON.stringify({ sessions: arr }), 'utf-8')
+  /**
+   * Persistence sink for the session lifecycle. The lifecycle passes its own
+   * retained snapshot; the ephemeral buffer is never handed to a serializer.
+   * Compatibility mirror first (legacy commit point), ledger commit second.
+   */
+  private persistSessions(sessions: AgentSession[]): void {
+    atomicWriteFileSync(this.sessionsPath, JSON.stringify({ sessions }))
     if (this.sessionDriver) {
       // Write-behind: the worker owns the session DB; commit on flushSessions().
       this.sessionsDirty = true
       return
     }
-    this.sessionLedger.writeSessions(arr)
+    this.sessionLedger.writeSessions(sessions)
   }
 
   /** Worker path: load the authoritative sessions from the driver at startup. */
   async loadSessionsFromDriver(): Promise<void> {
     if (!this.sessionDriver) return
+    // Epoch guard: mutations that land while the driver read is in flight win
+    // over the loaded snapshot (they are strictly newer).
+    const since = this.sessionLifecycle.beginLoad()
     try {
       const loaded = await this.sessionDriver.loadSessions()
-      this.sessions.clear()
-      for (const s of loaded) this.sessions.set(s.id, s)
+      this.sessionLifecycle.applyLoaded(loaded, since)
     } catch (err) {
       console.warn('[AgentBridge] Session driver load failed:', (err as Error).message)
     }
@@ -2379,7 +2414,7 @@ export class AgentBridge {
     if (!this.sessionDriver || !this.sessionsDirty) return
     this.sessionsDirty = false
     try {
-      await this.sessionDriver.writeSessions(Array.from(this.sessions.values()))
+      await this.sessionDriver.writeSessions(this.sessionLifecycle.all())
     } catch (err) {
       this.sessionsDirty = true
       throw err
@@ -2397,33 +2432,35 @@ export class AgentBridge {
     const key = `${documentId}:${agentName}`
     // Track the session-scoped projection key for the next run (R12).
     this._currentProjectionKey = key
-    const existing = this.sessions.get(key)
-    if (existing) { existing.updatedAt = Date.now(); return existing }
-
     const profile = this.profiles.find((p) => p.name === agentName)
-    const session: AgentSession = {
+    const resolvedPrompt = systemPrompt || profile?.systemPrompt || 'You are a helpful document editing assistant.'
+    const result = this.sessionLifecycle.getOrCreate(documentId, agentName, () => ({
       id: key,
       documentId,
       agentName,
-      systemPrompt: systemPrompt || profile?.systemPrompt || 'You are a helpful document editing assistant.',
+      systemPrompt: resolvedPrompt,
       messages: [],
       createdAt: Date.now(),
       updatedAt: Date.now()
+    }))
+    if (result) return result.session
+    // The key was deleted while a run still references it (tombstoned). Do not
+    // resurrect it — hand back a detached placeholder that is never retained.
+    return {
+      id: key, documentId, agentName, systemPrompt: resolvedPrompt,
+      messages: [], createdAt: Date.now(), updatedAt: Date.now()
     }
-    this.sessions.set(key, session)
-    this.saveSessions()
-    return session
   }
 
   /**
    * Create the document's chat session if absent — without adopting it as
    * the next run's projection key (getOrCreateSession does that on purpose;
-   * auto-creating on send must not clobber a user-selected session).
+   * auto-creating on send must not clobber a user-selected session). A
+   * tombstoned key (deleted while a run is draining) is never resurrected.
    */
   private ensureDefaultSession(documentId: string, sessionKey: string): void {
-    if (this.sessions.has(sessionKey)) return
     const agentName = sessionKey.split(':')[1] || 'Default'
-    const session: AgentSession = {
+    this.sessionLifecycle.ensure(sessionKey, () => ({
       id: sessionKey,
       documentId,
       agentName,
@@ -2431,28 +2468,16 @@ export class AgentBridge {
       messages: [],
       createdAt: Date.now(),
       updatedAt: Date.now()
-    }
-    this.sessions.set(sessionKey, session)
-    this.saveSessions()
+    }))
   }
 
   addSessionMessage(sessionId: string, role: string, content: string): void {
     // §11 boundary 1 / §B (R1): without consent to retain chat history — or for
     // a protected/revoked document — messages stay in a separate ephemeral
     // buffer and are never serialized. A later opt-in does not flush this buffer
-    // into the retained store.
-    if (!this.sessionRetentionAllowed(this.documentIdForSession(sessionId))) {
-      const buffer = this.ephemeralSessionMessages.get(sessionId) ?? []
-      buffer.push({ role, content })
-      this.ephemeralSessionMessages.set(sessionId, buffer)
-      return
-    }
-    const session = this.sessions.get(sessionId)
-    if (session) {
-      session.messages.push({ role, content })
-      session.updatedAt = Date.now()
-      this.saveSessions()
-    }
+    // into the retained store. The lifecycle additionally drops writes from
+    // closed runs and tombstoned sessions (delete-during-run isolation).
+    this.sessionLifecycle.addMessage(sessionId, role, content, currentRunScope()?.runId)
   }
 
   /**
@@ -2480,26 +2505,19 @@ export class AgentBridge {
   }
 
   private documentIdForSession(sessionId: string): string {
-    return this.sessions.get(sessionId)?.documentId ?? sessionId.split(':')[0]
+    return this.sessionLifecycle.documentIdFor(sessionId)
   }
 
   getSessionMessages(sessionId: string): Array<{ role: string; content: string }> {
-    const session = this.sessions.get(sessionId)
-    const retained = session ? session.messages : []
-    const ephemeral = this.ephemeralSessionMessages.get(sessionId) ?? []
-    return [...retained, ...ephemeral]
+    return this.sessionLifecycle.messages(sessionId)
   }
 
   clearSession(sessionId: string): void {
-    this.ephemeralSessionMessages.delete(sessionId)
-    const session = this.sessions.get(sessionId)
-    if (session) { session.messages = []; session.updatedAt = Date.now(); this.saveSessions() }
+    this.sessionLifecycle.clear(sessionId)
   }
 
   deleteSession(sessionId: string): void {
-    this.sessions.delete(sessionId)
-    this.ephemeralSessionMessages.delete(sessionId)
-    this.saveSessions()
+    this.sessionLifecycle.delete(sessionId)
   }
 
   /**
@@ -2510,53 +2528,16 @@ export class AgentBridge {
   private purgeSuppressedSessionMessages(documentId: string): number {
     const suppressions = this.memory.suppressionsFor(documentId)
     if (suppressions.length === 0) return 0
-    let removed = 0
-    let changed = false
-    const filter = (content: string): boolean => !isSuppressedContent(content, suppressions)
-    for (const session of Array.from(this.sessions.values())) {
-      if (session.documentId !== documentId) continue
-      const before = session.messages.length
-      session.messages = session.messages.filter((m: { content: string }) => filter(m.content))
-      removed += before - session.messages.length
-      if (session.messages.length !== before) { session.updatedAt = Date.now(); changed = true }
-    }
-    for (const [sessionId, buffer] of Array.from(this.ephemeralSessionMessages)) {
-      const session = this.sessions.get(sessionId)
-      if (!session || session.documentId !== documentId) continue
-      const kept = buffer.filter((m: { content: string }) => filter(m.content))
-      removed += buffer.length - kept.length
-      if (kept.length !== buffer.length) this.ephemeralSessionMessages.set(sessionId, kept)
-    }
-    if (changed) this.saveSessions()
-    return removed
+    return this.sessionLifecycle.purgeMessages(documentId, (content) => !isSuppressedContent(content, suppressions))
   }
 
   /** Remove every retained session message for a document (clear/revoke). */
   private clearSessionMessagesForDocument(documentId: string): number {
-    let changed = false
-    let removed = 0
-    for (const session of Array.from(this.sessions.values())) {
-      if (session.documentId === documentId && session.messages.length > 0) {
-        removed += session.messages.length
-        session.messages = []
-        session.updatedAt = Date.now()
-        changed = true
-      }
-    }
-    for (const sessionId of Array.from(this.ephemeralSessionMessages.keys())) {
-      const session = this.sessions.get(sessionId)
-      if (session?.documentId === documentId) {
-        removed += this.ephemeralSessionMessages.get(sessionId)?.length ?? 0
-        this.ephemeralSessionMessages.delete(sessionId)
-      }
-    }
-    if (changed) this.saveSessions()
-    return removed
+    return this.sessionLifecycle.clearMessagesForDocument(documentId)
   }
 
   listSessions(documentId?: string): AgentSession[] {
-    const all = Array.from(this.sessions.values())
-    return documentId ? all.filter((s) => s.documentId === documentId) : all
+    return this.sessionLifecycle.list(documentId)
   }
 
   getProfiles(): AgentProfile[] { return [...this.profiles] }
@@ -2599,6 +2580,7 @@ export class AgentBridge {
       sessionId: context?.sessionId ?? '', rendererId: rendererId ?? null
     })
     const signal = multiRun.signal
+    const acquiredSessions: string[] = []
     try {
       return await runWithScope(multiRun.scope, async () => {
 
@@ -2608,6 +2590,10 @@ export class AgentBridge {
         continue
       }
       const session = this.getOrCreateSession(documentId, agentName)
+      // Bind the run to each agent session it writes so a delete-during-run
+      // tombstones the key instead of being resurrected by a late write.
+      this.sessionLifecycle.acquire(multiRun.runId, session.id)
+      acquiredSessions.push(session.id)
       // Route through the retention-aware buffer so an opt-out never gets
       // flushed by the multi-agent save path (R1).
       this.addSessionMessage(session.id, 'user', userMessage)
@@ -2699,6 +2685,7 @@ export class AgentBridge {
     return results
       })
     } finally {
+      for (const sessionId of acquiredSessions) this.sessionLifecycle.release(multiRun.runId, sessionId)
       this.runs.end(multiRun.runId)
       this.multiAgentRunCount--
     }
@@ -2711,8 +2698,14 @@ export class AgentBridge {
     const graph = new Map<string, AgentTask>()
     for (const t of tasks) graph.set(t.id, t)
     this.taskGraphs.set(graphId, graph)
-    this.activeGraphId = graphId
     const owner = this.taskGraphRuns.get(graphId)
+    // Ownership rule: an owned (orchestration) graph always becomes active; an
+    // unowned synthetic single-chat graph only adopts the active slot when no
+    // owned graph is running, so a concurrent chat cannot steal the renderer's
+    // selected orchestration view.
+    if (owner || !this.activeGraphId || !this.taskGraphRuns.has(this.activeGraphId)) {
+      this.activeGraphId = graphId
+    }
     this.send('agent-task-graph-created', { graphId, tasks, documentId: owner ? this.runs.scopeOf(owner.runId)?.documentId : undefined, runId: owner?.runId })
   }
 
@@ -3422,10 +3415,79 @@ export class AgentBridge {
       this.directToolRunCount--
     }
   }
+  private completionRunCount = 0
+  async handleScopedChatStream(messages: Array<{ role: string; content: string }>, input: AgentDocumentContext, rendererId: number, authorize?: () => Promise<void>): Promise<void> {
+    const context = structuredClone(input)
+    const capturedMessages = structuredClone(messages)
+    try {
+      await this.executeScopedCompletion(context, rendererId, async () => {
+        const rootScope = currentRunScope()!
+        await authorize?.()
+        if (this.runs.scopeOf(rootScope.runId) !== rootScope || this.runs.signalFor(rootScope.runId)?.aborted) throw new Error('Chat cancelled before dispatch')
+        return withChatRequest({ requestId: context.requestId!, rootScope }, () => this.handleChatStream(capturedMessages, context, rendererId))
+      })
+    } catch (error) {
+      this.send('agent-stream-error', { chatRequestId: context.requestId, documentId: context.documentId, sessionId: context.sessionId ?? '', error: (error as Error).message })
+    }
+  }
+  private bindChatCancellation(runId: string): void {
+    const identity = currentChatRequest()
+    if (!identity) return
+    const signal = this.runs.signalFor(identity.rootScope.runId)
+    const cancel = () => { this.runs.abort(runId); this.runs.end(runId) }
+    if (signal?.aborted) cancel()
+    else signal?.addEventListener('abort', cancel, { once: true })
+  }
+  async executeScopedCompletion<T>(context: AgentDocumentContext, rendererId: number, operation: () => Promise<T>): Promise<T> {
+    const captured = validateAgentDocumentContext(context)
+    if (this.completionRunCount >= 8) throw new Error('Too many active completion requests')
+    const runId = `completion_${captured.requestId ?? crypto.randomUUID()}`
+    if (this.runs.get(runId)) throw new Error('Completion request is already active')
+    const run = this.runs.begin({
+      runId, documentId: captured.documentId, documentPath: captured.currentFilePath ?? '',
+      branchId: captured.currentBranch ?? '', snapshotHash: documentSnapshotHash(captured.documentContent),
+      rendererId, sessionId: captured.sessionId ?? '',
+      protected: !!captured.protectedDocument || this.documentPolicy.isProtected(captured.documentId) || this.documentPolicy.isRevoked(captured.documentId)
+    })
+    this.completionRunCount++
+    const timer = setTimeout(() => this.runs.abort(runId), 120000)
+    let rejectAbort!: () => void
+    const aborted = new Promise<never>((_resolve, reject) => {
+      rejectAbort = () => reject(new Error('Completion cancelled'))
+      run.signal.addEventListener('abort', rejectAbort, { once: true })
+    })
+    try {
+      return await runWithScope(run.scope, async () => {
+        if (run.signal.aborted) throw new Error('Completion cancelled')
+        const result = await Promise.race([operation(), aborted])
+        if (run.signal.aborted) throw new Error('Completion cancelled')
+        return result
+      })
+    } finally {
+      clearTimeout(timer)
+      run.signal.removeEventListener('abort', rejectAbort)
+      this.runs.end(runId)
+      this.completionRunCount--
+    }
+  }
+  cancelCompletion(requestId: string, rendererId: number): boolean {
+    const runId = `completion_${requestId}`
+    const scope = this.runs.scopeOf(runId)
+    if (!scope || scope.rendererId !== rendererId) return false
+    this.runs.abort(runId)
+    return true
+  }
+
+  ownedToolSignal(): AbortSignal {
+    const scope = currentRunScope()
+    const signal = scope && this.runs.signalFor(scope.runId)
+    if (!scope || this.runs.scopeOf(scope.runId) !== scope || !signal || signal.aborted) throw new Error('Tool run was cancelled or unowned')
+    return signal
+  }
 
   async executeTool(name: string, args: Record<string, unknown>): Promise<ToolExecutionResult> {
     const scope = currentRunScope()
-    const cancelled = () => scope ? this.runs.signalFor(scope.runId)?.aborted === true : false
+    const cancelled = () => scope ? this.runs.scopeOf(scope.runId) !== scope || this.runs.signalFor(scope.runId)?.aborted === true : false
     if (cancelled()) return { success: false, error: 'Tool run was cancelled' }
     const tool = this.tools.get(name)
     if (!tool) {
@@ -3452,18 +3514,24 @@ export class AgentBridge {
       try {
         const approved = await new Promise<boolean>((resolve) => {
           const signal = this.runs.signalFor(approvalRunId)
+          let approvalId: string | null = null
           const finish = (approved: boolean) => {
             clearTimeout(timer)
             signal?.removeEventListener('abort', cancelled)
+            if (approvalId) {
+              this.runs.clearPendingApproval(approvalRunId, approvalId)
+              this.send('agent:tool-approval-closed', { runId: approvalRunId, approvalId })
+            }
             resolve(approved)
           }
           const cancelled = () => finish(false)
           const timer = setTimeout(cancelled, 120000)
           signal?.addEventListener('abort', cancelled, { once: true })
           if (signal?.aborted) { cancelled(); return }
-          this.runs.setPendingApproval(approvalRunId, { resolve: finish, toolName: name, args })
+          approvalId = this.runs.setPendingApproval(approvalRunId, { resolve: finish, toolName: name, args })
+          if (!approvalId) return
           this.mainWindow!.webContents.send('agent:tool-approval-request', {
-            toolName: name, args, category, runId: approvalRunId,
+            toolName: name, args, category, runId: approvalRunId, approvalId,
             documentId: this.runs.scopeOf(approvalRunId)?.documentId
           })
         })
@@ -3596,6 +3664,16 @@ export class AgentBridge {
   }
 
   private send(channel: string, data: Record<string, unknown> | string | null): void {
+    const identity = currentChatRequest()
+    if (identity) {
+      // Closed-scope invalidation: once the chat's root run has been released
+      // (cancelled/completed), events minted by late async continuations are
+      // dropped rather than delivered with a retired identity.
+      if (this.runs.scopeOf(identity.rootScope.runId) !== identity.rootScope) return
+      if (data && typeof data === 'object') {
+        data = { ...data, chatRequestId: identity.requestId, documentId: identity.rootScope.documentId, sessionId: identity.rootScope.sessionId }
+      }
+    }
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       this.mainWindow.webContents.send(channel, data)
     }
@@ -3749,22 +3827,29 @@ Return ONLY the JSON array, no other text. If no improvements needed, return an 
    */
   async useWorkerMemoryLedger(input: { dbPath: string; workerPath: string; store?: AgentMemoryStore }): Promise<void> {
     const store = input.store ?? (await createWorkerBackedStore(input)).store
-    store.setJsonMirror(this.config.memoryJsonMirror !== false)
-    this.memory = store
     const driver = store.getDriver()
-    this.sessionDriver = driver
-
-    // Control state shares the worker driver (one writer, one database).
-    this.control = new ControlStore(driver)
-    await this.control.init()
-    this.deletions = new DeletionCoordinator(this.control)
-    this.documentPolicy = new DocumentPolicy(this.control)
-    this.projections = new ProjectionCoordinator(
-      this.control,
-      path.join(app.getPath('userData'), 'mnesis', 'generations')
-    )
-
-    await this.loadSessionsFromDriver()
+    try {
+      // Preserve the working fallback until every worker-owned state component is ready.
+      const control = new ControlStore(driver)
+      await control.init()
+      // Epoch guard: sessions mutated locally while the driver read is in
+      // flight win over the loaded snapshot instead of being clobbered.
+      const sessionsSince = this.sessionLifecycle.beginLoad()
+      const sessions = await driver.loadSessions()
+      store.setJsonMirror(this.config.memoryJsonMirror !== false)
+      this.memory = store
+      this.sessionDriver = driver
+      this.control = control
+      this.deletions = new DeletionCoordinator(control)
+      this.documentPolicy = new DocumentPolicy(control)
+      this.projections = new ProjectionCoordinator(
+        control, path.join(app.getPath('userData'), 'mnesis', 'generations')
+      )
+      this.sessionLifecycle.applyLoaded(sessions, sessionsSince)
+    } catch (error) {
+      await driver.close()
+      throw error
+    }
   }
 
   /** Terminate the worker-backed ledger writer (app shutdown). */

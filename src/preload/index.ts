@@ -21,9 +21,27 @@ const invokeDocument = (channel: string, ...args: unknown[]) =>
   ipcRenderer.invoke(channel, ...args, { __documentScope: localStorage.getItem('lexicon-active-document-id') || 'default' })
 
 const api = {
+  liveMcp: {
+    startTransport: (authorize: boolean) => invokeDocument('mcp-live-start', authorize),
+    stopTransport: () => invokeDocument('mcp-live-stop'),
+    message: (message: string) => invokeDocument('mcp-live-message', message),
+    respondRead: (reply: { id: string; documentId: string; snapshot?: { content: string; model: Record<string, unknown> } }) =>
+      ipcRenderer.send('live-editor-read-response', reply)
+  },
+  backendTools: {
+    edit: (request: unknown) => invokeDocument('backend-structured-edit', request),
+    context: () => invokeDocument('backend-plan-context'),
+    coverage: (runId: string) => invokeDocument('backend-action-coverage', runId)
+  },
   recovery: {
+    diagnose: () => ipcRenderer.invoke('recovery-diagnose'),
+    repair: (action: import('../shared/document-recovery').RecoveryRepairAction) => ipcRenderer.invoke('recovery-repair', action),
     load: () => ipcRenderer.invoke('recovery-load'),
-    acknowledge: (sequence: number) => ipcRenderer.invoke('recovery-acknowledge', sequence)
+    acknowledge: (sequence: number) => ipcRenderer.invoke('recovery-acknowledge', sequence),
+    recordEdit: (edit: import('../shared/document-recovery').RecoveryEdit) => {
+      if (localStorage.getItem('aw-autoBackupEnabled') !== 'true') return Promise.resolve({ success: false, error: 'Recovery requires opt-in' })
+      return invokeDocument('recovery-record-edit', edit)
+    }
   },
   backupSnapshots: (documents: Array<{ documentId: string; title: string; content: string; isDirty?: boolean }>) =>
     ipcRenderer.send('backup-document-snapshots', documents),
@@ -32,24 +50,32 @@ const api = {
     // Keep the existing public API while scoping every invocation, including reads.
     const ipcRenderer = { invoke: invokeDocument }
     return {
-    commit: (message: string, content: string) => ipcRenderer.invoke('vcs-commit', message, content),
+    commit: (message: string, content: string, model?: Record<string, unknown>) => ipcRenderer.invoke('vcs-commit', message, content, model),
     log: () => ipcRenderer.invoke('vcs-log'),
     diff: (fromId?: string, toId?: string) => ipcRenderer.invoke('vcs-diff', fromId, toId),
     createBranch: (name: string) => ipcRenderer.invoke('vcs-branch-create', name),
-    switchBranch: (name: string) => ipcRenderer.invoke('vcs-branch-switch', name),
+    switchBranch: (name: string, expectedHead?: string) => ipcRenderer.invoke('vcs-branch-switch', name, expectedHead),
     listBranches: () => ipcRenderer.invoke('vcs-branch-list'),
     deleteBranch: (name: string) => ipcRenderer.invoke('vcs-branch-delete', name),
     revert: (commitId: string) => ipcRenderer.invoke('vcs-revert', commitId),
+    commitSnapshot: (commitId: string) => ipcRenderer.invoke('vcs-commit-snapshot', commitId),
+    prepareApplication: (input: Omit<import('../shared/vcs-application').VcsApplicationPrepare, 'documentId'>) =>
+      ipcRenderer.invoke('vcs-prepare-application', input),
+    acknowledgeApplication: (id: string, afterHash: string) => ipcRenderer.invoke('vcs-acknowledge-application', id, afterHash),
+    abortApplication: (id: string, reason?: string) => ipcRenderer.invoke('vcs-abort-application', id, reason),
+    applicationSnapshot: () => ipcRenderer.invoke('vcs-application-snapshot'),
+    reloadApplications: () => ipcRenderer.invoke('vcs-reload-applications'),
     currentBranch: () => ipcRenderer.invoke('vcs-current-branch'),
     merge: (sourceBranch: string, content: string, message?: string) => ipcRenderer.invoke('vcs-merge', sourceBranch, content, message),
-    cherryPick: (commitId: string) => ipcRenderer.invoke('vcs-cherry-pick', commitId),
+    cherryPick: (commitId: string, workingContent?: string) => ipcRenderer.invoke('vcs-cherry-pick', commitId, workingContent),
     createTag: (name: string, commitId?: string) => ipcRenderer.invoke('vcs-tag-create', name, commitId),
     deleteTag: (name: string) => ipcRenderer.invoke('vcs-tag-delete', name),
     listTags: () => ipcRenderer.invoke('vcs-tag-list'),
     graphLanes: () => ipcRenderer.invoke('vcs-graph-lanes'),
     historySnapshot: (view?: import('../shared/vcs-snapshot').VcsSnapshotView, content?: string) =>
       ipcRenderer.invoke('vcs-history-snapshot', view, content),
-    stashPush: (message?: string) => ipcRenderer.invoke('vcs-stash-push', message),
+    quarantineOrphanedBlobs: () => ipcRenderer.invoke('vcs-quarantine-orphaned-blobs'),
+    stashPush: (message?: string, content?: string, model?: Record<string, unknown>) => ipcRenderer.invoke('vcs-stash-push', message, content, model),
     stashPop: () => ipcRenderer.invoke('vcs-stash-pop'),
     stashApply: (id: string) => ipcRenderer.invoke('vcs-stash-apply', id),
     stashDrop: (id: string) => ipcRenderer.invoke('vcs-stash-drop', id),
@@ -60,7 +86,7 @@ const api = {
     blame: (content: string) => ipcRenderer.invoke('vcs-blame', content),
     exportPatch: (fromId?: string, toId?: string) => ipcRenderer.invoke('vcs-export-patch', fromId, toId),
     exportPatchFile: (filePath: string, fromId?: string, toId?: string) => ipcRenderer.invoke('vcs-export-patch-file', filePath, fromId, toId),
-    importPatch: (patchContent: string) => ipcRenderer.invoke('vcs-import-patch', patchContent),
+    importPatch: (patchContent: string, baseContent?: string) => ipcRenderer.invoke('vcs-import-patch', patchContent, baseContent),
     getHooks: () => ipcRenderer.invoke('vcs-get-hooks'),
     setHooks: (hooks: Record<string, unknown>) => ipcRenderer.invoke('vcs-set-hooks', hooks),
     validateCommit: (message: string) => ipcRenderer.invoke('vcs-validate-commit', message),
@@ -83,7 +109,7 @@ const api = {
 
   // Agent operations
   agent: {
-    chatStream: (messages: Array<{ role: string; content: string }>, context?: { documentContent?: string; currentBranch?: string; selection?: string; sessionId?: string; streamToDocument?: boolean; skill?: string }) => ipcRenderer.invoke('agent-chat-stream', messages, context),
+    chatStream: (messages: Array<{ role: string; content: string }>, context: Record<string, unknown>) => ipcRenderer.invoke('agent-chat-stream', messages, context),
     abort: () => ipcRenderer.invoke('agent-abort'),
     executeTool: (name: string, args: Record<string, unknown>, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-execute-tool', name, args, context),
     listTools: () => ipcRenderer.invoke('agent-list-tools'),
@@ -98,13 +124,14 @@ const api = {
     setScratchpad: (content: string) => ipcRenderer.invoke('agent-scratchpad-set', content),
     configureAdvanced: (opts: { maxToolTurns?: number; temperature?: number; ollamaFormat?: boolean }) => ipcRenderer.invoke('agent-configure-advanced', opts),
     getAdvanced: () => ipcRenderer.invoke('agent-get-advanced'),
-    suggest: (docContent: string) => ipcRenderer.invoke('agent-suggest', docContent),
-    sessionGetOrCreate: (documentId: string, agentName: string, systemPrompt?: string) => ipcRenderer.invoke('agent-session-get-or-create', documentId, agentName, systemPrompt),
-    sessionAddMessage: (sessionId: string, role: string, content: string) => ipcRenderer.invoke('agent-session-add-message', sessionId, role, content),
-    sessionMessages: (sessionId: string) => ipcRenderer.invoke('agent-session-messages', sessionId),
-    sessionClear: (sessionId: string) => ipcRenderer.invoke('agent-session-clear', sessionId),
-    sessionDelete: (sessionId: string) => ipcRenderer.invoke('agent-session-delete', sessionId),
-    sessionList: (documentId?: string) => ipcRenderer.invoke('agent-session-list', documentId),
+    cancelCompletion: (requestId: string) => ipcRenderer.invoke('agent-cancel-completion', requestId),
+    suggest: (docContent: string, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-suggest', docContent, context),
+    sessionGetOrCreate: (documentId: string, agentName: string, systemPrompt?: string) => invokeDocument('agent-session-get-or-create', documentId, agentName, systemPrompt),
+    sessionAddMessage: (sessionId: string, role: string, content: string) => invokeDocument('agent-session-add-message', sessionId, role, content),
+    sessionMessages: (sessionId: string) => invokeDocument('agent-session-messages', sessionId),
+    sessionClear: (sessionId: string) => invokeDocument('agent-session-clear', sessionId),
+    sessionDelete: (sessionId: string) => invokeDocument('agent-session-delete', sessionId),
+    sessionList: (documentId?: string) => invokeDocument('agent-session-list', documentId),
     profiles: () => ipcRenderer.invoke('agent-profiles'),
     profileAdd: (profile: { name: string; role: string; systemPrompt: string; color: string }) => ipcRenderer.invoke('agent-profile-add', profile),
     profileDelete: (id: string) => ipcRenderer.invoke('agent-profile-delete', id),
@@ -169,9 +196,9 @@ const api = {
     bundleOpenDialog: () => ipcRenderer.invoke('bundle-open-dialog'),
     orchestrate: (documentId: string, userMessage: string, context?: { documentContent?: string; currentBranch?: string; selection?: string; currentFilePath?: string; protectedDocument?: boolean; sessionId?: string }) => ipcRenderer.invoke('agent-orchestrate', documentId, userMessage, context),
     cancelTaskGraph: (graphId: string) => ipcRenderer.invoke('agent-task-graph-cancel', graphId),
-    inlineSuggest: (documentContent: string, cursorPosition: number, contextBefore: string) => ipcRenderer.invoke('agent-inline-suggest', documentContent, cursorPosition, contextBefore),
-    rewriteSelection: (instruction: string, selection: string) => ipcRenderer.invoke('agent-rewrite-selection', instruction, selection),
-    summarize: (documentContent: string, style: string, maxLength: number) => ipcRenderer.invoke('agent-summarize', documentContent, style, maxLength),
+    inlineSuggest: (documentContent: string, cursorPosition: number, contextBefore: string, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-inline-suggest', documentContent, cursorPosition, contextBefore, context),
+    rewriteSelection: (instruction: string, selection: string, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-rewrite-selection', instruction, selection, context),
+    summarize: (documentContent: string, style: string, maxLength: number, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-summarize', documentContent, style, maxLength, context),
     // v0.5.3: Streaming insertion methods for real-time LLM text generation
     streamInsertStart: (position: 'end' | 'start' | 'cursor') => ipcRenderer.invoke('agent-stream-insert-start', position),
     streamInsertChunk: (sessionId: string, chunk: string) => ipcRenderer.invoke('agent-stream-insert-chunk', sessionId, chunk),
@@ -188,10 +215,11 @@ const api = {
     validateStream: (sessionId: string, checks?: string[]) => ipcRenderer.invoke('agent-validate-stream', sessionId, checks),
     // v0.5.3: Document intelligence methods
     docContentResponse: (id: string, content: string, stale = false) => ipcRenderer.send('agent-doc-content-response', { id, content, stale }),
-    proactiveSuggest: (text: string) => ipcRenderer.invoke('agent-proactive-suggest', text),
+    proactiveSuggest: (text: string, context?: AgentDocumentContext) => ipcRenderer.invoke('agent-proactive-suggest', text, context),
     editReceipt: (id: string, receipt: { status: 'applied' | 'rejected' | 'stale' | 'failed'; error?: string; affected?: number; snapshotHash?: string }) =>
       ipcRenderer.send('agent-edit-receipt', { id, receipt }),
-    confirmToolApproval: (approved: boolean) => ipcRenderer.invoke('agent-confirm-tool', approved),
+    confirmToolApproval: (approved: boolean, identity: { runId: string; approvalId: string; documentId: string }) =>
+      ipcRenderer.invoke('agent-confirm-tool', approved, identity),
     setAgentPermissions: (permissions: Record<string, boolean>) => ipcRenderer.invoke('agent-set-permissions', permissions),
     getAgentPermissions: () => ipcRenderer.invoke('agent-get-permissions'),
     fetchModels: (providerId: string, baseUrl: string, apiKey: string) => ipcRenderer.invoke('agent:fetch-models', providerId, baseUrl, apiKey),
@@ -322,14 +350,14 @@ const api = {
 
   // v0.4.7: AI Writing Assistant
   ai: {
-    generateOutline: (topic: string, depth?: number) => ipcRenderer.invoke('ai-generate-outline', topic, depth),
-    generateTitles: (topic: string, count?: number) => ipcRenderer.invoke('ai-generate-titles', topic, count),
-    generateIntroduction: (topic: string, style?: 'brief' | 'medium' | 'detailed') => ipcRenderer.invoke('ai-generate-introduction', topic, style),
-    generateConclusion: (docType: string, mainPoints: string[], style?: 'brief' | 'medium' | 'detailed') => ipcRenderer.invoke('ai-generate-conclusion', docType, mainPoints, style),
-    adjustTone: (text: string, targetTone: 'formal' | 'casual' | 'professional') => ipcRenderer.invoke('ai-adjust-tone', text, targetTone),
-    paraphrase: (text: string, count?: number) => ipcRenderer.invoke('ai-paraphrase', text, count),
-    adjustComplexity: (text: string, level: 'simple' | 'moderate' | 'advanced') => ipcRenderer.invoke('ai-adjust-complexity', text, level),
-    translate: (text: string, targetLanguage: string) => ipcRenderer.invoke('ai-translate', text, targetLanguage)
+    generateOutline: (topic: string, depth?: number, context?: AgentDocumentContext) => ipcRenderer.invoke('ai-generate-outline', topic, depth, context),
+    generateTitles: (topic: string, count?: number, context?: AgentDocumentContext) => ipcRenderer.invoke('ai-generate-titles', topic, count, context),
+    generateIntroduction: (topic: string, style?: 'brief' | 'medium' | 'detailed', context?: AgentDocumentContext) => ipcRenderer.invoke('ai-generate-introduction', topic, style, context),
+    generateConclusion: (docType: string, mainPoints: string[], style?: 'brief' | 'medium' | 'detailed', context?: AgentDocumentContext) => ipcRenderer.invoke('ai-generate-conclusion', docType, mainPoints, style, context),
+    adjustTone: (text: string, targetTone: 'formal' | 'casual' | 'professional', context?: AgentDocumentContext) => ipcRenderer.invoke('ai-adjust-tone', text, targetTone, context),
+    paraphrase: (text: string, count?: number, context?: AgentDocumentContext) => ipcRenderer.invoke('ai-paraphrase', text, count, context),
+    adjustComplexity: (text: string, level: 'simple' | 'moderate' | 'advanced', context?: AgentDocumentContext) => ipcRenderer.invoke('ai-adjust-complexity', text, level, context),
+    translate: (text: string, targetLanguage: string, context?: AgentDocumentContext) => ipcRenderer.invoke('ai-translate', text, targetLanguage, context)
   },
 
   // v0.5.3: Documentation
@@ -390,7 +418,7 @@ const api = {
       'find-open', 'find-replace-open', 'auto-save-trigger',
       'agent-stream-token', 'agent-stream-done', 'agent-stream-error',
       'agent-tool-results', 'agent-chain-complete', 'agent-chain-turn',
-      'agent:tool-approval-request', 'agent-task-graph-created', 'agent-task-updated',
+      'agent:tool-approval-request', 'agent:tool-approval-closed', 'agent-task-graph-created', 'agent-task-updated',
       'storyboard-updated',
       'memory-updated',
       'collab-cursor-update', 'collab-presence', 'collab-remote-cursor',
@@ -402,6 +430,10 @@ const api = {
       'agent-edit-cancelled',
       'agent-edit-tiptap',
       'agent-doc-content-request',
+      'live-editor-read',
+      'live-mcp-enable-request',
+      'live-mcp-disable-request',
+      'canonical-edit-review',
       'agent-run-scope',
       'plugin:editor-insert', 'plugin:editor-replace-selection',
       'plugin:register-command', 'plugin:add-toolbar-button',

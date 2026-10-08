@@ -88,7 +88,8 @@ export const MenuBar: React.FC = () => {
           title: name, 
           filePath: result.filePath, 
           documentId: result.documentId,
-          content: result.content, 
+          content: result.content,
+          model: result.model,
           isDirty: false 
         })
       }
@@ -147,7 +148,8 @@ export const MenuBar: React.FC = () => {
         title: name, 
         filePath: result.filePath, 
         documentId: result.documentId,
-        content: result.content, 
+        content: result.content,
+        model: result.model,
         isDirty: false 
       })
     }

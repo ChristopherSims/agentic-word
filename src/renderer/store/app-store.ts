@@ -47,7 +47,9 @@ import { resolveRevision, readRevisions } from '../extensions/revision-history'
 
 // Structured editor operation produced by agent tools, applied by EditorPanel
 export interface AgentEditorOperation {
-  type: 'insert' | 'replace' | 'format' | 'batch' | 'structured'
+  type: 'insert' | 'replace' | 'format' | 'batch' | 'structured' | 'canonical'
+  model?: Record<string, unknown>
+  baseModelHash?: string
   operations?: AgentEditorOperation[]
   tiptapOps?: import('../../shared/tiptap-tool-types').TiptapOp[]
   documentId?: string
@@ -204,7 +206,7 @@ interface AppState {
   // VCS
   vcsPanelOpen: boolean
   vcsPanelView: 'log' | 'diff' | 'branches' | 'commit' | 'graph' | 'merge' | 'tags' | 'stash' | 'blame' | 'rebase' | 'patches' | 'hooks' | 'merge-strategies' | 'branch-protection' | 'merge-requests'
-  commits: VcsCommit[]
+  commits: Array<Omit<VcsCommit, 'content'>>
   branches: Branch[]
   currentBranch: string
   diffData: { from: string; to: string; fromContent: string; toContent: string; changes: Array<{ type: string; line: number; content: string }> } | null
@@ -599,7 +601,8 @@ interface AppState {
   suggestionHistoryEnabled: boolean
 
   // Actions
-  setDocumentContent: (content: string) => void
+  setDocumentContent: (content: string, model?: Record<string, unknown>) => void
+  syncDocumentProjection: (content: string, model: Record<string, unknown>) => void
   updateDocumentStats: (content: string) => void
   setDocumentTitle: (title: string) => void
   setCurrentFilePath: (path: string | null) => void
@@ -622,7 +625,7 @@ interface AppState {
   setChatSidebarOpen: (open: boolean) => void
   setVcsPanelOpen: (open: boolean) => void
   setVcsPanelView: (view: AppState['vcsPanelView']) => void
-  setCommits: (commits: VcsCommit[]) => void
+  setCommits: (commits: Array<Omit<VcsCommit, 'content'>>) => void
   setBranches: (branches: Branch[]) => void
   setCurrentBranch: (branch: string) => void
   setDiffData: (data: AppState['diffData']) => void
@@ -1518,18 +1521,22 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   updateFrequency: loadSetting('updateFrequency', 'weekly') as 'never' | 'weekly' | 'daily',
   enableBackupExport: loadSetting('enableBackupExport', true),
 
-  setDocumentContent: (content) => {
+  setDocumentContent: (content, model) => {
     // Fast update: just set content and dirty flag without expensive word counting.
     // A pending save error survives further edits until a save resolves it.
     set((s) => ({
       documentContent: content,
       isDirty: true,
-      docTabs: s.docTabs.map((tab) => tab.id === s.activeTabId ? { ...tab, content, isDirty: true } : tab),
+      docTabs: s.docTabs.map((tab) => tab.id === s.activeTabId ? { ...tab, content, model, isDirty: true } : tab),
       ...(s.saveStatus === 'idle' || s.saveStatus === 'saved'
         ? { saveStatus: 'dirty' as const, saveError: null }
         : {})
     }))
   },
+  syncDocumentProjection: (content, model) => set(s => ({
+    documentContent: content,
+    docTabs: s.docTabs.map(tab => tab.id === s.activeTabId ? { ...tab, content, model } : tab)
+  })),
   updateDocumentStats: (content) => {
     // Calculate word/char counts - should be called with debounce from component
     const { words, chars } = countWords(content)
@@ -2920,7 +2927,7 @@ export function publishBackupSnapshots(): void {
   const current = useAppStore.getState()
   const docs = current.autoBackupEnabled ? current.docTabs
     .filter((tab) => tab.type !== 'storyboard' && tab.documentId && !current.isDocumentProtected(tab.documentId))
-    .map((tab) => ({ documentId: tab.documentId!, title: tab.title, content: tab.content, isDirty: tab.isDirty })) : []
+    .map((tab) => ({ documentId: tab.documentId!, title: tab.title, content: tab.content, model: tab.model, isDirty: tab.isDirty })) : []
   window.wordapp?.backupSnapshots?.(docs)
 }
 useAppStore.subscribe((state, previous) => {

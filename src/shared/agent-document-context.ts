@@ -1,4 +1,5 @@
 export interface AgentDocumentContext {
+  requestId?: string
   documentId: string
   documentContent: string
   currentBranch?: string

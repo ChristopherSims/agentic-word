@@ -4,6 +4,7 @@ import { join } from 'path'
 import { tmpdir } from 'os'
 vi.mock('../../src/main/rust-bridge', () => ({ vcsComputeDiff: () => '', vcsMergeContent: () => null }))
 import { VcsEngine } from '../../src/main/vcs-engine'
+import { createHash } from 'crypto'
 
 let root: string
 let engine: VcsEngine
@@ -130,6 +131,42 @@ describe('published VCS read isolation', () => {
     const tag = await engine.createTag('real')
     tag!.name = 'Injected'
     expect(engine.listTags()[0].name).toBe('real')
+  })
+  it('binds a prepared application to the last published revision during a pending publication', async () => {
+    await engine.commit('Base', 'A')
+    const published = engine.historySnapshot().revision
+    const hold = holdPublication()
+    const pending = engine.commit('Tentative', 'B')
+    await hold.entered
+    // The tentative commit is not published yet, so its revision is not bindable.
+    const record = await engine.prepareApplication({
+      documentId: 'doc-1', operationId: 'op-1',
+      baseContentHash: createHash('sha256').update('A').digest('hex'),
+      expectedRevision: published
+    })
+    expect(record.revision).toBe(published)
+    await expect(engine.prepareApplication({
+      documentId: 'doc-1', operationId: 'op-2',
+      baseContentHash: createHash('sha256').update('B').digest('hex'),
+      expectedRevision: 'unpublished:99'
+    })).rejects.toThrow('stale')
+    expect(engine.historySnapshot().applications.pending.map((entry) => entry.id)).toEqual([record.id])
+    hold.release()
+    const next = await pending
+    // After publication the stale revision is rejected and the base must match the new head.
+    await expect(engine.prepareApplication({
+      documentId: 'doc-1', operationId: 'op-3',
+      baseContentHash: createHash('sha256').update('A').digest('hex'),
+      expectedRevision: published
+    })).rejects.toThrow('stale')
+    const after = engine.historySnapshot()
+    const bound = await engine.prepareApplication({
+      documentId: 'doc-1', operationId: 'op-4',
+      baseContentHash: createHash('sha256').update('B').digest('hex'),
+      expectedRevision: after.revision
+    })
+    expect(bound.revision).toBe(after.revision)
+    expect(engine.getCommit(next.id)?.content).toBe('B')
   })
   it('keeps pending stash removal invisible to list and application reads', async () => {
     await engine.commit('Base', 'A')

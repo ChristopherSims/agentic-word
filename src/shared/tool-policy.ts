@@ -1,6 +1,6 @@
 import type { AgentPermissionCategory } from './types'
 
-const readOnly = new Set(['document_read', 'document_section', 'document_search', 'scratchpad_read', 'scratchpad_write', 'outline_generate', 'summarize', 'translate', 'search_documents'])
+const readOnly = new Set(['document_read', 'document_section', 'document_search', 'scratchpad_read', 'scratchpad_write', 'outline_generate', 'summarize', 'translate', 'search_documents', 'document_planning_context', 'run_action_coverage'])
 const categories: Record<string, AgentPermissionCategory> = {
   document_write: 'write', document_prepend: 'write', document_append: 'write',
   document_insert: 'write', document_insert_after_element: 'write', document_insert_multiple_locations: 'write',

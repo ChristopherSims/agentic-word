@@ -102,10 +102,12 @@ export class WorkerLedgerDriver implements LedgerDriver {
   private nextId = 1
   private readonly pending = new Map<number, PendingCall>()
   private closed = false
+  private terminalError: Error | undefined
+  private termination: Promise<void> | undefined
 
   constructor(
     private readonly channel: WorkerChannel,
-    private readonly opts: { timeoutMs?: number; terminate?: () => void } = {}
+    private readonly opts: { timeoutMs?: number; terminate?: () => void | Promise<void> } = {}
   ) {
     this.channel.on('message', (message) => this.handle(message))
   }
@@ -122,17 +124,30 @@ export class WorkerLedgerDriver implements LedgerDriver {
   }
 
   private call(op: string, params: Record<string, unknown> = {}): Promise<unknown> {
-    if (this.closed) return Promise.reject(new Error('ledger driver is closed'))
+    if (this.closed) return Promise.reject(this.terminalError ?? new Error('ledger driver is closed'))
     const timeoutMs = this.opts.timeoutMs ?? 20_000
     const id = this.nextId++
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
-        this.pending.delete(id)
-        reject(new Error(`ledger op "${op}" timed out after ${timeoutMs}ms`))
+        this.fail(new Error(`ledger op "${op}" timed out after ${timeoutMs}ms`))
       }, timeoutMs)
       this.pending.set(id, { resolve, reject, timer })
-      this.channel.postMessage({ id, op, params })
+      try { this.channel.postMessage({ id, op, params }) }
+      catch { this.fail(new Error('ledger worker transport failed')) }
     })
+  }
+
+  /** A dead or unresponsive writer must not leave startup awaiting sequential RPC timeouts. */
+  fail(error: Error): void {
+    if (this.closed) return
+    this.terminalError = error
+    this.closed = true
+    for (const call of Array.from(this.pending.values())) {
+      clearTimeout(call.timer)
+      call.reject(error)
+    }
+    this.pending.clear()
+    this.termination = Promise.resolve(this.opts.terminate?.())
   }
 
   async schemaVersion(): Promise<number> { return (await this.call('schemaVersion')) as number }
@@ -159,14 +174,15 @@ export class WorkerLedgerDriver implements LedgerDriver {
   async compact(): Promise<void> { await this.call('compact') }
 
   async close(): Promise<void> {
-    if (this.closed) return
+    if (this.closed) { await this.termination; return }
     this.closed = true
     for (const [, call] of Array.from(this.pending)) {
       clearTimeout(call.timer)
       call.reject(new Error('ledger driver closed'))
     }
     this.pending.clear()
-    this.opts.terminate?.()
+    this.termination = Promise.resolve(this.opts.terminate?.())
+    await this.termination
   }
 }
 
@@ -188,14 +204,26 @@ export function createLedgerDriver(dbPath: string, opts: CreateLedgerDriverOptio
     throw new Error('createLedgerDriver: workerPath is required when useWorker is true')
   }
   const { port1, port2 } = new MessageChannel()
-  const worker = new Worker(opts.workerPath, {
-    workerData: { dbPath, port: port2 },
-    transferList: [port2]
-  })
-  return new WorkerLedgerDriver(port1, {
+  let worker: Worker
+  try {
+    worker = new Worker(opts.workerPath, {
+      workerData: { dbPath, port: port2 },
+      transferList: [port2],
+      // Main-process inspector/preload hooks (including Electron test loaders) are not worker entrypoints.
+      execArgv: []
+    })
+  } catch (error) {
+    port1.close(); port2.close()
+    throw error
+  }
+  const driver = new WorkerLedgerDriver(port1, {
     timeoutMs: opts.timeoutMs,
-    terminate: () => { void worker.terminate() }
+    terminate: async () => { port1.close(); await worker.terminate() }
   })
+  worker.on('error', () => driver.fail(new Error('ledger worker failed to initialize or execute')))
+  worker.on('exit', (code) => driver.fail(new Error(`ledger worker exited (${code})`)))
+  port1.on('close', () => driver.fail(new Error('ledger worker channel closed')))
+  return driver
 }
 
 export type { ProjectionGenerationState }

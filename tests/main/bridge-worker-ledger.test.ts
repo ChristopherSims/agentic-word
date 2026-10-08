@@ -68,6 +68,26 @@ beforeEach(async () => {
   await bridge.useWorkerMemoryLedger({ dbPath: join(harness.userData, 'agent-memory.sqlite'), workerPath: 'unused', store })
 })
 
+describe('atomic worker startup handoff', () => {
+  it.each(['loadControl', 'loadSessions'] as const)('retains the functioning store when %s fails', async (method) => {
+    const { port1, port2 } = new MessageChannel()
+    new LedgerWorkerServer(ledger, port2)
+    const driver = new WorkerLedgerDriver(port1)
+    const candidate = new AgentMemoryStore(join(harness.userData, 'candidate.json'), { driver, skipLoad: true })
+    await candidate.initFromDriver()
+    vi.spyOn(driver, method).mockRejectedValueOnce(new Error('startup failed'))
+    const closeDriver = vi.spyOn(driver, 'close')
+    try {
+      await expect(bridge.useWorkerMemoryLedger({
+        dbPath: join(harness.userData, 'agent-memory.sqlite'), workerPath: 'unused', store: candidate
+      })).rejects.toThrow('startup failed')
+      expect(closeDriver).toHaveBeenCalledOnce()
+      expect((bridge as unknown as { memory: AgentMemoryStore }).memory).toBe(store)
+      await expect(bridge.flushMemoryWrites()).resolves.toBeUndefined()
+    } finally { await driver.close(); port1.close(); port2.close() }
+  })
+})
+
 afterEach(() => {
   bridge.stopMnesis()
   close()

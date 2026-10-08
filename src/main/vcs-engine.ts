@@ -1,13 +1,17 @@
-import { readFile, writeFile, mkdir } from 'fs/promises'
+import { readFile, writeFile, mkdir, readdir, lstat, rename } from 'fs/promises'
 import { existsSync, readFileSync, writeFileSync } from 'fs'
 import { join, dirname } from 'path'
 import { v4 as uuid } from 'uuid'
 import { vcsComputeDiff, vcsMergeContent } from './rust-bridge'
 import { atomicWriteFile } from './atomic-file'
+import { withVcsWriteLock } from './vcs-write-lock'
 import { threeWayMerge } from '../shared/three-way-merge'
 import { createHash } from 'crypto'
 import { AsyncLocalStorage } from 'async_hooks'
 import type { VcsHistorySnapshot, VcsSnapshotView } from '../shared/vcs-snapshot'
+import { VcsApplicationJournal } from './vcs-application-journal'
+import { GitHistoryStore } from './git-history-store'
+import type { VcsApplicationPrepare, VcsApplicationRecord, VcsApplicationSnapshot } from '../shared/vcs-application'
 import type {
   VcsCommit as Commit,
   VcsBranch as Branch,
@@ -72,7 +76,7 @@ export class VcsEngine {
       commits: this.commits, branches: this.branches, tags: this.tags, stash: this.stash,
       currentBranchName: this.currentBranchName, hooks: this.hooks,
       branchProtection: this.branchProtection, mergeRequests: this.mergeRequests,
-      mergeRequestCounter: this.mergeRequestCounter
+      mergeRequestCounter: this.mergeRequestCounter, contentHashes: this.contentHashes
     }
   }
 
@@ -101,7 +105,8 @@ export class VcsEngine {
         hooks: structuredClone(this.hooks),
         branchProtection: structuredClone(this.branchProtection),
         mergeRequests: structuredClone(this.mergeRequests),
-        mergeRequestCounter: this.mergeRequestCounter
+        mergeRequestCounter: this.mergeRequestCounter,
+        contentHashes: new Map(this.contentHashes)
       }
       this.pendingReadState = snapshot
       const context = { active: true }
@@ -121,7 +126,8 @@ export class VcsEngine {
     return result
   }
 
-  constructor(docFilePath?: string, storePath?: string) {
+  private gitHistory?: GitHistoryStore
+  constructor(docFilePath?: string, storePath?: string, backend: 'legacy' | 'git' = 'legacy') {
     if (storePath) {
       this.storePath = storePath
     } else
@@ -130,6 +136,7 @@ export class VcsEngine {
     } else {
       this.storePath = join(process.cwd(), '.lexicon-vcs')
     }
+    if (backend === 'git') this.gitHistory = new GitHistoryStore(this.storePath)
     this.branches.set('main', { name: 'main', head: '', protected: false })
     // All state-changing public methods share the same transaction queue.
     // Nested operations (such as cherry-pick -> commit) reuse their active transaction.
@@ -158,7 +165,7 @@ export class VcsEngine {
       })
     }
     const reads = [
-      'log', 'getCommit', 'listBranches', 'currentBranch', 'listTags', 'revert', 'diff',
+      'log', 'logMetadata', 'getCommit', 'listBranches', 'currentBranch', 'listTags', 'revert', 'diff',
       'stashList', 'blame', 'getHooks', 'validateCommit', 'graphWithLanes',
       'getBranchProtection', 'listBranchProtections', 'getMergeRequest', 'listMergeRequests',
       'getThreeWayMergeDiff'
@@ -175,6 +182,73 @@ export class VcsEngine {
 
   setDocPath(docFilePath: string): void {
     this.storePath = join(dirname(docFilePath), '.lexicon-vcs')
+    this.applicationJournal = undefined
+    if (this.gitHistory) this.gitHistory = new GitHistoryStore(this.storePath)
+  }
+
+  private applicationJournal?: VcsApplicationJournal
+  private applications(): VcsApplicationJournal {
+    if (!this.applicationJournal) this.applicationJournal = new VcsApplicationJournal(this.storePath)
+    return this.applicationJournal
+  }
+
+  /** The revision synchronous readers currently observe; applications bind to it. */
+  private publishedRevisionStamp(): string {
+    return this.readCommitted(() => `${this.readEpoch}:${this.publishedRevision}`)
+  }
+
+  /**
+   * Phase one of a two-phase editor application. Durably records the intent,
+   * bound to the document, the operation identity, the currently published
+   * revision and the exact before-hash of the editor content (which may be
+   * unsaved, so it is authoritatively captured, not matched against the head).
+   * Backend mutation flows (revert/merge/cherry-pick) additionally pass
+   * `sourceCommitId`; the engine verifies the commit exists in published
+   * history and captures its exact content hash as `sourceContentHash`, so
+   * the record binds the precise VCS object being applied. Never marks the
+   * application applied.
+   */
+  async prepareApplication(input: VcsApplicationPrepare): Promise<VcsApplicationRecord> {
+    if (!input || typeof input !== 'object') throw new Error('Invalid VCS application prepare request')
+    const published = this.publishedRevisionStamp()
+    if (input.expectedRevision !== published) {
+      throw new Error('VCS application is stale; the published revision changed since it was read')
+    }
+    let sourceContentHash: string | undefined
+    if (input.sourceCommitId !== undefined) {
+      sourceContentHash = this.readCommitted(() => {
+        const commit = this.commits.get(input.sourceCommitId!)
+        if (!commit) throw new Error('VCS application source commit does not exist in published history')
+        return createHash('sha256').update(commit.content).digest('hex')
+      })
+    }
+    return this.applications().prepare({ ...input, ...(sourceContentHash ? { sourceContentHash } : {}) })
+  }
+
+  /** Re-read the application journal after another writer advanced it; required before writing again once stale. */
+  async reloadApplications(): Promise<VcsApplicationSnapshot> {
+    return this.applications().reload()
+  }
+
+  /**
+   * Phase two: the editor acknowledged the applied content with its exact
+   * after-hash. This is the only path that marks an application successful.
+   */
+  async acknowledgeApplication(id: string, afterContentHash: string): Promise<VcsApplicationRecord> {
+    return this.applications().acknowledge(id, afterContentHash)
+  }
+
+  async abortApplication(id: string, reason?: string): Promise<VcsApplicationRecord> {
+    return this.applications().abort(id, reason)
+  }
+
+  /** Restart handling for applications a crash left prepared. */
+  async resolveInterruptedApplication(id: string, decision: 'applied' | 'aborted', afterContentHash?: string, reason?: string): Promise<VcsApplicationRecord> {
+    return this.applications().resolveInterrupted(id, decision, afterContentHash, reason)
+  }
+
+  applicationSnapshot(recentLimit?: number): VcsApplicationSnapshot {
+    return this.applications().snapshot(recentLimit)
   }
 
   async init(): Promise<void> {
@@ -184,13 +258,26 @@ export class VcsEngine {
     await this.load()
   }
   initSync(): void {
+    const gitMetadata = this.gitHistory?.load()
+    if (gitMetadata) {
+      this.loadData(JSON.parse(gitMetadata), true)
+      // Keep the immutable legacy source bound to its original checksum.
+      const legacy = join(this.storePath, 'vcs.json')
+      if (existsSync(legacy)) this.publishedDiskHash = createHash('sha256').update(readFileSync(legacy)).digest('hex')
+      return
+    }
     const filePath = join(this.storePath, 'vcs.json')
-    if (existsSync(filePath)) this.loadData(JSON.parse(readFileSync(filePath, 'utf8')))
+    if (existsSync(filePath)) {
+      const raw = readFileSync(filePath, 'utf8')
+      this.loadData(JSON.parse(raw))
+      this.publishedDiskHash = createHash('sha256').update(raw).digest('hex')
+    }
   }
 
-  async commit(message: string, content: string): Promise<Commit> {
+  async commit(message: string, content: string, model?: Record<string, unknown>): Promise<Commit> {
     const branchName = this.currentBranch()
-    return this.mutate(() => this.commitNow(message, content, branchName))
+    const captured = model === undefined ? undefined : structuredClone(model)
+    return this.mutate(() => this.commitNow(message, content, branchName, captured))
   }
   historySnapshot(view: VcsSnapshotView = 'history', content = ''): VcsHistorySnapshot {
     if (!['history', 'graph', 'stash', 'blame'].includes(view)) throw new Error('Invalid VCS snapshot view')
@@ -199,15 +286,16 @@ export class VcsEngine {
     }
     return this.readCommitted(() => ({
       revision: `${this.readEpoch}:${this.publishedRevision}`,
-      commits: this.log(), branches: this.listBranches(), currentBranch: this.currentBranch(),
+      commits: this.historyReferences().map(({ content, model, ...metadata }) => metadata), branches: this.listBranches(), currentBranch: this.currentBranch(),
       tags: this.listTags(), hooks: this.getHooks(),
       protections: this.listBranchProtections(), mergeRequests: this.listMergeRequests(),
       ...(view === 'graph' ? { graph: this.graphWithLanes() } : {}),
       ...(view === 'stash' ? { stash: this.stashList() } : {}),
-      ...(view === 'blame' ? { blame: this.blame(content) } : {})
+      ...(view === 'blame' ? { blame: this.blame(content) } : {}),
+      applications: this.applications().snapshot()
     }))
   }
-  private async commitNow(message: string, content: string, branchName: string): Promise<Commit> {
+  private async commitNow(message: string, content: string, branchName: string, model?: Record<string, unknown>): Promise<Commit> {
     const validation = this.validateCommit(message, branchName)
     if (!validation.valid) throw new Error(validation.errors.join('; '))
     const branch = this.branches.get(branchName)
@@ -220,7 +308,8 @@ export class VcsEngine {
       timestamp: Date.now(),
       parents: branch.head ? [branch.head] : [],
       branch: branchName,
-      tags: []
+      tags: [],
+      ...(model ? { model } : {})
     }
 
     this.commits.set(commit.id, commit)
@@ -236,6 +325,12 @@ export class VcsEngine {
   }
 
   log(branchName?: string): Commit[] {
+    return this.historyReferences(branchName)
+  }
+  logMetadata(branchName?: string): Array<Omit<Commit, 'content'>> {
+    return this.historyReferences(branchName).map(({ content, model, ...metadata }) => metadata)
+  }
+  private historyReferences(branchName?: string): Commit[] {
     const branch = this.branches.get(branchName || this.currentBranchName)
     if (!branch?.head) return []
 
@@ -243,8 +338,9 @@ export class VcsEngine {
     const visited = new Set<string>()
     const queue = [branch.head]
 
-    while (queue.length > 0) {
-      const id = queue.shift()!
+    let cursor = 0
+    while (cursor < queue.length) {
+      const id = queue[cursor++]
       if (visited.has(id)) continue
       visited.add(id)
 
@@ -273,8 +369,9 @@ export class VcsEngine {
     return branch
   }
 
-  async switchBranch(name: string): Promise<boolean> {
+  async switchBranch(name: string, expectedHead?: string): Promise<boolean> {
     if (!this.branches.has(name)) return false
+    if (expectedHead !== undefined && this.branches.get(name)!.head !== expectedHead) throw new Error('Target branch advanced while checkout was pending')
     this.currentBranchName = name
     await this.persist()
     return true
@@ -381,12 +478,13 @@ export class VcsEngine {
     return { success: true, commit: mergeCommit, conflicts: [] }
   }
 
-  async cherryPick(commitId: string): Promise<{ success: boolean; commit?: Commit; conflicts?: MergeConflict[] }> {
+  async cherryPick(commitId: string, workingContent?: string): Promise<MergeResult> {
     const source = this.commits.get(commitId)
-    if (!source) return { success: false }
+    if (!source) return { success: false, conflicts: [] }
+    if (source.parents.length > 1) throw new Error('Cherry-picking a merge commit requires explicit parent selection')
 
     const branch = this.branches.get(this.currentBranchName)!
-    const currentContent = branch.head ? this.commits.get(branch.head)?.content || '' : ''
+    const currentContent = workingContent ?? (branch.head ? this.commits.get(branch.head)?.content || '' : '')
 
     const base = source.parents[0] ? this.commits.get(source.parents[0])?.content : ''
     if (base === undefined) throw new Error('Cherry-pick ancestor is unavailable')
@@ -483,16 +581,17 @@ export class VcsEngine {
     return changes
   }
 
-  async stashPush(message?: string): Promise<StashEntry | null> {
+  async stashPush(message?: string, workingContent?: string, model?: Record<string, unknown>): Promise<StashEntry | null> {
     const branch = this.branches.get(this.currentBranchName)
-    if (!branch?.head) return null
-    const content = this.commits.get(branch.head)?.content || ''
+    if (!branch || (!branch.head && workingContent === undefined)) return null
+    const content = workingContent ?? this.commits.get(branch.head)?.content ?? ''
     const entry: StashEntry = {
       id: uuid(),
       content,
       branch: this.currentBranchName,
       message: message || `WIP on ${this.currentBranchName}`,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      ...(model ? { model: structuredClone(model) } : {})
     }
     this.stash.push(entry)
     await this.persist()
@@ -663,6 +762,15 @@ export class VcsEngine {
   }
 
   async exportPatch(fromId?: string, toId?: string): Promise<string> {
+    if (this.gitHistory) {
+      const captured = this.readCommitted(() => {
+        const to = this.commits.get(toId ?? this.branches.get(this.currentBranchName)?.head ?? '')
+        const from = this.commits.get(fromId ?? to?.parents[0] ?? '')
+        if ((toId && !to) || (fromId && !from)) throw new Error('Unknown patch revision')
+        return { before: from?.content ?? '', after: to?.content ?? '' }
+      })
+      return this.gitHistory.exportPatch(captured.before, captured.after)
+    }
     return this.readCommitted(() => this.exportPatchSnapshot(fromId, toId))
   }
   private exportPatchSnapshot(fromId?: string, toId?: string): string {
@@ -706,7 +814,12 @@ export class VcsEngine {
     return { success: true }
   }
 
-  async importPatch(patchContent: string): Promise<{ success: boolean; message?: string; content?: string }> {
+  async importPatch(patchContent: string, baseContent?: string): Promise<{ success: boolean; message?: string; content?: string }> {
+    if (this.gitHistory) {
+      const captured = baseContent ?? this.readCommitted(() => this.commits.get(this.branches.get(this.currentBranchName)?.head ?? '')?.content ?? '')
+      try { return { success: true, content: await this.gitHistory.applyPatch(captured, patchContent) } }
+      catch (error) { return { success: false, message: (error as Error).message } }
+    }
     return this.readCommitted(() => this.importPatchSnapshot(patchContent))
   }
   private importPatchSnapshot(patchContent: string): { success: boolean; message?: string; content?: string } {
@@ -1152,6 +1265,60 @@ export class VcsEngine {
   }
   private contentHashes = new Map<string, { content: string; hash: string }>()
   private persistedBlobs = new Set<string>()
+  private publishedDiskHash: string | null = null
+  async quarantineOrphanedBlobs(): Promise<{ quarantined: string[]; skipped: number }> {
+    return this.mutate(async () => {
+      await mkdir(this.storePath, { recursive: true })
+      return withVcsWriteLock(join(this.storePath, 'vcs.writer.lock'), async () => {
+        const metadata = join(this.storePath, 'vcs.json')
+        let diskHash: string | null = null
+        try { diskHash = createHash('sha256').update(await readFile(metadata)).digest('hex') } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+        if (diskHash !== this.publishedDiskHash) throw new Error('VCS history changed in another process; reload history before cleanup')
+        const referenced = new Set(Array.from(this.commits, ([id, commit]) => {
+          const cached = this.contentHashes.get(id)
+          return cached?.content === commit.content ? cached.hash : createHash('sha256').update(commit.content).digest('hex')
+        }))
+        const contentDirectory = join(this.storePath, 'content')
+        if (!existsSync(contentDirectory)) return { quarantined: [], skipped: 0 }
+        if ((await lstat(contentDirectory)).isSymbolicLink()) throw new Error('Unsafe VCS content directory')
+        const candidates: string[] = []
+        let skipped = 0
+        const entries = await readdir(contentDirectory, { withFileTypes: true })
+        if (entries.length > 10000) throw new Error('VCS cleanup exceeds the bounded scan limit')
+        let scannedBytes = 0
+        for (const entry of entries) {
+          const match = /^([0-9a-f]{64})\.html$/.exec(entry.name)
+          if (!match || referenced.has(match[1])) continue
+          const path = join(contentDirectory, entry.name)
+          const info = await lstat(path)
+          scannedBytes += info.size
+          if (scannedBytes > 256 * 1024 * 1024) throw new Error('VCS cleanup exceeds the bounded byte limit')
+          if (!info.isFile() || info.isSymbolicLink() || info.size > 64 * 1024 * 1024 ||
+              createHash('sha256').update(await readFile(path)).digest('hex') !== match[1]) {
+            skipped++
+            continue
+          }
+          candidates.push(entry.name)
+        }
+        if (!candidates.length) return { quarantined: [], skipped }
+        const quarantineRoot = join(this.storePath, 'quarantine')
+        await mkdir(quarantineRoot, { recursive: true })
+        if ((await lstat(quarantineRoot)).isSymbolicLink()) throw new Error('Unsafe VCS quarantine directory')
+        const batchId = uuid()
+        const batch = join(quarantineRoot, batchId)
+        await mkdir(batch)
+        const quarantined: string[] = []
+        for (const name of candidates) {
+          await rename(join(contentDirectory, name), join(batch, name))
+          this.persistedBlobs.delete(name.slice(0, 64))
+          quarantined.push(join('quarantine', batchId, name))
+        }
+        return { quarantined, skipped }
+      })
+    })
+  }
   private async persist(): Promise<void> {
     const blobs = new Map<string, string>()
     const commits = Array.from(this.commits.entries()).map(([id, commit]) => {
@@ -1176,38 +1343,71 @@ export class VcsEngine {
       mergeRequests: Array.from(this.mergeRequests.entries()),
       mergeRequestCounter: this.mergeRequestCounter
     }
-    const serialized = JSON.stringify(data)
+    const serialized = this.gitHistory ? undefined : JSON.stringify(data)
     const destination = join(this.storePath, 'vcs.json')
     const write = this.writeQueue.catch(() => {}).then(async () => {
-      for (const [hash, content] of Array.from(blobs)) {
-        if (this.persistedBlobs.has(hash)) continue
-        const path = join(dirname(destination), 'content', `${hash}.html`)
-        if (!existsSync(path)) await atomicWriteFile(path, content)
-        this.persistedBlobs.add(hash)
-      }
-      await atomicWriteFile(destination, serialized)
+      await mkdir(dirname(destination), { recursive: true })
+      return withVcsWriteLock(join(dirname(destination), 'vcs.writer.lock'), async () => {
+        let currentHash: string | null = null
+        try {
+          currentHash = createHash('sha256').update(await readFile(destination)).digest('hex')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+        if (currentHash !== this.publishedDiskHash) throw new Error('VCS history changed in another process; reload history before writing')
+        if (this.gitHistory) {
+          await this.gitHistory.publish(data, blobs, async () => {
+            let hash: string | null = null
+            try { hash = createHash('sha256').update(await readFile(destination)).digest('hex') }
+            catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+            if (hash !== this.publishedDiskHash) throw new Error('Legacy history changed during Git migration; original files were retained')
+          })
+          return
+        }
+        for (const [hash, content] of Array.from(blobs)) {
+          if (this.persistedBlobs.has(hash)) continue
+          const path = join(dirname(destination), 'content', `${hash}.html`)
+          if (existsSync(path)) {
+            if (createHash('sha256').update(await readFile(path)).digest('hex') !== hash) throw new Error('VCS content checksum mismatch')
+          } else await atomicWriteFile(path, content)
+          this.persistedBlobs.add(hash)
+        }
+        await atomicWriteFile(destination, serialized!)
+        this.publishedDiskHash = createHash('sha256').update(serialized!).digest('hex')
+      })
     })
     this.writeQueue = write
     await write
   }
 
   private async load(): Promise<void> {
+    if (this.gitHistory) { this.initSync(); return }
     const filePath = join(this.storePath, 'vcs.json')
     if (!existsSync(filePath)) return
 
     const raw = await readFile(filePath, 'utf-8')
     this.loadData(JSON.parse(raw))
+    this.publishedDiskHash = createHash('sha256').update(raw).digest('hex')
   }
 
-  private loadData(data: { commits?: unknown; branches?: unknown; tags?: unknown; currentBranch?: string; stash?: unknown; hooks?: unknown; schemaVersion?: number; branchProtection?: Array<[string, VcsBranchProtection]>; mergeRequests?: Array<[string, VcsMergeRequest]>; mergeRequestCounter?: number }): void {
+  private loadData(data: { commits?: unknown; branches?: unknown; tags?: unknown; currentBranch?: string; stash?: unknown; hooks?: unknown; schemaVersion?: number; branchProtection?: Array<[string, VcsBranchProtection]>; mergeRequests?: Array<[string, VcsMergeRequest]>; mergeRequestCounter?: number }, fromGit = false): void {
+    if (!data || typeof data !== 'object' || Array.isArray(data) ||
+        !Number.isInteger(data.schemaVersion ?? 1) || (data.schemaVersion ?? 1) < 1 || (data.schemaVersion ?? 1) > 3) {
+      throw new Error('Unsupported VCS metadata format')
+    }
 
+    const loadedBlobs = new Map<string, string>()
     this.commits = new Map((data.commits as Array<[string, Commit]>) || [])
     for (const [id, commit] of Array.from(this.commits)) {
       const hash = (commit as Commit & { contentHash?: string }).contentHash
       if (hash) {
         if (!/^[0-9a-f]{64}$/.test(hash)) throw new Error('Invalid VCS content hash')
-        const content = readFileSync(join(this.storePath, 'content', `${hash}.html`), 'utf8')
-        if (createHash('sha256').update(content).digest('hex') !== hash) throw new Error('VCS content checksum mismatch')
+        let content = loadedBlobs.get(hash)
+        if (content === undefined) {
+          content = fromGit ? this.gitHistory!.content(hash) : readFileSync(join(this.storePath, 'content', `${hash}.html`), 'utf8')
+          if (createHash('sha256').update(content).digest('hex') !== hash) throw new Error('VCS content checksum mismatch')
+          loadedBlobs.set(hash, content)
+        }
         commit.content = content
         this.contentHashes.set(id, { content, hash })
         this.persistedBlobs.add(hash)

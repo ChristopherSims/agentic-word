@@ -25,6 +25,7 @@ import { FootnoteReference, FootnoteContent, FootnotesSection } from './Footnote
 import { InlineDiffOverlay } from './InlineDiffOverlay'
 import { TrackChangesPanel } from './TrackChangesPanel'
 import { useAppStore } from '../store/app-store'
+import { requestStandaloneCompletion } from '../utils/standalone-completion'
 import { type Editor } from '@tiptap/react'
 import { type DocTab } from '../../shared/types'
 import { getYDoc } from '../collab-client'
@@ -36,6 +37,10 @@ import { useCachedValue } from '../hooks/useCachedValue'
 import { useDocumentStream } from '../hooks/useDocumentStream'
 import { applyAgentOperation } from '../utils/agent-operations'
 import { RevisionHistory, readRevisions } from '../extensions/revision-history'
+import { BlockIdentities, ensureBlockIdentities } from '../../shared/block-identities'
+import { CanonicalSchemaExtensions } from '../../shared/canonical-schema'
+import { WordSourceReferences, WordPreservedBlock } from '../../shared/word-fidelity'
+import { publishEditorTransaction } from '../utils/transaction-recovery'
 import { selectionProposalHTML } from '../utils/selection-proposal'
 import { hashDocumentContent } from '../../shared/document-hash'
 import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
@@ -208,7 +213,7 @@ export const EditorPanel: React.FC = () => {
       const documentId = origin.getActiveDocumentId()
       const contentBefore = sourceEditor.getHTML()
       try {
-        const editedText = await window.wordapp?.agent.rewriteSelection(instruction, selection)
+        const editedText = await requestStandaloneCompletion(ctx => window.wordapp.agent.rewriteSelection(instruction, selection, ctx))
         if (typeof editedText !== 'string' || !editedText.trim()) throw new Error('No selection rewrite was returned')
         const state = useAppStore.getState()
         if (state.getActiveDocumentId() !== documentId || state.editor !== sourceEditor ||
@@ -249,6 +254,9 @@ export const EditorPanel: React.FC = () => {
       FootnoteContent,
       PageBreak,
       CommentMark,
+      BlockIdentities,
+      ...CanonicalSchemaExtensions,
+      WordSourceReferences, WordPreservedBlock,
       RevisionHistory.configure({
         enabled: () => !settingContentRef.current && useAppStore.getState().trackChangesOn,
         author: () => useAppStore.getState().collabDisplayName
@@ -258,7 +266,25 @@ export const EditorPanel: React.FC = () => {
       // Add Collaboration extension when Y.Doc exists (collab connected)
       ...(getYDoc() ? [Collaboration.configure({ document: getYDoc()! })] : [])
     ],
-    content: documentContent || '<p></p>',
+    content: useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model ?? (documentContent || '<p></p>'),
+    onCreate: ({ editor }) => {
+      const state = useAppStore.getState()
+      if (state.activeTabId !== activeTabId) return
+      ensureBlockIdentities(editor)
+      const html = editor.getHTML()
+      sentContent.update(html)
+      state.syncDocumentProjection(html, editor.getJSON())
+    },
+    onTransaction: ({ editor, transaction }) => {
+      if (transaction.docChanged && !settingContentRef.current && !transaction.getMeta('block-identities-normalize')) {
+        const state = useAppStore.getState()
+        if (state.activeTabId !== activeTabId) return
+        const html = editor.getHTML()
+        sentContent.update(html)
+        state.setDocumentContent(html, editor.getJSON())
+        publishEditorTransaction(editor, activeTabId)
+      }
+    },
     onUpdate: ({ editor }) => {
       // Skip if content is being set from outside (file open, save, etc.)
       if (settingContentRef.current) return
@@ -267,7 +293,6 @@ export const EditorPanel: React.FC = () => {
       const html = editor.getHTML()
       sentContent.update(html)
       htmlForStats.update(html)
-      useAppStore.getState().setDocumentContent(html)
       useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
 
       // Throttle: skip processing if we already have a pending frame.
@@ -312,6 +337,52 @@ export const EditorPanel: React.FC = () => {
 
   // Publish the active editor instance for FloatingToolbar and menu commands.
   useEffect(() => {
+    const enable = window.wordapp?.on('live-mcp-enable-request', async () => {
+      try {
+        const result = await window.wordapp.liveMcp.startTransport(true)
+        throwIfIpcError(result)
+        if (result.enabled) useAppStore.getState().addToast('success', 'External live MCP enabled for this document')
+      } catch (error) { useAppStore.getState().addToast('error', `Live MCP: ${(error as Error).message}`) }
+    })
+    const disable = window.wordapp?.on('live-mcp-disable-request', async () => {
+      try {
+        throwIfIpcError(await window.wordapp.liveMcp.stopTransport())
+        useAppStore.getState().addToast('success', 'External live MCP disabled')
+      } catch (error) { useAppStore.getState().addToast('error', `Live MCP: ${(error as Error).message}`) }
+    })
+    return () => { enable?.(); disable?.() }
+  }, [])
+  useEffect(() => {
+    if (!editor) return
+    return window.wordapp?.on('live-editor-read', (request: { id: string; documentId: string; expiresAt: number }) => {
+      const state = useAppStore.getState()
+      const available = state.activeTabId === activeTabId && state.getActiveDocumentId() === request.documentId &&
+        !state.isDocumentProtected(request.documentId) && Number.isFinite(request.expiresAt) && request.expiresAt >= Date.now()
+      window.wordapp.liveMcp.respondRead({
+        id: request.id, documentId: request.documentId,
+        ...(available ? { snapshot: { content: editor.getHTML(), model: editor.getJSON() } } : {})
+      })
+    })
+  }, [editor, activeTabId])
+  useEffect(() => {
+    if (!editor) return
+    return window.wordapp?.on('canonical-edit-review', (operation: import('../store/app-store').AgentEditorOperation) => {
+      const state = useAppStore.getState()
+      if (state.activeTabId !== activeTabId || operation.documentId !== state.getActiveDocumentId() ||
+          operation.baseContent !== editor.getHTML() || !operation.expiresAt || operation.expiresAt < Date.now()) {
+        if (operation.requestId) window.wordapp.agent.editReceipt(operation.requestId, { status: 'stale' })
+        return
+      }
+      state.addAgentReview(operation)
+    })
+  }, [editor, activeTabId])
+  useEffect(() => window.wordapp?.on('agent-edit-cancelled', (data: { requestId: string }) => {
+    useAppStore.setState(state => ({
+      pendingAgentReviews: state.pendingAgentReviews.filter(review => review.requestId !== data.requestId),
+      pendingEditorOperations: state.pendingEditorOperations.filter(operation => operation.requestId !== data.requestId)
+    }))
+  }), [])
+  useEffect(() => {
     useAppStore.getState().setEditor(editor ?? null)
     if (editor) useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
     return () => { useAppStore.getState().setEditor(null) }
@@ -350,7 +421,9 @@ export const EditorPanel: React.FC = () => {
       // Auto-commit agent actions to VCS for rollback
       try {
         const content = editor.getHTML() || ''
-        window.wordapp?.vcs.commit(`[Agent] ${summaries.join('; ').slice(0, 80)}`, content).catch(() => {})
+        window.wordapp?.vcs.commit(`[Agent] ${summaries.join('; ').slice(0, 80)}`, content, editor.getJSON()).then(throwIfIpcError).catch(error => {
+          useAppStore.getState().addToast('error', `Edit applied, but version recording failed: ${(error as Error).message}`)
+        })
       } catch { /* best-effort */ }
     }
 
@@ -441,11 +514,11 @@ export const EditorPanel: React.FC = () => {
 
         // Inline suggestions are best-effort — don't interrupt user if AI endpoint is unavailable
         try {
-          const suggestion = await window.wordapp?.agent.inlineSuggest(
+          const suggestion = await requestStandaloneCompletion(ctx => window.wordapp.agent.inlineSuggest(
             state.documentContent,
             from,
-            textBefore
-          )
+            textBefore, ctx
+          ))
           if (suggestion && typeof suggestion === 'string' && suggestion.trim()) {
             // Only show if cursor hasn't moved
             const currentFrom = editor.state.selection.from
@@ -475,7 +548,12 @@ export const EditorPanel: React.FC = () => {
       settingContentRef.current = true
       sentContent.update(documentContent)
       const pos = editor.state.selection.from
-      editor.commands.setContent(documentContent || '<p></p>')
+      const model = useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model
+      editor.commands.setContent(model ?? (documentContent || '<p></p>'))
+      const html = editor.getHTML()
+      sentContent.update(html)
+      useAppStore.getState().syncDocumentProjection(html, editor.getJSON())
+      if (useAppStore.getState().isDirty) publishEditorTransaction(editor, activeTabId)
       useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
       // Content came from outside the editor (file open, tab switch, template,
       // import) — count words now instead of showing 0 until the first keystroke
@@ -758,7 +836,7 @@ export const EditorPanel: React.FC = () => {
         const name = result.filePath.split(/[\\/]/).pop()
         if (!name) throw new Error(`Invalid file path: ${result.filePath}`)
         editor?.commands.setContent(result.content)
-        useAppStore.getState().setDocumentContent(result.content)
+        useAppStore.getState().setDocumentContent(result.content, result.model)
         useAppStore.getState().setDocumentTitle(name)
         useAppStore.getState().setCurrentFilePath(result.filePath)
         useAppStore.getState().resetSaveStatus()

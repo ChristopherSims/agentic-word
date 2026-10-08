@@ -7,6 +7,7 @@ import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
 import SpellcheckIcon from '@mui/icons-material/Spellcheck'
 import FormatListNumberedIcon from '@mui/icons-material/FormatListNumbered'
 import { useAppStore } from '../store/app-store'
+import { requestChatStream } from '../utils/chat-request'
 
 interface Command {
   id: string
@@ -72,7 +73,7 @@ export const AgentCommandBar: FC = () => {
     addChatMessage({ id: crypto.randomUUID(), role: 'user' as const, content: prompt })
     setChatLoading(true)
     try {
-      await window.wordapp?.agent.chatStream(
+      await requestChatStream(
         [{ role: 'user', content: prompt }],
         {
           documentContent,
@@ -96,7 +97,7 @@ export const AgentCommandBar: FC = () => {
     addChatMessage({ id: crypto.randomUUID(), role: 'user' as const, content: prompt })
     setChatLoading(true)
     try {
-      await window.wordapp?.agent.chatStream(
+      await requestChatStream(
         [{ role: 'user', content: prompt }],
         {
           documentContent,

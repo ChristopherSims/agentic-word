@@ -41,8 +41,11 @@ class SessionHistoryService {
   private recordings: Map<string, SessionRecording> = new Map()
   private currentRecording: SessionRecording | null = null
   private isRecording: boolean = false
-  private storageDir = app.getPath('userData')
-  private dataFilePath = path.join(this.storageDir, 'session-recordings.json')
+  // Resolved lazily: app.getPath is only valid once Electron is ready, and a
+  // path captured at module import would pin tests/shutdown to a stale root.
+  private get dataFilePath(): string {
+    return path.join(app.getPath('userData'), 'session-recordings.json')
+  }
 
   private constructor() {
     this.loadFromStorage()
@@ -56,7 +59,9 @@ class SessionHistoryService {
   }
 
   /**
-   * Start recording a session
+   * Start recording a session. A concurrent session start finalizes the
+   * in-progress recording instead of silently dropping it, so events recorded
+   * so far are not lost and the two sessions never share a buffer.
    */
   startRecording(
     sessionId: string,
@@ -64,6 +69,7 @@ class SessionHistoryService {
     documentTitle: string,
     documentId: string
   ): SessionRecording {
+    if (this.currentRecording && this.isRecording) this.stopRecording()
     this.currentRecording = {
       sessionId,
       userId,
@@ -79,28 +85,35 @@ class SessionHistoryService {
   }
 
   /**
-   * Stop recording session
+   * Stop recording session. Clears the active slot: events/snapshots recorded
+   * after this point are rejected instead of leaking into the closed
+   * recording (or the next session's).
    */
   stopRecording(): SessionRecording | null {
     if (!this.currentRecording) return null
 
-    this.currentRecording.endTime = Date.now()
-    this.recordings.set(this.currentRecording.sessionId, this.currentRecording)
+    const finished = this.currentRecording
+    finished.endTime = Date.now()
+    this.recordings.set(finished.sessionId, finished)
+    this.currentRecording = null
     this.isRecording = false
 
     this.saveToStorage()
-    return this.currentRecording
+    return finished
   }
 
   /**
-   * Add event to current recording
+   * Add event to the current recording. When `sessionId` is supplied it must
+   * match the active recording, so one session cannot append to another's.
    */
   recordEvent(
     type: 'edit' | 'comment' | 'cursor' | 'presence' | 'suggestion',
     userId: string,
-    data: Record<string, any>
+    data: Record<string, any>,
+    sessionId?: string
   ): void {
-    if (!this.currentRecording) return
+    if (!this.currentRecording || !this.isRecording) return
+    if (sessionId !== undefined && sessionId !== this.currentRecording.sessionId) return
 
     const event: SessionEvent = {
       eventId: `evt_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
@@ -115,14 +128,17 @@ class SessionHistoryService {
   }
 
   /**
-   * Create snapshot at current state
+   * Create snapshot at current state. When `sessionId` is supplied it must
+   * match the active recording.
    */
   createSnapshot(
     documentState: string,
     presenceData: Record<string, any>,
-    cursorPositions: Record<string, number>
+    cursorPositions: Record<string, number>,
+    sessionId?: string
   ): SessionSnapshot | null {
-    if (!this.currentRecording) return null
+    if (!this.currentRecording || !this.isRecording) return null
+    if (sessionId !== undefined && sessionId !== this.currentRecording.sessionId) return null
 
     const snapshot: SessionSnapshot = {
       snapshotId: `snap_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
@@ -271,23 +287,33 @@ class SessionHistoryService {
    * Delete recording
    */
   deleteRecording(sessionId: string): boolean {
+    let removedActive = false
     if (this.currentRecording?.sessionId === sessionId) {
       this.currentRecording = null
       this.isRecording = false
+      removedActive = true
     }
-    return this.recordings.delete(sessionId)
+    const removed = this.recordings.delete(sessionId)
+    if (removed || removedActive) this.saveToStorage()
+    return removed || removedActive
   }
 
   /**
-   * Delete all recordings for document
+   * Delete all recordings for document. An active recording for that document
+   * is stopped and discarded too, so it cannot be persisted later.
    */
   deleteDocumentRecordings(documentId: string): number {
+    if (this.currentRecording?.documentId === documentId) {
+      this.currentRecording = null
+      this.isRecording = false
+    }
     const toDelete = Array.from(this.recordings.keys()).filter((key) => {
       const recording = this.recordings.get(key)
       return recording?.documentId === documentId
     })
 
     toDelete.forEach((key) => this.recordings.delete(key))
+    if (toDelete.length > 0) this.saveToStorage()
     return toDelete.length
   }
 

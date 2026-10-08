@@ -6,9 +6,22 @@ import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { DocumentStore } from './document-store'
 import type { DocumentSnapshot } from '../shared/document-sidecar'
 import { VcsEngine } from './vcs-engine'
-import { createDocumentVcs } from './document-vcs'
+import { createDocumentVcs, currentDocumentVcsId } from './document-vcs'
+import { canonicalModelHTML } from './canonical-model'
+import { verifyCanonicalAssets } from './asset-verification'
 import { backupService } from './backup-service'
 import { RecoveryJournal } from './recovery-journal'
+import { vcsScope } from './vcs-scope'
+import { EditorDocumentTransport } from './editor-document-transport'
+import { LiveEditorMcpCoordinator } from './live-editor-mcp'
+import { hashDocumentContent } from '../shared/document-hash'
+import { StructuredEditorCoordinator } from './structured-editor-coordinator'
+import { capturePlanningContext } from './document-context-planner'
+import { structuredEditToolSchema } from '../shared/structured-backend-tools'
+import { readBoundedAssetFile } from './asset-verification'
+import { LocalMcpTransport } from './local-mcp-transport'
+import { currentRunScope } from './memory/run-context'
+import { inspectRecovery, repairRecovery } from './recovery-repair'
 import * as collaborationServer from './collab-server'
 import { AgentBridge } from './agent-bridge'
 import { PluginEngine, type PluginManifest } from './plugin-engine'
@@ -25,7 +38,7 @@ import { accessControlService } from './access-control-service'
 import { encryptionService } from './encryption-service'
 import { assertIdentifier, assertMemoryType, assertContent, assertScope, assertApprovalState, assertConsentPartial, assertBoolean, assertOptionalIdentifier, assertLegacyKey, assertTemplateType, assertQuarantineAction, assertRetentionPolicy, assertChatMessages } from './memory/ipc-validation'
 import { safeIdentifier } from './safe-path'
-import { validateAgentDocumentContext } from './agent-document-context'
+import { validateAgentDocumentContext, validateAgentChatContext } from './agent-document-context'
 import { resolveLedgerWorkerPath } from './memory/ledger-driver'
 import { fetchModels, fetchModelMetadata } from './model-fetchers'
 import { testConnection, validateModel } from './connection-validator'
@@ -38,10 +51,86 @@ const fileCapabilities = new FileCapabilities()
 const trustedIpcSender = (event: IpcMainEvent | IpcMainInvokeEvent): boolean => !!mainWindow &&
   event.sender.id === mainWindow.webContents.id && !!event.senderFrame && event.senderFrame === event.sender.mainFrame
 setIpcSenderValidator(trustedIpcSender)
+const editorDocumentTransport = new EditorDocumentTransport(
+  () => mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents.id : null,
+  (rendererId, request) => {
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.id !== rendererId) throw new Error('Editor renderer changed')
+    mainWindow.webContents.send('live-editor-read', request)
+  }
+)
+const liveMcpCoordinators = new Map<string, LiveEditorMcpCoordinator>()
+const externalMcpCoordinators = new Set<LiveEditorMcpCoordinator>()
+let externalMcpTransport: LocalMcpTransport | undefined
+let externalMcpStarting = false
+let externalMcpGeneration = 0
+const structuredEditor = new StructuredEditorCoordinator(
+  documentId => editorDocumentTransport.readSnapshot(documentId),
+  operation => {
+    if (!mainWindow || mainWindow.isDestroyed()) throw new Error('Editor unavailable')
+    mainWindow.webContents.send('canonical-edit-review', operation)
+  },
+  requestId => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('agent-edit-cancelled', { requestId }) }
+)
+function backendToolDocument(): string {
+  const scope = currentRunScope()
+  if (!scope || !mainWindow || mainWindow.isDestroyed() || scope.rendererId !== mainWindow.webContents.id) throw new Error('Backend tool requires an owned document run')
+  return scope.documentId
+}
+function registerStructuredBackendTools(): void {
+agentBridge.registerTool(structuredEditToolSchema(), async args => {
+  const result = await structuredEditor.apply(backendToolDocument(), args, agentBridge.ownedToolSignal())
+  return { success: result.status === 'applied', result }
+})
+agentBridge.registerTool({
+  name: 'document_planning_context',
+  description: 'Read a bounded canonical outline and table context for the current owned document.',
+  parameters: { type: 'object', properties: {} }
+}, async () => {
+  const documentId = backendToolDocument()
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  agentBridge.ownedToolSignal()
+  if (!snapshot) throw new Error('Canonical editor unavailable')
+  return { success: true, result: { ...capturePlanningContext(snapshot.model), documentId, baseModelHash: hashDocumentContent(JSON.stringify(snapshot.model)) } }
+})
+agentBridge.registerTool({
+  name: 'run_action_coverage',
+  description: 'Read actual structured editing receipts for a run in the current document.',
+  parameters: { type: 'object', properties: { runId: { type: 'string' } }, required: ['runId'] }
+}, async args => ({ success: true, result: structuredEditor.coverage(String(args.runId), backendToolDocument()) }))
+}
+function disposeLiveMcp(): void {
+  externalMcpGeneration++
+  const transport = externalMcpTransport
+  externalMcpTransport = undefined
+  void transport?.stop()
+  externalMcpCoordinators.forEach(coordinator => coordinator.dispose())
+  externalMcpCoordinators.clear()
+  structuredEditor.dispose()
+  editorDocumentTransport.dispose()
+  Array.from(liveMcpCoordinators.values()).forEach(coordinator => coordinator.dispose())
+  liveMcpCoordinators.clear()
+}
+function liveMcpForDocument(documentId: string): LiveEditorMcpCoordinator {
+  const existing = liveMcpCoordinators.get(documentId)
+  if (existing) return existing
+  if (liveMcpCoordinators.size >= 16) throw new Error('Live MCP document capacity exceeded')
+  const coordinator = new LiveEditorMcpCoordinator({
+    readSnapshot: (id, timeout) => id === documentId ? editorDocumentTransport.readSnapshot(id, timeout) : Promise.resolve(null),
+    readDocument: async (id, timeout) => id === documentId ? (await editorDocumentTransport.readSnapshot(id, timeout))?.content ?? null : null,
+    sendApply: payload => {
+      if (payload.documentId !== documentId || !mainWindow || mainWindow.isDestroyed()) throw new Error('Editor unavailable')
+      mainWindow.webContents.send('agent-tool-apply', { ...payload, source: 'live-mcp' })
+    },
+    sendCancel: requestId => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('agent-edit-cancelled', { requestId }) }
+  })
+  liveMcpCoordinators.set(documentId, coordinator)
+  return coordinator
+}
 let autoUpdateService: AutoUpdateService | null = null
 const docStore = new DocumentStore()
 const vcsEngine = createDocumentVcs(join(app.getPath('userData'), 'document-history'))
 const agentBridge = new AgentBridge(vcsEngine, docStore)
+registerStructuredBackendTools()
 agentBridge.setStoryboardFileAccess(async (rendererId, path, permission) => {
   const id = rendererId ?? mainWindow?.webContents.id
   if (id === undefined) throw new Error('No authorized document renderer')
@@ -146,7 +235,7 @@ async function confirmCloseWithUnsavedChanges(): Promise<void> {
   }
 }
 
-const recoveryJournal = new RecoveryJournal(app.getPath('userData'))
+let recoveryJournal = new RecoveryJournal(app.getPath('userData'))
 function createWindow(): void {
   recoveryJournal.pause()
   mainWindow = new BrowserWindow({
@@ -165,8 +254,12 @@ function createWindow(): void {
   })
 
   const rendererId = mainWindow.webContents.id
+  mainWindow.webContents.on('render-process-gone', () => disposeLiveMcp())
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) recoveryJournal.pause()
+    if (isMainFrame && !isInPlace) {
+      recoveryJournal.pause()
+      disposeLiveMcp()
+    }
   })
   mainWindow.webContents.once('destroyed', () => fileCapabilities.revoke(rendererId))
   mainWindow.on('ready-to-show', () => {
@@ -180,6 +273,7 @@ function createWindow(): void {
   })
 
   mainWindow.on('closed', () => {
+    disposeLiveMcp()
     stopAutoSave()
     cleanupCloudHandlers()
     if (collabServer) { collabServer.stopServer(); collabServer = null }
@@ -287,6 +381,9 @@ function buildMenu(): void {
         { role: 'reload' },
         { role: 'forceReload' },
         { role: 'toggleDevTools' },
+        { type: 'separator' },
+        { label: 'Enable External Live MCP...', click: () => mainWindow?.webContents.send('live-mcp-enable-request') },
+        { label: 'Disable External Live MCP', click: () => mainWindow?.webContents.send('live-mcp-disable-request') },
         { type: 'separator' },
         { role: 'resetZoom' },
         { role: 'zoomIn' },
@@ -426,12 +523,23 @@ function stopAutoSave(): void {
 }
 
 // IPC handlers — VCS
-ipcMain.handle('vcs-commit', wrapIpcHandler(async (_e, message: string, content: string) => {
-  return vcsEngine.commit(message, content)
+ipcMain.handle('vcs-commit', wrapIpcHandler(async (_e, message: string, content: string, model?: Record<string, unknown>) => {
+  if (model !== undefined) {
+    if (canonicalModelHTML(model) !== content) throw new Error('Canonical version snapshot does not match the editor content')
+    await verifyCanonicalAssets(model)
+  }
+  return vcsEngine.commit(message, content, model)
 }))
 
 ipcMain.handle('vcs-log', wrapIpcHandler(async () => {
-  return vcsEngine.log()
+  return vcsEngine.logMetadata()
+}))
+ipcMain.handle('vcs-commit-snapshot', wrapIpcHandler(async (_event, commitId: string) => {
+  if (typeof commitId !== 'string' || !commitId || commitId.length > 200) throw new Error('Invalid version identity')
+  return vcsEngine.getCommit(commitId)
+}))
+ipcMain.handle('vcs-quarantine-orphaned-blobs', wrapIpcHandler(async () => {
+  return vcsEngine.quarantineOrphanedBlobs()
 }))
 ipcMain.handle('vcs-history-snapshot', wrapIpcHandler(async (_event, view, content) => {
   return vcsEngine.historySnapshot(view, content)
@@ -445,8 +553,8 @@ ipcMain.handle('vcs-branch-create', wrapIpcHandler(async (_e, name: string) => {
   return vcsEngine.createBranch(name)
 }))
 
-ipcMain.handle('vcs-branch-switch', wrapIpcHandler(async (_e, name: string) => {
-  return vcsEngine.switchBranch(name)
+ipcMain.handle('vcs-branch-switch', wrapIpcHandler(async (_e, name: string, expectedHead?: string) => {
+  return vcsEngine.switchBranch(name, expectedHead)
 }))
 
 ipcMain.handle('vcs-branch-list', wrapIpcHandler(async () => {
@@ -461,6 +569,36 @@ ipcMain.handle('vcs-revert', wrapIpcHandler(async (_e, commitId: string) => {
   return vcsEngine.revert(commitId)
 }))
 
+function applicationDocumentScope(): string {
+  const documentId = currentDocumentVcsId()
+  if (!vcsScope.getStore() || vcsScope.getStore() !== documentId) throw new Error('Version application requires explicit document scope')
+  return documentId
+}
+ipcMain.handle('vcs-prepare-application', wrapIpcHandler(async (_event, input: Omit<import('../shared/vcs-application').VcsApplicationPrepare, 'documentId'>) => {
+  if (!input || typeof input !== 'object') throw new Error('Invalid version application')
+  const documentId = applicationDocumentScope()
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  if (!snapshot || hashDocumentContent(snapshot.content) !== input.baseContentHash) throw new Error('Version application no longer matches the editor')
+  return vcsEngine.prepareApplication({ ...input, documentId })
+}))
+ipcMain.handle('vcs-acknowledge-application', wrapIpcHandler(async (_event, id: string, afterHash: string) => {
+  const snapshot = await editorDocumentTransport.readSnapshot(applicationDocumentScope())
+  if (!snapshot || hashDocumentContent(snapshot.content) !== afterHash) throw new Error('Version application receipt does not match the editor')
+  return vcsEngine.acknowledgeApplication(id, afterHash)
+}))
+ipcMain.handle('vcs-abort-application', wrapIpcHandler(async (_event, id: string, reason?: string) => {
+  applicationDocumentScope()
+  return vcsEngine.abortApplication(id, reason)
+}))
+ipcMain.handle('vcs-application-snapshot', wrapIpcHandler(async () => {
+  applicationDocumentScope()
+  return vcsEngine.applicationSnapshot()
+}))
+ipcMain.handle('vcs-reload-applications', wrapIpcHandler(async () => {
+  applicationDocumentScope()
+  return vcsEngine.reloadApplications()
+}))
+
 ipcMain.handle('vcs-current-branch', wrapIpcHandler(async () => {
   return vcsEngine.currentBranch()
 }))
@@ -469,8 +607,9 @@ ipcMain.handle('vcs-merge', wrapIpcHandler(async (_e, sourceBranch: string, cont
   return vcsEngine.merge(sourceBranch, content, message)
 }))
 
-ipcMain.handle('vcs-cherry-pick', wrapIpcHandler(async (_e, commitId: string) => {
-  return vcsEngine.cherryPick(commitId)
+ipcMain.handle('vcs-cherry-pick', wrapIpcHandler(async (_e, commitId: string, workingContent?: string) => {
+  if (workingContent !== undefined && (typeof workingContent !== 'string' || workingContent.length > 2 * 1024 * 1024)) throw new Error('Invalid cherry-pick snapshot')
+  return vcsEngine.cherryPick(commitId, workingContent)
 }))
 
 ipcMain.handle('vcs-tag-create', wrapIpcHandler(async (_e, name: string, commitId?: string) => {
@@ -488,8 +627,13 @@ ipcMain.handle('vcs-tag-list', wrapIpcHandler(async () => {
 ipcMain.handle('vcs-graph-lanes', wrapIpcHandler(async () => {
   return vcsEngine.graphWithLanes()
 }))
-ipcMain.handle('vcs-stash-push', wrapIpcHandler(async (_e, message?: string) => {
-  return vcsEngine.stashPush(message)
+ipcMain.handle('vcs-stash-push', wrapIpcHandler(async (_e, message?: string, content?: string, model?: Record<string, unknown>) => {
+  if (content !== undefined && (typeof content !== 'string' || content.length > 2 * 1024 * 1024)) throw new Error('Invalid stash content')
+  if (model !== undefined) {
+    if (canonicalModelHTML(model) !== content) throw new Error('Canonical stash does not match the editor content')
+    await verifyCanonicalAssets(model)
+  }
+  return vcsEngine.stashPush(message, content, model)
 }))
 ipcMain.handle('vcs-stash-pop', wrapIpcHandler(async () => {
   return vcsEngine.stashPop()
@@ -522,8 +666,9 @@ ipcMain.handle('vcs-export-patch-file', wrapIpcHandler(async (_e, filePath: stri
   filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   return vcsEngine.exportPatchFile(filePath, fromId, toId)
 }))
-ipcMain.handle('vcs-import-patch', wrapIpcHandler(async (_e, patchContent: string) => {
-  return vcsEngine.importPatch(patchContent)
+ipcMain.handle('vcs-import-patch', wrapIpcHandler(async (_e, patchContent: string, baseContent?: string) => {
+  if (typeof patchContent !== 'string' || (baseContent !== undefined && typeof baseContent !== 'string')) throw new Error('Invalid patch request')
+  return vcsEngine.importPatch(patchContent, baseContent)
 }))
 ipcMain.handle('vcs-get-hooks', wrapIpcHandler(async () => {
   return vcsEngine.getHooks()
@@ -599,10 +744,11 @@ ipcMain.handle('plugin-builtin-code', wrapIpcHandler(async (_e, name: string) =>
 }))
 
 ipcMain.handle('agent-chat-stream', wrapIpcHandler(async (e, messages: Array<{ role: string; content: string }>, context?: { documentContent?: string; currentBranch?: string; selection?: string; storyboardContent?: string; currentFilePath?: string; documentId?: string; cursorContext?: string; sessionId?: string; protectedDocument?: boolean; streamToDocument?: boolean; skill?: string }) => {
-  if (context?.currentFilePath) context.currentFilePath = await fileCapabilities.assert(e.sender.id, context.currentFilePath, 'read')
-  // Fire-and-forget: results come back via IPC events
-  agentBridge.handleChatStream(assertChatMessages(messages), context, e.sender.id)
-  return { started: true }
+  const captured = validateAgentChatContext(context)
+  void agentBridge.handleScopedChatStream(assertChatMessages(messages), captured, e.sender.id, async () => {
+    if (captured.currentFilePath) await fileCapabilities.assert(e.sender.id, captured.currentFilePath, 'read')
+  })
+  return { started: true, requestId: captured.requestId }
 }))
 
 ipcMain.handle('agent-abort', wrapIpcHandler(async (e) => {
@@ -616,8 +762,12 @@ ipcMain.handle('agent-execute-tool', wrapIpcHandler(async (_e, toolName: string,
   return agentBridge.executeScopedTool(assertIdentifier(toolName, 'toolName'), args, captured, _e.sender.id)
 }))
 
-ipcMain.handle('agent-confirm-tool', wrapIpcHandler(async (e, approved: boolean) => {
-  return agentBridge.resolveToolApproval(assertBoolean(approved, 'approved'), e.sender.id)
+ipcMain.handle('agent-confirm-tool', wrapIpcHandler(async (e, approved: boolean, identity) => {
+  return agentBridge.resolveToolApproval(assertBoolean(approved, 'approved'), e.sender.id, {
+    runId: assertIdentifier(identity?.runId, 'runId'),
+    approvalId: assertIdentifier(identity?.approvalId, 'approvalId'),
+    documentId: assertIdentifier(identity?.documentId, 'documentId')
+  })
 }))
 
 ipcMain.handle('agent-set-permissions', wrapIpcHandler(async (_e, permissions: Partial<AgentPermissions>) => {
@@ -699,37 +849,69 @@ ipcMain.handle('agent-scratchpad-set', wrapIpcHandler(async (_e, content: string
 }))
 
 // v0.4.7: AI Writing Assistant handlers
-ipcMain.handle('ai-generate-outline', wrapIpcHandler(async (_e, topic: string, depth: number = 2) => {
+function scopedCompletion(handler: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => Promise<any>, fullSnapshot = false) {
+  return async (event: Electron.IpcMainInvokeEvent, ...args: any[]) => {
+    const context = validateAgentDocumentContext(args.pop())
+    if (!context.requestId) throw new Error('Completion request identity is required')
+    if (fullSnapshot && args[0] !== context.documentContent) throw new Error('Completion snapshot does not match its document context')
+    if (JSON.stringify(args).length > 2 * 1024 * 1024) throw new Error('Completion arguments exceed limits')
+    const captured = structuredClone(args)
+    return agentBridge.executeScopedCompletion(context, event.sender.id, async () => {
+      if (context.currentFilePath) await fileCapabilities.assert(event.sender.id, context.currentFilePath, 'read')
+      return handler(event, ...captured)
+    })
+  }
+}
+function assertCompletionCount(value: number, maximum: number): void {
+  if (!Number.isInteger(value) || value < 1 || value > maximum) throw new Error('Invalid completion count')
+}
+function assertCompletionChoice(value: string, choices: readonly string[]): void {
+  if (!choices.includes(value)) throw new Error('Invalid completion option')
+}
+ipcMain.handle('agent-cancel-completion', wrapIpcHandler(async (event, requestId: string) =>
+  agentBridge.cancelCompletion(assertIdentifier(requestId, 'requestId'), event.sender.id)))
+ipcMain.handle('ai-generate-outline', wrapIpcHandler(scopedCompletion(async (_e, topic: string, depth: number = 2) => {
+  assertContent(topic)
+  assertCompletionCount(depth, 3)
   return agentBridge.generateOutline(topic, depth)
-}))
-
-ipcMain.handle('ai-generate-titles', wrapIpcHandler(async (_e, topic: string, count: number = 5) => {
+})))
+ipcMain.handle('ai-generate-titles', wrapIpcHandler(scopedCompletion(async (_e, topic: string, count: number = 5) => {
+  assertContent(topic)
+  assertCompletionCount(count, 20)
   return agentBridge.generateTitles(topic, count)
-}))
-
-ipcMain.handle('ai-generate-introduction', wrapIpcHandler(async (_e, topic: string, style: 'brief' | 'medium' | 'detailed' = 'medium') => {
+})))
+ipcMain.handle('ai-generate-introduction', wrapIpcHandler(scopedCompletion(async (_e, topic: string, style: 'brief' | 'medium' | 'detailed' = 'medium') => {
+  assertContent(topic)
+  assertCompletionChoice(style, ['brief', 'medium', 'detailed'])
   return agentBridge.generateIntroduction(topic, style)
-}))
-
-ipcMain.handle('ai-generate-conclusion', wrapIpcHandler(async (_e, docType: string, mainPoints: string[], style: 'brief' | 'medium' | 'detailed' = 'medium') => {
+})))
+ipcMain.handle('ai-generate-conclusion', wrapIpcHandler(scopedCompletion(async (_e, docType: string, mainPoints: string[], style: 'brief' | 'medium' | 'detailed' = 'medium') => {
+  assertContent(docType)
+  if (!Array.isArray(mainPoints) || mainPoints.length > 100) throw new Error('Invalid conclusion points')
+  mainPoints.forEach(point => assertContent(point))
+  assertCompletionChoice(style, ['brief', 'medium', 'detailed'])
   return agentBridge.generateConclusion(docType, mainPoints, style)
-}))
-
-ipcMain.handle('ai-adjust-tone', wrapIpcHandler(async (_e, text: string, targetTone: 'formal' | 'casual' | 'professional') => {
+})))
+ipcMain.handle('ai-adjust-tone', wrapIpcHandler(scopedCompletion(async (_e, text: string, targetTone: 'formal' | 'casual' | 'professional') => {
+  assertContent(text)
+  assertCompletionChoice(targetTone, ['formal', 'casual', 'professional'])
   return agentBridge.adjustTone(text, targetTone)
-}))
-
-ipcMain.handle('ai-paraphrase', wrapIpcHandler(async (_e, text: string, count: number = 3) => {
+})))
+ipcMain.handle('ai-paraphrase', wrapIpcHandler(scopedCompletion(async (_e, text: string, count: number = 3) => {
+  assertContent(text)
+  assertCompletionCount(count, 20)
   return agentBridge.paraphraseSuggestions(text, count)
-}))
-
-ipcMain.handle('ai-adjust-complexity', wrapIpcHandler(async (_e, text: string, level: 'simple' | 'moderate' | 'advanced') => {
+})))
+ipcMain.handle('ai-adjust-complexity', wrapIpcHandler(scopedCompletion(async (_e, text: string, level: 'simple' | 'moderate' | 'advanced') => {
+  assertContent(text)
+  assertCompletionChoice(level, ['simple', 'moderate', 'advanced'])
   return agentBridge.adjustComplexity(text, level)
-}))
-
-ipcMain.handle('ai-translate', wrapIpcHandler(async (_e, text: string, targetLanguage: string) => {
+})))
+ipcMain.handle('ai-translate', wrapIpcHandler(scopedCompletion(async (_e, text: string, targetLanguage: string) => {
+  assertContent(text)
+  if (typeof targetLanguage !== 'string' || !targetLanguage.trim() || targetLanguage.length > 100) throw new Error('Invalid target language')
   return agentBridge.translateText(text, targetLanguage)
-}))
+})))
 
 // Export operations
 ipcMain.handle('export-pdf', wrapIpcHandler(async (_e, filePath: string) => {
@@ -856,7 +1038,15 @@ ipcMain.handle('docx-import', wrapIpcHandler(async (_e, filePath: string) => {
 
 ipcMain.handle('docx-save', wrapIpcHandler(async (_e, filePath: string, content: string, snapshot?: DocumentSnapshot) => {
   filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
-  await docStore.saveFile(filePath, content, snapshot)
+  if (snapshot?.sourceFilePath) snapshot.sourceFilePath = await fileCapabilities.assert(_e.sender.id, snapshot.sourceFilePath, 'read')
+  await docStore.saveFile(filePath, content, snapshot, {
+    readSelectedFile: async (path, limit) => {
+      const selected = await fileCapabilities.assert(_e.sender.id, path, 'read')
+      const bytes = await readBoundedAssetFile(selected, limit)
+      await fileCapabilities.assert(_e.sender.id, path, 'read')
+      return bytes
+    }
+  })
   await addRecentFile(filePath)
   pluginEngine.emitHook('onDocumentSave', { filePath, content })
   return { success: true }
@@ -1077,30 +1267,46 @@ ipcMain.handle('vcs-prune-commits', wrapIpcHandler(async (_e, maxCommits: number
   return { pruned: 0 }
 }))
 
-ipcMain.handle('agent-suggest', wrapIpcHandler(async (_e, documentContent: string) => {
+ipcMain.handle('agent-suggest', wrapIpcHandler(scopedCompletion(async (_e, documentContent: string) => {
   return agentBridge.suggestImprovements(documentContent)
-}))
+}, true)))
 
+function sessionDocumentScope(sessionId?: string): string {
+  const documentId = vcsScope.getStore()
+  if (!documentId || (sessionId && !agentBridge.listSessions(documentId).some(session => session.id === sessionId))) {
+    throw new Error('Agent session document scope mismatch')
+  }
+  return documentId
+}
 ipcMain.handle('agent-session-get-or-create', wrapIpcHandler(async (_e, documentId: string, agentName: string, systemPrompt?: string) => {
+  if (sessionDocumentScope() !== documentId || typeof agentName !== 'string' || !agentName || agentName.length > 128 ||
+      (systemPrompt !== undefined && (typeof systemPrompt !== 'string' || systemPrompt.length > 65536))) throw new Error('Invalid scoped agent session')
   return agentBridge.getOrCreateSession(documentId, agentName, systemPrompt)
 }))
 ipcMain.handle('agent-session-add-message', wrapIpcHandler(async (_e, sessionId: string, role: string, content: string) => {
+  sessionDocumentScope(sessionId)
+  if (!['user', 'assistant'].includes(role) || typeof content !== 'string' || content.length > 2 * 1024 * 1024) throw new Error('Invalid session message')
   agentBridge.addSessionMessage(sessionId, role, content)
   return { success: true }
 }))
 ipcMain.handle('agent-session-messages', wrapIpcHandler(async (_e, sessionId: string) => {
+  sessionDocumentScope(sessionId)
   return agentBridge.getSessionMessages(sessionId)
 }))
 ipcMain.handle('agent-session-clear', wrapIpcHandler(async (_e, sessionId: string) => {
+  sessionDocumentScope(sessionId)
   agentBridge.clearSession(sessionId)
   return { success: true }
 }))
 ipcMain.handle('agent-session-delete', wrapIpcHandler(async (_e, sessionId: string) => {
+  sessionDocumentScope(sessionId)
   agentBridge.deleteSession(sessionId)
   return { success: true }
 }))
 ipcMain.handle('agent-session-list', wrapIpcHandler(async (_e, documentId?: string) => {
-  return agentBridge.listSessions(documentId)
+  const scope = sessionDocumentScope()
+  if (documentId !== undefined && documentId !== scope) throw new Error('Agent session document scope mismatch')
+  return agentBridge.listSessions(scope)
 }))
 
 ipcMain.handle('agent-profiles', wrapIpcHandler(async () => {
@@ -1134,6 +1340,7 @@ ipcMain.handle('agent-memory-forget', wrapIpcHandler(async (_e, id: string) => {
 // Collaboration access revoked (§14 fixture): nothing about the document is
 // recalled afterwards.
 ipcMain.handle('agent-memory-revoke-access', wrapIpcHandler(async (_e, documentId: string) => {
+  disposeLiveMcp()
   return agentBridge.revokeDocumentMemoryAccess(assertIdentifier(documentId, 'documentId'))
 }))
 // Opt back in (§11): clear anti-re-learning suppressions.
@@ -1278,20 +1485,26 @@ ipcMain.handle('agent-task-graph-cancel', wrapIpcHandler(async (_e, graphId: str
   return { success: agentBridge.cancelTaskGraph(assertIdentifier(graphId, 'graphId'), _e.sender.id) }
 }))
 
-ipcMain.handle('agent-inline-suggest', wrapIpcHandler(async (_e, documentContent: string, cursorPosition: number, contextBefore: string) => {
+ipcMain.handle('agent-inline-suggest', wrapIpcHandler(scopedCompletion(async (_e, documentContent: string, cursorPosition: number, contextBefore: string) => {
+  assertContent(contextBefore)
+  if (!Number.isInteger(cursorPosition) || cursorPosition < 0 || cursorPosition > 16 * 1024 * 1024) throw new Error('Invalid cursor position')
   return agentBridge.getInlineSuggestion(documentContent, cursorPosition, contextBefore)
-}))
-ipcMain.handle('agent-rewrite-selection', wrapIpcHandler(async (_e, instruction: string, selection: string) => {
+}, true)))
+ipcMain.handle('agent-rewrite-selection', wrapIpcHandler(scopedCompletion(async (_e, instruction: string, selection: string) => {
   if (typeof instruction !== 'string' || !instruction.trim() || instruction.length > 4000) throw new Error('Invalid rewrite instruction')
   assertContent(selection)
   if (!selection || selection.length > 500000) throw new Error('Invalid rewrite selection')
   return agentBridge.rewriteSelection(instruction, selection)
-}))
-ipcMain.handle('agent-proactive-suggest', wrapIpcHandler(async (_e, text: string) => agentBridge.getProactiveSuggestion(text)))
-
-ipcMain.handle('agent-summarize', wrapIpcHandler(async (_e, documentContent: string, style: string, maxLength: number) => {
+})))
+ipcMain.handle('agent-proactive-suggest', wrapIpcHandler(scopedCompletion(async (_e, text: string) => {
+  assertContent(text)
+  return agentBridge.getProactiveSuggestion(text)
+})))
+ipcMain.handle('agent-summarize', wrapIpcHandler(scopedCompletion(async (_e, documentContent: string, style: string, maxLength: number) => {
+  assertCompletionChoice(style, ['executive', 'abstract', 'tldr', 'bullets'])
+  assertCompletionCount(maxLength, 10000)
   return agentBridge.handleSummarize(documentContent, style, maxLength)
-}))
+}, true)))
 
 // v0.5.3: Streaming insertion handlers
 ipcMain.handle('agent-stream-insert-start', wrapIpcHandler(async (_e, position: 'end' | 'start' | 'cursor') => {
@@ -1372,8 +1585,103 @@ ipcMain.on('agent-doc-content-response', (_e, payload: { id: string; content: st
 })
 ipcMain.on('agent-edit-receipt', (event, payload) => {
   if (!trustedIpcSender(event)) return
-  if (payload && typeof payload.id === 'string') agentBridge.resolveEditReceipt(payload.id, payload.receipt)
+  if (payload && typeof payload.id === 'string') {
+    agentBridge.resolveEditReceipt(payload.id, payload.receipt)
+    structuredEditor.resolve(payload.id, payload.receipt)
+    Array.from(liveMcpCoordinators.values()).forEach(coordinator => coordinator.resolveReceipt(payload.id, payload.receipt))
+    externalMcpCoordinators.forEach(coordinator => coordinator.resolveReceipt(payload.id, payload.receipt))
+  }
 })
+ipcMain.on('live-editor-read-response', (event, payload) => {
+  if (trustedIpcSender(event)) editorDocumentTransport.resolve(event.sender.id, payload)
+})
+ipcMain.handle('mcp-live-message', wrapIpcHandler(async (_event, message: string) => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('Live MCP requires explicit document scope')
+  if (typeof message !== 'string' || message.length > 2 * 1024 * 1024) throw new Error('Invalid live MCP request')
+  return liveMcpForDocument(documentId).handleMessage(message)
+}))
+ipcMain.handle('mcp-live-start', wrapIpcHandler(async (event, authorize: boolean) => {
+  const documentId = vcsScope.getStore()
+  if (authorize !== true || !documentId || !mainWindow || externalMcpStarting || externalMcpTransport) throw new Error('Live MCP requires explicit authorization and an available document transport')
+  const window = mainWindow, rendererId = event.sender.id, generation = ++externalMcpGeneration
+  externalMcpStarting = true
+  let transport: LocalMcpTransport | undefined
+  try {
+    if (!await editorDocumentTransport.readSnapshot(documentId)) throw new Error('Live MCP cannot expose a protected or unavailable document')
+    const answer = await dialog.showMessageBox(window, {
+      type: 'warning', buttons: ['Cancel', 'Enable local MCP'], defaultId: 0, cancelId: 0,
+      message: 'Allow external local MCP clients to access this document?',
+      detail: 'Clients holding the private connection file can read this document. Edits still require the existing editor review. No TCP listener is opened. Access ends when disabled or this renderer reloads/closes.'
+    })
+    if (answer.response !== 1) return { enabled: false }
+    if (generation !== externalMcpGeneration || mainWindow !== window || window.isDestroyed() ||
+        !await editorDocumentTransport.readSnapshot(documentId)) throw new Error('Live MCP document changed during authorization')
+    transport = new LocalMcpTransport(() => {
+      const coordinator = new LiveEditorMcpCoordinator({
+        readSnapshot: (id, timeout) => id === documentId && mainWindow === window && !window.isDestroyed() &&
+          generation === externalMcpGeneration ? editorDocumentTransport.readSnapshot(id, timeout) : Promise.resolve(null),
+        readDocument: async (id, timeout) => id === documentId && mainWindow === window && !window.isDestroyed() &&
+          generation === externalMcpGeneration ? (await editorDocumentTransport.readSnapshot(id, timeout))?.content ?? null : null,
+        sendApply: payload => {
+          if (payload.documentId !== documentId || mainWindow !== window || window.isDestroyed() ||
+              generation !== externalMcpGeneration || window.webContents.id !== rendererId) throw new Error('Live MCP owner changed')
+          window.webContents.send('agent-tool-apply', { ...payload, source: 'live-mcp' })
+        },
+        sendCancel: requestId => { if (!window.isDestroyed()) window.webContents.send('agent-edit-cancelled', { requestId }) }
+      })
+      externalMcpCoordinators.add(coordinator)
+      return {
+        handleMessage: async line => {
+          const response = await coordinator.handleMessage(line)
+          if (response && JSON.parse(line).method === 'initialize') {
+            const value = JSON.parse(response)
+            if (value.result) value.result.instructions = `Attach to the authorized documentId ${JSON.stringify(documentId)}. Mutations require editor review.`
+            return JSON.stringify(value)
+          }
+          return response
+        },
+        cancelMessage: line => {
+          const request = JSON.parse(line)
+          if (typeof request.params?.arguments?.sessionId === 'string') coordinator.cancelSession(request.params.arguments.sessionId, 'External client cancelled request')
+        },
+        dispose: () => { coordinator.dispose(); externalMcpCoordinators.delete(coordinator) }
+      }
+    })
+    const result = await transport.start(join(app.getPath('userData'), 'live-mcp'), documentId)
+    if (generation !== externalMcpGeneration || mainWindow !== window || window.isDestroyed()) throw new Error('Live MCP owner changed')
+    externalMcpTransport = transport
+    void dialog.showMessageBox(window, {
+      type: 'info', buttons: ['OK'], message: 'External live MCP is enabled for this document',
+      detail: `Private connection file:\n${result.connectionFile}\n\nClient command:\nnode "${join(__dirname, 'mcp-server.js')}" --mode live --connection "${result.connectionFile}"\n\nKeep this file private. Disable access from View > Disable External Live MCP.`
+    }).catch(() => {})
+    return { enabled: true, ...result }
+  } catch (error) { await transport?.stop(); throw error }
+  finally { externalMcpStarting = false }
+}))
+ipcMain.handle('mcp-live-stop', wrapIpcHandler(async () => {
+  externalMcpGeneration++
+  const transport = externalMcpTransport
+  externalMcpTransport = undefined
+  await transport?.stop()
+  return { enabled: false }
+}))
+ipcMain.handle('backend-structured-edit', wrapIpcHandler(async (_event, request: unknown) => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('Structured editing requires explicit document scope')
+  return structuredEditor.apply(documentId, request)
+}))
+ipcMain.handle('backend-plan-context', wrapIpcHandler(async () => {
+  const documentId = vcsScope.getStore()
+  const snapshot = documentId ? await editorDocumentTransport.readSnapshot(documentId) : null
+  if (!snapshot) throw new Error('Canonical planning context unavailable')
+  return { ...capturePlanningContext(snapshot.model), documentId, baseModelHash: hashDocumentContent(JSON.stringify(snapshot.model)) }
+}))
+ipcMain.handle('backend-action-coverage', wrapIpcHandler(async (_event, runId: string) => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('Action coverage requires document scope')
+  return structuredEditor.coverage(runId, documentId)
+}))
 ipcMain.on('backup-document-snapshots', (event, documents) => {
   if (!trustedIpcSender(event) || !Array.isArray(documents) || documents.length > 50) return
   let chars = 0
@@ -1395,6 +1703,32 @@ ipcMain.handle('recovery-load', wrapIpcHandler(async () => {
 ipcMain.handle('recovery-acknowledge', wrapIpcHandler(async (_event, sequence: number) => {
   recoveryJournal.acknowledge(sequence)
   return { success: true }
+}))
+ipcMain.handle('recovery-record-edit', wrapIpcHandler(async (_event, edit: import('../shared/document-recovery').RecoveryEdit) => {
+  if (!edit || vcsScope.getStore() !== edit.documentId) throw new Error('Recovery document scope mismatch')
+  const sequence = await recoveryJournal.recordEdit(edit)
+  return { success: true, sequence, id: edit.id }
+}))
+ipcMain.handle('recovery-diagnose', wrapIpcHandler(async () => {
+  await recoveryJournal.flush()
+  return inspectRecovery(app.getPath('userData'))
+}))
+ipcMain.handle('recovery-repair', wrapIpcHandler(async (_event, action: import('../shared/document-recovery').RecoveryRepairAction) => {
+  if (!action || action.authorize !== true) throw new Error('Recovery repair requires explicit authorization')
+  if (hasUnsavedChanges) throw new Error('Save current work before repairing recovery files')
+  const directory = app.getPath('userData')
+  if (action.kind === 'quarantine-all' && inspectRecovery(directory).lock) throw new Error('Remove a verified dead writer lock before quarantining recovery')
+  const confirmation = await dialog.showMessageBox(mainWindow!, {
+    type: 'warning', buttons: ['Cancel', 'Repair recovery files'], defaultId: 0, cancelId: 0,
+    message: 'Repair recovery storage?',
+    detail: 'Original bytes will be preserved in recovery quarantine. Recovery storage will be paused until you reload the document recovery state.'
+  })
+  if (confirmation.response !== 1) return { action: action.kind, applied: false, reason: 'Repair cancelled' }
+  recoveryJournal.pause()
+  await recoveryJournal.flush()
+  const result = await repairRecovery(directory, action)
+  if (result.applied) recoveryJournal = new RecoveryJournal(directory)
+  return result
 }))
 
 ipcMain.handle('doc-stats', wrapIpcHandler(async (_e, htmlContent: string) => {
@@ -1947,6 +2281,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
+  disposeLiveMcp()
   stopAutoSave()
   autoUpdateService?.destroy()
   agentBridge.stopMnesis()

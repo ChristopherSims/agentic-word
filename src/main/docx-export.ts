@@ -31,6 +31,7 @@ export async function exportDocx(html: string): Promise<Buffer> {
     if (node.type === 'text') return node.data ? [new TextRun({ ...inherited, text: node.data })] : []
     if (!('attribs' in node)) return []
     const attrs = node.attribs
+    if (attrs['data-word-block'] !== undefined || attrs['data-word-preserved'] !== undefined) throw new Error('Source-bound Word content requires its original package')
     const name = node.name.toLowerCase()
     if (node.attribs['data-revision-history']) throw new Error('Durable revision history requires HTML; DOCX revision export is not supported')
     if (['script', 'style', 'iframe', 'object', 'embed'].includes(name)) throw new Error('Unsafe content cannot be exported')
@@ -82,6 +83,7 @@ export async function exportDocx(html: string): Promise<Buffer> {
   const paragraphs = (nodes: HtmlNode[], list?: { reference: string; level: number }): Block[] => nodes.flatMap((node): Block[] => {
     if (node.type === 'text') return node.data.trim() ? [new Paragraph({ children: inline([node]) })] : []
     if (!('attribs' in node)) return []
+    if (node.attribs['data-word-block'] !== undefined || node.attribs['data-word-preserved'] !== undefined) throw new Error('Source-bound Word content requires its original package')
     const name = node.name.toLowerCase()
     if (node.attribs['data-revision-history']) throw new Error('Durable revision history requires HTML; DOCX revision export is not supported')
     if (['script', 'style', 'iframe', 'object', 'embed'].includes(name)) throw new Error('Unsafe content cannot be exported')

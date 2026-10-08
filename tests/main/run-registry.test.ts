@@ -7,6 +7,45 @@ import { describe, expect, it } from 'vitest'
 import { RunRegistry } from '../../src/main/memory/run-registry'
 
 describe('run registry (§B)', () => {
+  it('resolves only the exact approval even when one renderer owns overlapping runs', () => {
+    const registry = new RunRegistry()
+    const a = registry.begin({ documentId: 'doc-a', rendererId: 1 })
+    const b = registry.begin({ documentId: 'doc-b', rendererId: 1 })
+    const resolved: string[] = []
+    const aid = registry.setPendingApproval(a.runId, { resolve: (ok) => resolved.push(`a:${ok}`), toolName: 'write', args: {} })!
+    const bid = registry.setPendingApproval(b.runId, { resolve: (ok) => resolved.push(`b:${ok}`), toolName: 'write', args: {} })!
+    const identity = { runId: a.runId, approvalId: aid, documentId: 'doc-a' }
+    expect(registry.resolveApprovalRequestFor(2, true, identity)).toBe(false)
+    expect(registry.resolveApprovalRequestFor(1, true, { ...identity, approvalId: bid })).toBe(false)
+    expect(registry.resolveApprovalRequestFor(1, true, { ...identity, documentId: 'doc-b' })).toBe(false)
+    expect(registry.resolveApprovalRequestFor(1, true, identity)).toBe(true)
+    expect(resolved).toEqual(['a:true'])
+    expect(registry.resolveApprovalRequestFor(1, true, identity)).toBe(false)
+    expect(registry.resolveApprovalRequestFor(1, false, { runId: b.runId, approvalId: bid, documentId: 'doc-b' })).toBe(true)
+  })
+  it('denies replaced or cleared approval identities without approving the newer request', () => {
+    const registry = new RunRegistry()
+    const run = registry.begin({ documentId: 'doc', rendererId: 1 })
+    const resolved: boolean[] = []
+    const first = registry.setPendingApproval(run.runId, { resolve: (ok) => resolved.push(ok), toolName: 'write', args: {} })!
+    const next = registry.setPendingApproval(run.runId, { resolve: (ok) => resolved.push(ok), toolName: 'write', args: {} })!
+    expect(resolved).toEqual([false])
+    expect(registry.resolveApprovalRequestFor(1, true, { runId: run.runId, approvalId: first, documentId: 'doc' })).toBe(false)
+    registry.clearPendingApproval(run.runId, first)
+    expect(registry.get(run.runId)?.pendingApproval?.approvalId).toBe(next)
+    registry.clearPendingApproval(run.runId, next)
+    expect(registry.resolveApprovalRequestFor(1, true, { runId: run.runId, approvalId: next, documentId: 'doc' })).toBe(false)
+  })
+  it('rejects approvals for aborted runs and refuses new approval waits on them', () => {
+    const registry = new RunRegistry()
+    const run = registry.begin({ documentId: 'doc', rendererId: 1 })
+    const id = registry.setPendingApproval(run.runId, { resolve: () => {}, toolName: 'write', args: {} })!
+    registry.abort(run.runId)
+    expect(registry.resolveApprovalRequestFor(1, true, { runId: run.runId, approvalId: id, documentId: 'doc' })).toBe(false)
+    let denied = false
+    expect(registry.setPendingApproval(run.runId, { resolve: (ok) => { denied = !ok }, toolName: 'write', args: {} })).toBeNull()
+    expect(denied).toBe(true)
+  })
   it('gives each run an independent abort signal', () => {
     const registry = new RunRegistry()
     const a = registry.begin({ documentId: 'doc-a', sessionId: 'doc-a:Writer' })

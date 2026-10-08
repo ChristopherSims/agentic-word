@@ -7,6 +7,7 @@ import * as fs from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { AgentBridge } from '../../src/main/agent-bridge'
+import { SessionHistoryService } from '../../src/main/session-history'
 import type { VcsEngine } from '../../src/main/vcs-engine'
 import type { DocumentStore } from '../../src/main/document-store'
 
@@ -81,5 +82,45 @@ describe('session retention (§B/R1)', () => {
 
     expect(readPersisted()).toContain('DURABLE_Y')
     expect(readPersisted()).not.toContain('EPHEMERAL_X')
+  })
+})
+
+describe('session recording isolation (session-history)', () => {
+  it('finalizes the previous recording when a new session starts', () => {
+    SessionHistoryService.getInstance().clearAllRecordings()
+    const history = SessionHistoryService.getInstance()
+    history.startRecording('session-1', 'user', 'Doc One', 'doc-1')
+    history.recordEvent('edit', 'user', { text: 'first' }, 'session-1')
+    history.startRecording('session-2', 'user', 'Doc Two', 'doc-2')
+    // The first recording was finalized and retained, not dropped.
+    expect(history.getRecording('session-1')?.events).toHaveLength(1)
+    expect(history.getCurrentRecording()?.sessionId).toBe('session-2')
+    history.clearAllRecordings()
+  })
+
+  it('rejects events for another session and after stop', () => {
+    const history = SessionHistoryService.getInstance()
+    history.clearAllRecordings()
+    history.startRecording('session-a', 'user', 'Doc', 'doc-a')
+    history.recordEvent('edit', 'user', { text: 'foreign' }, 'session-b')
+    expect(history.getCurrentRecording()?.events).toHaveLength(0)
+    history.recordEvent('edit', 'user', { text: 'owned' }, 'session-a')
+    history.stopRecording()
+    // A stopped recording no longer accepts events (no leak into closed/next).
+    history.recordEvent('edit', 'user', { text: 'late' })
+    expect(history.getRecording('session-a')?.events.map((e) => e.data.text)).toEqual(['owned'])
+    expect(history.getCurrentRecording()).toBeNull()
+    history.clearAllRecordings()
+  })
+
+  it('deleting a document stops and discards its active recording', () => {
+    const history = SessionHistoryService.getInstance()
+    history.clearAllRecordings()
+    history.startRecording('session-del', 'user', 'Doc', 'doc-del')
+    history.recordEvent('edit', 'user', { text: 'x' }, 'session-del')
+    history.deleteDocumentRecordings('doc-del')
+    expect(history.isCurrentlyRecording()).toBe(false)
+    expect(history.getRecording('session-del')).toBeNull()
+    history.clearAllRecordings()
   })
 })

@@ -24,7 +24,7 @@ import type {
 } from '../types'
 import { SidePanel } from './shared/SidePanel'
 import { formatTime, validateInput, throwIfIpcError } from '../utils'
-import { captureVcsDocument, assertVcsDocument, applyVcsContent, applyVcsHistorySnapshot } from '../utils/vcs-document-scope'
+import { captureVcsDocument, assertVcsDocument, applyVcsHistorySnapshot, coordinateVcsContent } from '../utils/vcs-document-scope'
 
 type VcsView = 'log' | 'commit' | 'branches' | 'graph' | 'merge' | 'diff' | 'tags' | 'stash' | 'blame' | 'rebase' | 'patches' | 'hooks' | 'merge-strategies' | 'branch-protection' | 'merge-requests'
 
@@ -126,7 +126,9 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
       useAppStore.getState().addToast('warning', `Commit blocked: ${(validation as VcsValidateCommitResult).errors.join('; ')}`)
       return
     }
-      const result = await window.wordapp?.vcs.commit(commitMsg, scope.content)
+      const editor = useAppStore.getState().editor
+      if (!editor || editor.getHTML() !== scope.content) throw new Error('Cannot commit a stale editor snapshot')
+      const result = await window.wordapp?.vcs.commit(commitMsg, scope.content, editor.getJSON())
       throwIfIpcError(result)
       assertVcsDocument(scope)
       if (!result) throw new Error('Commit was not created')
@@ -146,18 +148,32 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const handleSwitchBranch = async (name: string) => {
     const scope = captureVcsDocument()
     try {
-      const result = await window.wordapp?.vcs.switchBranch(name)
-      throwIfIpcError(result)
+      const history = throwIfIpcError(await window.wordapp.vcs.historySnapshot('history'))
+      assertVcsDocument(scope)
+      const current = history.branches.find(branch => branch.current), target = history.branches.find(branch => branch.name === name)
+      if (!target) throw new Error('Branch no longer exists')
+      if (target.head !== current?.head) {
+        const head = current?.head ? throwIfIpcError(await window.wordapp.vcs.commitSnapshot(current.head)) : null
+        assertVcsDocument(scope)
+        if (head ? head.content !== scope.content : !!useAppStore.getState().editor?.getText().trim()) {
+          throw new Error('Commit the current editor changes before switching to a different branch snapshot')
+        }
+        await coordinateVcsContent(scope, `Switch branch to ${name}`, async () => {
+          if (!throwIfIpcError(await window.wordapp.vcs.switchBranch(name, target.head))) throw new Error('Branch could not be switched')
+          const commit = target.head ? throwIfIpcError(await window.wordapp.vcs.commitSnapshot(target.head)) : null
+          return { content: commit?.content ?? '<p></p>', model: commit?.model }
+        }, result => result)
+      } else if (!throwIfIpcError(await window.wordapp.vcs.switchBranch(name, target.head))) throw new Error('Branch could not be switched')
       assertVcsDocument(scope, false)
-      if (result) { setCurrentBranch(name); refreshData() }
+      setCurrentBranch(name); refreshData()
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleRevert = async (commitId: string) => {
     const scope = captureVcsDocument()
     try {
-      const content = await window.wordapp?.vcs.revert(commitId)
+      const content = await coordinateVcsContent(scope, 'Revert document',
+        () => window.wordapp.vcs.commitSnapshot(commitId), commit => commit ? { content: commit.content, model: commit.model } : undefined)
       throwIfIpcError(content)
-      if (typeof content === 'string') applyVcsContent(scope, content)
       refreshData()
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
@@ -183,12 +199,12 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
     const scope = captureVcsDocument()
     try {
     setMergeSourceBranch(mergeBranch)
-    const result = await window.wordapp?.vcs.merge(mergeBranch, scope.content) as VcsMergeResult | undefined
-    throwIfIpcError(result)
+    const result = await coordinateVcsContent(scope, `Merge ${mergeBranch}`,
+      () => window.wordapp.vcs.merge(mergeBranch, scope.content) as Promise<VcsMergeResult>,
+      result => result.success && result.commit ? { content: result.commit.content, model: result.commit.model } : undefined)
     assertVcsDocument(scope)
     if (result) {
       if (result.success) {
-        if (result.commit) applyVcsContent(scope, result.commit.content)
         setMergeConflicts([]); refreshData(); useAppStore.getState().addToast('success', `Merged ${mergeBranch}`)
       }
       else { setMergeConflicts(result.conflicts ?? []); useAppStore.getState().addToast('warning', `Merge has ${result.conflicts?.length ?? 0} conflicts`) }
@@ -198,10 +214,10 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   const handleCherryPick = async (commitId: string) => {
     const scope = captureVcsDocument()
     try {
-    const content = await window.wordapp?.vcs.cherryPick(commitId)
-    throwIfIpcError(content)
-    if (typeof content === 'string') applyVcsContent(scope, content)
-    else useAppStore.getState().addToast('warning', 'Cherry-pick could not apply safely')
+    const result = await coordinateVcsContent(scope, 'Cherry-pick commit',
+      () => window.wordapp.vcs.cherryPick(commitId, scope.content),
+      result => result.success && result.commit ? { content: result.commit.content, model: result.commit.model } : undefined)
+    if (!result.success) useAppStore.getState().addToast('warning', 'Cherry-pick could not apply safely')
     refreshData()
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
@@ -223,27 +239,39 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
   }
 
   const handleStashPush = async () => {
+    const scope = captureVcsDocument()
     try {
-      const result = await window.wordapp?.vcs.stashPush(stashMsg || undefined)
+      const editor = useAppStore.getState().editor
+      if (!editor || editor.getHTML() !== scope.content) throw new Error('Cannot stash a stale editor snapshot')
+      const result = await window.wordapp?.vcs.stashPush(stashMsg || undefined, scope.content, editor.getJSON())
       throwIfIpcError(result)
+      assertVcsDocument(scope)
       if (result) { setStashMsg(''); refreshData(); useAppStore.getState().addToast('success', 'Stashed') }
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleStashPop = async () => {
     const scope = captureVcsDocument()
     try {
-      const entry = await window.wordapp?.vcs.stashPop()
-      throwIfIpcError(entry)
-      if (entry) { applyVcsContent(scope, (entry as VcsStashEntry).content); refreshData(); useAppStore.getState().addToast('success', 'Stash popped') }
+      const entries = throwIfIpcError(await window.wordapp.vcs.stashList())
+      assertVcsDocument(scope)
+      const latest = [...entries].sort((a, b) => b.timestamp - a.timestamp)[0]
+      const entry = latest ? await coordinateVcsContent(scope, 'Pop stash',
+        () => window.wordapp.vcs.stashApply(latest.id), entry => entry ? { content: entry.content, model: entry.model } : undefined) : null
+      if (entry) {
+        // The stash remains recoverable until the live editor application is acknowledged.
+        const dropped = throwIfIpcError(await window.wordapp.vcs.stashDrop(entry.id))
+        if (!dropped) throw new Error('Stash applied, but its entry could not be removed')
+        refreshData(); useAppStore.getState().addToast('success', 'Stash popped')
+      }
       else useAppStore.getState().addToast('warning', 'No stash entries')
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleStashApply = async (id: string) => {
     const scope = captureVcsDocument()
     try {
-      const entry = await window.wordapp?.vcs.stashApply(id)
-      throwIfIpcError(entry)
-      if (entry) { applyVcsContent(scope, (entry as VcsStashEntry).content); useAppStore.getState().addToast('success', 'Stash applied') }
+      const entry = await coordinateVcsContent(scope, 'Apply stash',
+        () => window.wordapp.vcs.stashApply(id), entry => entry ? { content: entry.content, model: entry.model } : undefined)
+      if (entry) useAppStore.getState().addToast('success', 'Stash applied')
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
   const handleStashDrop = async (id: string) => {
@@ -289,11 +317,10 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
     if (!validateInput(importPatchText)) return
     const scope = captureVcsDocument()
     try {
-    const result = await window.wordapp?.vcs.importPatch(importPatchText)
-    throwIfIpcError(result)
+    const result = await coordinateVcsContent(scope, 'Import patch',
+      () => window.wordapp.vcs.importPatch(importPatchText, scope.content), result => result.success ? result.content : undefined)
     const patchResult = result as VcsImportPatchResult | undefined
     if (patchResult?.success) {
-      applyVcsContent(scope, patchResult.content)
       setImportPatchText(''); setPatchDialogOpen(false)
       useAppStore.getState().addToast('success', 'Patch applied')
     } else {

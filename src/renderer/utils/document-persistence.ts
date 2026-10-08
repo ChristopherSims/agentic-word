@@ -5,10 +5,12 @@ import { throwIfIpcError } from '../utils'
 export function captureDocumentSnapshot(content: string): DocumentSnapshot | undefined {
   const state = useAppStore.getState()
   const editor = state.editor
+  const sourceFilePath = state.docTabs.find(entry => entry.id === state.activeTabId)?.filePath ?? undefined
   if (!editor || editor.isDestroyed || editor.getHTML() !== content) {
-    return state.documentContent === content ? { documentId: state.getActiveDocumentId() } : undefined
+    const tab = state.docTabs.find(entry => entry.id === state.activeTabId)
+    return state.documentContent === content ? { documentId: state.getActiveDocumentId(), sourceFilePath, ...(tab?.model ? { model: structuredClone(tab.model) } : {}) } : undefined
   }
-  return { documentId: state.getActiveDocumentId(), model: editor.getJSON() }
+  return { documentId: state.getActiveDocumentId(), sourceFilePath, model: editor.getJSON() }
 }
 
 export function saveDocumentFile(filePath: string, content: string, snapshot = captureDocumentSnapshot(content)) {

@@ -1,7 +1,12 @@
 #!/usr/bin/env node
-// Lexicon MCP Server — stdio JSON-RPC 2.0
+// Lexicon MCP Server — stdio JSON-RPC 2.0, standalone or authenticated live relay
 // Exposes document and VCS tools via Model Context Protocol
-// Usage: npm run build; node out/main/mcp-server.js [--doc path/to/document.docx]
+// Usage: npm run build; node out/main/mcp-server.js [--mode standalone] [--doc path/to/document.docx]
+//
+// Modes: "standalone" (this CLI, default) holds the document in memory only.
+// Canonical live-editor operations on the open document are served by the
+// Live mode: --mode live --connection ABSOLUTE_PATH. The desktop app must first
+// explicitly enable a private document-bound local connection.
 
 import * as readline from 'readline'
 import { readFileSync, statSync } from 'fs'
@@ -9,6 +14,7 @@ import { extname } from 'path'
 import { SafeRegex } from './src/shared/safe-regex'
 import { mutateMcpDocument, mcpVisibleText } from './src/shared/mcp-document'
 import { validateToolArguments } from './src/shared/tool-validation'
+import { runLiveMcpStdio } from './src/main/live-mcp-stdio'
 
 interface JsonRpcRequest {
   jsonrpc: '2.0'
@@ -248,6 +254,20 @@ const TOOLS = [
 let documentContent = ''
 let scratchpadContent = ''
 async function start(): Promise<void> {
+const modeFlag = process.argv.indexOf('--mode')
+const mode = modeFlag >= 0 ? process.argv[modeFlag + 1] : 'standalone'
+if (mode === 'live') {
+  const flag = process.argv.indexOf('--connection')
+  if (flag < 0 || !process.argv[flag + 1] || process.argv.includes('--doc')) throw new Error('Live mode requires --connection PATH and cannot use --doc')
+  await runLiveMcpStdio(process.argv[flag + 1])
+  return
+}
+if (mode !== 'standalone') {
+  process.stderr.write(
+    'Unsupported MCP mode. Use standalone, or live with --connection PATH.\n'
+  )
+  process.exit(1)
+}
 const docFlag = process.argv.indexOf('--doc')
 if (docFlag >= 0) {
   const filePath = process.argv[docFlag + 1]

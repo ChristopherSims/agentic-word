@@ -2,6 +2,7 @@ import { readFile, lstat } from 'fs/promises'
 import { createHash, randomUUID } from 'crypto'
 import type { DocumentSidecar, DocumentSnapshot } from '../shared/document-sidecar'
 import { atomicWriteFile } from './atomic-file'
+import { canonicalModelHTML } from './canonical-model'
 
 const MAX_BYTES = 64 * 1024 * 1024
 const hash = (value: string | Buffer): string => createHash('sha256').update(value).digest('hex')
@@ -25,13 +26,15 @@ function validateJson(value: unknown, depth = 0, budget = { nodes: 0 }): void {
 function parse(raw: string): DocumentSidecar {
   const value = JSON.parse(raw) as DocumentSidecar
   validateJson(value)
-  if (value.format !== 'lexicon-document-sidecar' || value.version !== 1 ||
+  if (value.format !== 'lexicon-document-sidecar' || ![1, 2].includes(value.version) ||
       typeof value.documentId !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(value.documentId) ||
       !/^[a-f0-9]{64}$/.test(value.fileHash) || !/^[a-f0-9]{64}$/.test(value.htmlHash) ||
       typeof value.html !== 'string' || hash(value.html) !== value.htmlHash ||
       (value.model !== undefined && (value.model.type !== 'doc' || !Array.isArray(value.model.content)))) {
     throw new Error('Unrecognized, unsupported or corrupt Lexicon sidecar')
   }
+  if (value.version === 2 && (!value.model || hash(JSON.stringify(value.model)) !== value.modelHash ||
+      canonicalModelHTML(value.model) !== value.html)) throw new Error('Canonical model/projection checksum mismatch')
   return value
 }
 
@@ -68,21 +71,24 @@ export async function saveWithSidecar(
   filePath: string, bytes: string | Buffer, html: string, snapshot: DocumentSnapshot | undefined,
   publish: () => Promise<void>
 ): Promise<void> {
+  snapshot = snapshot ? structuredClone(snapshot) : undefined
   const path = sidecarPath(filePath)
   const pendingPath = `${path}.pending`
   // Refuse to overwrite user files or metadata from a newer application version.
   const existing = await read(path)
   const pending = await read(pendingPath)
+  if (!snapshot?.model && (existing?.version === 2 || pending?.version === 2)) throw new Error('Cannot save a canonical document without its model')
   const model = snapshot?.model
   if (model !== undefined) {
     validateJson(model)
     if (model.type !== 'doc' || !Array.isArray(model.content)) throw new Error('Expected a ProseMirror document')
+    if (canonicalModelHTML(model) !== html) throw new Error('Canonical model does not match the supplied boundary projection')
   }
   const sidecar: DocumentSidecar = {
-    format: 'lexicon-document-sidecar', version: 1,
+    format: 'lexicon-document-sidecar', version: model ? 2 : 1,
     documentId: snapshot?.documentId || existing?.documentId || randomUUID(),
     fileHash: hash(bytes), htmlHash: hash(html), html,
-    ...(model ? { model } : {}), updatedAt: new Date().toISOString()
+    ...(model ? { model, modelHash: hash(JSON.stringify(model)) } : {}), updatedAt: new Date().toISOString()
   }
   const serialized = JSON.stringify(sidecar)
   if (Buffer.byteLength(serialized) > MAX_BYTES) throw new Error('Structured document sidecar exceeds its size limit')

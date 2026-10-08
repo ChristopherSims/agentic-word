@@ -13,7 +13,7 @@ const FootnoteReference = Node.create({
   addAttributes() {
     return {
       id: { default: null },
-      number: { default: 1 },
+      number: { default: 1, parseHTML: (element: HTMLElement) => Number(element.getAttribute('number')) || 1 },
       content: { default: '' }
     }
   },
@@ -94,7 +94,7 @@ const FootnoteContent = Node.create({
   addAttributes() {
     return {
       id: { default: null },
-      number: { default: 1 }
+      number: { default: 1, parseHTML: (element: HTMLElement) => Number(element.getAttribute('number')) || 1 }
     }
   },
 

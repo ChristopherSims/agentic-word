@@ -4,10 +4,13 @@ import { join, dirname, resolve } from 'path'
 import { atomicWriteFile } from './atomic-file'
 import { exportDocx } from './docx-export'
 import { loadSidecar, saveWithSidecar } from './document-sidecar'
+import { canonicalModelHTML } from './canonical-model'
+import { analyzeDocxPackage } from './ooxml-preservation'
+import { createHash } from 'crypto'
+import { importWordFidelity, exportWordFidelity } from './word-fidelity'
+import { verifyCanonicalAssets, type AssetReadOptions } from './asset-verification'
+import type { CanonicalNode } from '../shared/structured-backend-tools'
 import type { DocumentSnapshot, OpenedDocument } from '../shared/document-sidecar'
-
-// Cache mammoth import to avoid re-importing on every DOCX file open
-let mammothCache: typeof import('mammoth') | null = null
 
 const writes = new Map<string, Promise<void>>()
 
@@ -80,24 +83,41 @@ const TEMPLATE_DEFINITIONS: Record<string, string> = {
 
 export class DocumentStore {
   private currentFilePath: string | null = null
+  private wordSources = new Map<string, { hash: string; baseline: Record<string, unknown> }>()
+  private pathKey(path: string): string { return process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path) }
+  private assertWordCapacity(path: string, baseline: Record<string, unknown>): void {
+    const key = this.pathKey(path)
+    let bytes = Buffer.byteLength(JSON.stringify(baseline))
+    this.wordSources.forEach((source, sourceKey) => { if (sourceKey !== key) bytes += Buffer.byteLength(JSON.stringify(source.baseline)) })
+    if ((!this.wordSources.has(key) && this.wordSources.size >= 32) || bytes > 64 * 1024 * 1024) throw new Error('Word source capacity exceeded')
+  }
+  private retainWordSource(path: string, hash: string, baseline: Record<string, unknown>): void {
+    this.assertWordCapacity(path, baseline)
+    this.wordSources.set(this.pathKey(path), { hash, baseline: structuredClone(baseline) })
+  }
 
   async openFile(filePath: string): Promise<OpenedDocument> {
     const ext = filePath.split('.').pop()?.toLowerCase()
     const bytes = await readFile(filePath)
     const { sidecar, warnings } = ['docx', 'html', 'htm', 'md'].includes(ext || '')
       ? await loadSidecar(filePath, bytes) : { sidecar: undefined, warnings: [] }
+    if (ext === 'docx') {
+      const analysis = analyzeDocxPackage(bytes)
+      if (!this.wordSources.has(this.pathKey(filePath)) && this.wordSources.size >= 32) throw new Error('Word source capacity exceeded')
+      const baseline = sidecar?.version === 2 && sidecar.model ? structuredClone(sidecar.model) : importWordFidelity(bytes)
+      this.retainWordSource(filePath, analysis.sha256, baseline)
+      warnings.push(...analysis.warnings)
+      warnings.push('Original Word objects and formatting are preserved. Source-bound blocks currently support text-only edits; unsupported objects remain read-only. Save to a new filename.')
+      if (analysis.features.macros) warnings.push('Macro-bearing Word packages cannot be exported.')
+      if (!sidecar) {
+        this.currentFilePath = filePath
+        return { content: canonicalModelHTML(baseline), model: baseline, filePath, warnings }
+      }
+    }
     if (sidecar) {
       this.currentFilePath = filePath
-      return { content: sidecar.html, filePath, documentId: sidecar.documentId, warnings }
-    }
-
-    if (ext === 'docx') {
-      if (!mammothCache) {
-        mammothCache = await import('mammoth')
-      }
-      const result = await mammothCache.convertToHtml({ buffer: bytes })
-      this.currentFilePath = filePath
-      return { content: result.value, filePath, warnings }
+      return { content: sidecar.html, filePath, documentId: sidecar.documentId, warnings,
+        ...(sidecar.version === 2 ? { model: structuredClone(sidecar.model) } : {}) }
     }
 
     const content = bytes.toString('utf8')
@@ -110,22 +130,48 @@ export class DocumentStore {
     return { content, filePath, warnings }
   }
 
-  async saveFile(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot): Promise<void> {
-    const key = process.platform === 'win32' ? resolve(filePath).toLowerCase() : resolve(filePath)
+  async saveFile(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<void> {
+    snapshot = snapshot ? structuredClone(snapshot) : undefined
+    const key = /\.docx$/i.test(filePath) ? 'word-package-publication' : this.pathKey(filePath)
     const previous = writes.get(key) || Promise.resolve()
-    const write = previous.catch(() => {}).then(() => this.saveFileNow(filePath, htmlContent, snapshot))
+    const write = previous.catch(() => {}).then(() => this.saveFileNow(filePath, htmlContent, snapshot, assets))
     writes.set(key, write)
     const cleanup = () => { if (writes.get(key) === write) writes.delete(key) }
     void write.then(cleanup, cleanup)
     await write
   }
 
-  private async saveFileNow(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot): Promise<void> {
+  private async saveFileNow(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<void> {
+    if (snapshot?.model) {
+      await verifyCanonicalAssets(snapshot.model, { ...assets, basePath: snapshot.sourceFilePath || filePath })
+      htmlContent = canonicalModelHTML(snapshot.model)
+    }
     const ext = filePath.split('.').pop()?.toLowerCase()
 
     if (ext === 'docx') {
       // Conversion cannot preserve arbitrary OOXML. Never silently destroy an
       // existing package, including a destination chosen through Save As.
+      const sourcePath = snapshot?.sourceFilePath?.toLowerCase().endsWith('.docx') ? snapshot.sourceFilePath : filePath
+      const source = this.wordSources.get(this.pathKey(sourcePath))
+      if (source) {
+        if (!this.wordSources.has(this.pathKey(filePath)) && this.wordSources.size >= 32) throw new Error('Word source capacity exceeded')
+        if (!snapshot?.model) throw new Error('Word preservation requires a canonical model')
+        this.assertWordCapacity(filePath, snapshot.model)
+        if (existsSync(filePath)) throw new Error('Word preservation cannot safely overwrite an existing document. Save to a new filename.')
+        const original = await readFile(sourcePath)
+        if (createHash('sha256').update(original).digest('hex') !== source.hash) throw new Error('Original Word package changed since opening; reopen before saving')
+        const analysis = analyzeDocxPackage(original)
+        if (analysis.features.macros) throw new Error('Macro-bearing Word packages cannot be exported')
+        const bytes = exportWordFidelity(original, source.baseline, snapshot.model)
+        await saveWithSidecar(filePath, bytes, htmlContent, snapshot, () => atomicWriteFile(filePath, bytes, true))
+        this.retainWordSource(filePath, createHash('sha256').update(bytes).digest('hex'), snapshot.model)
+        this.currentFilePath = filePath
+        return
+      }
+      if (snapshot?.sourceFilePath?.toLowerCase().endsWith('.docx')) throw new Error('Original Word source is no longer captured; reopen before saving')
+      const sourceBound = (node: CanonicalNode): boolean =>
+        node.type === 'wordPreservedBlock' || node.attrs?.wordBlock != null || !!node.content?.some(sourceBound)
+      if (snapshot?.model && sourceBound(snapshot.model as unknown as CanonicalNode)) throw new Error('Preserved Word blocks require their original captured package; reopen the Word source')
       if (existsSync(filePath)) {
         throw new Error('DOCX conversion cannot safely overwrite an existing Word document. Save to a new filename or use HTML to preserve editable content.')
       }

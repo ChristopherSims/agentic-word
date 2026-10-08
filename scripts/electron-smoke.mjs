@@ -6,7 +6,7 @@
  * bridge, memory save/get/forget, consent get/set and memory status.
  *
  * Usage:
- *   node scripts/electron-smoke.mjs [--package <win-unpacked dir>] [--timeout <ms>]
+ *   node scripts/electron-smoke.mjs [--dev | --package <win-unpacked dir>] [--timeout <ms>]
  *
  * With no packaged build present it launches the dev build via the Electron
  * binary and out/main/index.js. Fails (exit 1) on any assertion failure;
@@ -57,7 +57,7 @@ function findElectronBinary() {
 }
 
 async function main() {
-  const packaged = findPackagedExecutable(argValue('--package'))
+  const packaged = process.argv.includes('--dev') ? null : findPackagedExecutable(argValue('--package'))
   const electronBinary = findElectronBinary()
   let executablePath
   let args

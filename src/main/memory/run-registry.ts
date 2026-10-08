@@ -1,3 +1,5 @@
+import { randomUUID } from 'crypto'
+
 /**
  * Per-run registry (updates-2.md §B).
  *
@@ -29,6 +31,7 @@ export interface RunScope {
 }
 
 export interface PendingApproval {
+  approvalId?: string
   resolve: (approved: boolean) => void
   toolName: string
   args: Record<string, unknown>
@@ -149,9 +152,28 @@ export class RunRegistry {
     return count
   }
 
-  setPendingApproval(runId: string, approval: PendingApproval): void {
+  setPendingApproval(runId: string, approval: PendingApproval): string | null {
     const run = this.runs.get(runId)
-    if (run) run.pendingApproval = approval
+    if (!run || run.controller.signal.aborted) { approval.resolve(false); return null }
+    run.pendingApproval?.resolve(false)
+    const approvalId = `approval_${randomUUID()}`
+    run.pendingApproval = { ...approval, approvalId }
+    return approvalId
+  }
+
+  clearPendingApproval(runId: string, approvalId: string): void {
+    const run = this.runs.get(runId)
+    if (run?.pendingApproval?.approvalId === approvalId) run.pendingApproval = null
+  }
+
+  resolveApprovalRequestFor(rendererId: number, approved: boolean, identity: { runId: string; approvalId: string; documentId: string }): boolean {
+    const run = this.runs.get(identity.runId)
+    if (!run || run.scope.rendererId !== rendererId || run.scope.documentId !== identity.documentId ||
+        run.controller.signal.aborted || run.pendingApproval?.approvalId !== identity.approvalId) return false
+    const approval = run.pendingApproval
+    run.pendingApproval = null
+    approval.resolve(approved)
+    return true
   }
 
   /** Resolve the most recently registered pending approval, if any. */

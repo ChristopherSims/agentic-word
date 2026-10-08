@@ -3,8 +3,20 @@ import DOMPurify from 'dompurify'
 import type { AgentEditorOperation } from '../store/app-store'
 import { searchDocument } from './document-search'
 import { applyTiptapOps } from './tiptap-tool'
+import { hashDocumentContent } from '../../shared/document-hash'
 
 export function applyAgentOperation(editor: Editor, operation: AgentEditorOperation): number {
+  if (operation.type === 'canonical') {
+    if (!operation.model || hashDocumentContent(JSON.stringify(editor.getJSON())) !== operation.baseModelHash) {
+      throw new Error('Canonical edit no longer matches the current model')
+    }
+    const next = editor.schema.nodeFromJSON(operation.model)
+    next.check()
+    const transaction = editor.state.tr.replaceWith(0, editor.state.doc.content.size, next.content)
+    Object.keys(next.attrs).forEach(key => transaction.setDocAttribute(key, next.attrs[key]))
+    editor.view.dispatch(transaction)
+    return 1
+  }
   if (operation.type === 'structured') {
     applyTiptapOps(editor, { ops: operation.tiptapOps! })
     return operation.tiptapOps!.length

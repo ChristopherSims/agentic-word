@@ -21,6 +21,8 @@ import MicOffIcon from '@mui/icons-material/MicOff'
 import ContentCopyIcon from '@mui/icons-material/ContentCopy'
 import KeyboardArrowDownIcon from '@mui/icons-material/KeyboardArrowDown'
 import { useAppStore, type AgentEditorOperation } from '../store/app-store'
+import { requestStandaloneCompletion } from '../utils/standalone-completion'
+import { requestChatStream, acceptsChatEvent, finishChatRequest, currentChatRequestId } from '../utils/chat-request'
 import { formatTime, validateInput, throwIfIpcError } from '../utils'
 import { createTokenBatcher, type TokenBatcher } from '../utils/token-batcher'
 import type { AgentSession, AgentProfile, AgentMultiRunResult, AgentTask } from '../types'
@@ -140,7 +142,20 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; msgId: string; content: string } | null>(null)
   const [listening, setListening] = useState(false)
   const recognitionRef = useRef<any>(null)
-  const [pendingApproval, setPendingApproval] = useState<{ toolName: string; args: Record<string, unknown>; category: string } | null>(null)
+  const [pendingApproval, setPendingApproval] = useState<{ toolName: string; args: Record<string, unknown>; category: string; runId: string; approvalId: string; documentId: string } | null>(null)
+  const pendingApprovalRef = useRef<typeof pendingApproval>(null)
+  const approvalDocumentId = useAppStore(s => s.getActiveDocumentId())
+  const confirmApproval = (approved: boolean) => {
+    const pending = pendingApprovalRef.current
+    pendingApprovalRef.current = null
+    setPendingApproval(null)
+    if (pending) void window.wordapp?.agent.confirmToolApproval(
+      approved && pending.documentId === useAppStore.getState().getActiveDocumentId(), pending
+    ).catch((error) => addToast('error', `Approval failed: ${(error as Error).message}`))
+  }
+  useEffect(() => {
+    if (pendingApprovalRef.current && pendingApprovalRef.current.documentId !== approvalDocumentId) confirmApproval(false)
+  }, [approvalDocumentId])
   const [hoveredMsgId, setHoveredMsgId] = useState<string | null>(null)
   const [showScrollBtn, setShowScrollBtn] = useState(false)
 
@@ -234,7 +249,9 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     // Tokens are batched into periodic appends and flushed on completion.
     // The batcher binds tokens to the streaming id at push time; the apply
     // guard drops any batch that outlives its message (finalize/stop/switch).
-    const batcher = createTokenBatcher((id, batch) => {
+    const batcher = createTokenBatcher((key, batch) => {
+      const [requestId, id] = key.split(':')
+      if (requestId !== currentChatRequestId()) return
       const state = useAppStore.getState()
       if (state.chatStreamingId === id && !state.documentStreamActive) {
         state.appendChatStreamToken(id, batch)
@@ -243,17 +260,20 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     chatBatcherRef.current = batcher
 
     const unsubToken = window.wordapp?.on('agent-stream-token', (data: { token: string; isFollowUp?: boolean }) => {
+      if (!acceptsChatEvent(data)) return
       const state = useAppStore.getState()
       if (state.documentStreamActive) {
         // Document mode: the reply belongs in the editor, not the chat bubble.
         state.appendDocumentStreamToken(data.token)
       } else if (state.chatStreamingId) {
-        batcher.push(state.chatStreamingId, data.token)
+        batcher.push(`${currentChatRequestId()}:${state.chatStreamingId}`, data.token)
       }
     })
     const unsubDone = window.wordapp?.on('agent-stream-done', (data: { fullContent: string; toolCalls: unknown[] }) => {
+      if (!acceptsChatEvent(data)) return
       // Apply any tokens still queued behind the timer before finalizing.
       batcher.flush()
+      finishChatRequest()
       const state = useAppStore.getState()
       if (state.documentStreamActive) {
         // Chat shows a short completion note; the content itself is in the document.
@@ -271,21 +291,29 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       }).catch(() => {})
     })
     const unsubError = window.wordapp?.on('agent-stream-error', (data: { error: string }) => {
+      if (!acceptsChatEvent(data)) return
       batcher.flush()
+      finishChatRequest()
       const state = useAppStore.getState()
       state.addChatErrorMessage(data.error); state.setChatLoading(false); state.setAgentStatus('')
       if (state.documentStreamActive) state.finishDocumentStream()
     })
-    const unsubToolResults = window.wordapp?.on('agent-tool-results', () => {
+    const unsubToolResults = window.wordapp?.on('agent-tool-results', (data: unknown) => {
+      if (!acceptsChatEvent(data)) return
       useAppStore.getState().setAgentStatus('Editing document...')
     })
     const unsubChainTurn = window.wordapp?.on('agent-chain-turn', (data: { turn: number; maxTurns: number }) => {
+      if (!acceptsChatEvent(data)) return
       // maxTurns is a safety cap, not a planned total — showing "x/5" implies a
       // fixed-length plan, so only the current tool step is displayed
       useAppStore.getState().setAgentStatus(`Working... (tool step ${data.turn})`)
     })
     const cancelledRequests = new Set<string>()
-    const unsubToolApply = window.wordapp?.on('agent-tool-apply', async (data: { tool: string; args: Record<string, unknown>; documentId?: string; baseContent?: string; requestId?: string; expiresAt?: number }) => {
+    const unsubToolApply = window.wordapp?.on('agent-tool-apply', async (data: { tool: string; args: Record<string, unknown>; documentId?: string; baseContent?: string; requestId?: string; chatRequestId?: string; expiresAt?: number; source?: string }) => {
+      if (data.chatRequestId && !acceptsChatEvent(data)) {
+        if (data.requestId) void window.wordapp.agent.editReceipt(data.requestId, { status: 'stale' })
+        return
+      }
       const state = useAppStore.getState()
       const args = data.args || {}
 
@@ -307,7 +335,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       // Auto-apply threshold: 0 = always review, 100 = never review.
       // In between, edits auto-apply when their size score clears the threshold
       // (~20 chars of change per threshold point, so 50 auto-applies edits up to ~1000 chars).
-      const threshold = state.agentAutoApplyThreshold
+      const threshold = data.source === 'live-mcp' ? 0 : state.agentAutoApplyThreshold
       const changeMagnitude = (op: AgentEditorOperation): number => {
         const chars = (op.content?.length ?? 0) + (op.search?.length ?? 0) + (op.replace?.length ?? 0)
         return Math.min(100, Math.ceil(chars / 20))
@@ -385,6 +413,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       const current = useAppStore.getState()
       if (data.requestId && cancelledRequests.has(data.requestId)) return
       if (!data.documentId || current.getActiveDocumentId() !== data.documentId ||
+          (data.chatRequestId !== undefined && !acceptsChatEvent(data)) ||
           (data.baseContent !== undefined && (current.editor?.getHTML() ?? current.documentContent) !== data.baseContent)) {
         if (data.requestId) window.wordapp?.agent.editReceipt(data.requestId, { status: 'stale' })
         return
@@ -417,10 +446,24 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
   }, [])
 
   useEffect(() => {
-    const unsub = window.wordapp?.on('agent:tool-approval-request', (data: { toolName: string; args: Record<string, unknown>; category: string }) => {
+    const unsub = window.wordapp?.on('agent:tool-approval-request', (data: NonNullable<typeof pendingApproval>) => {
+      if (!data.runId || !data.approvalId || !data.documentId) return
+      confirmApproval(false)
+      if (data.documentId !== useAppStore.getState().getActiveDocumentId()) {
+        void window.wordapp?.agent.confirmToolApproval(false, data).catch((error) => addToast('error', `Approval denial failed: ${(error as Error).message}`))
+        return
+      }
+      pendingApprovalRef.current = data
       setPendingApproval(data)
     })
-    return () => unsub?.()
+    const closed = window.wordapp?.on('agent:tool-approval-closed', (data: { runId: string; approvalId: string }) => {
+      const pending = pendingApprovalRef.current
+      if (pending?.runId === data.runId && pending.approvalId === data.approvalId) {
+        pendingApprovalRef.current = null
+        setPendingApproval(null)
+      }
+    })
+    return () => { unsub?.(); closed?.(); confirmApproval(false) }
   }, [])
 
   // Task graph live updates
@@ -485,7 +528,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       if (currentFilePath) {
         try { const result = await window.wordapp?.storyboard.read(currentFilePath); storyboardContent = result?.content || '' } catch {}
       }
-      await window.wordapp?.agent.chatStream(
+      await requestChatStream(
         [...chatMessages.map((m) => ({ role: m.role, content: m.content })), { role: 'user', content: userMsg }],
         {
           // Full content — the main process plans truncation against the shared
@@ -571,7 +614,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     setChatLoading(true)
     addChatMessage({ id: crypto.randomUUID(), role: 'user' as const, content: `Summarize this document (${summaryStyle} style)`, timestamp: Date.now() })
     try {
-      const result = await window.wordapp?.agent.summarize(documentContent, summaryStyle, 200)
+      const result = await requestStandaloneCompletion(ctx => window.wordapp.agent.summarize(documentContent, summaryStyle, 200, ctx))
       if (result) addChatMessage({ id: crypto.randomUUID(), role: 'assistant' as const, content: result as string, timestamp: Date.now() })
     } catch (err) { addToast('error', `Summarize failed: ${(err as Error).message}`) }
     setChatLoading(false)
@@ -586,7 +629,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     addChatMessage({ id: assistantId, role: 'assistant' as const, content: '', streaming: true, timestamp: Date.now() })
     setChatStreamingId(assistantId)
     try {
-      await window.wordapp?.agent.chatStream(
+      await requestChatStream(
         [{ role: 'user', content: `Translate the following text to ${translateLang}. Return ONLY the translation:\n\n${selection}` }],
         {
           documentContent,
@@ -607,7 +650,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     addChatMessage({ id: assistantId, role: 'assistant' as const, content: '', streaming: true, timestamp: Date.now() })
     setChatStreamingId(assistantId); setChatLoading(true)
     try {
-      await window.wordapp?.agent.chatStream(
+      await requestChatStream(
         [{ role: 'user', content: `Use the outline_generate tool to generate a 2-level outline for the topic: ${topic}` }],
         {
           documentContent,
@@ -627,7 +670,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     addChatMessage({ id: assistantId, role: 'assistant' as const, content: '', streaming: true, timestamp: Date.now() })
     setChatStreamingId(assistantId); setChatLoading(true)
     try {
-      await window.wordapp?.agent.chatStream(
+      await requestChatStream(
         [{
           role: 'user',
           content: scope === 'selection'
@@ -1110,7 +1153,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
                 const taskId = addBackgroundTask(prompt)
                 addChatMessage({ id: crypto.randomUUID(), role: 'user' as const, content: prompt, timestamp: Date.now() })
                 try {
-                  await window.wordapp?.agent.chatStream(
+                  await requestChatStream(
                     [{ role: 'user', content: prompt }],
                     {
                       documentContent,
@@ -1156,7 +1199,7 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       </Menu>
 
       {/* Tool approval dialog */}
-      <Dialog open={!!pendingApproval} onClose={() => { window.wordapp?.agent.confirmToolApproval(false); setPendingApproval(null) }}>
+      <Dialog open={!!pendingApproval} onClose={() => confirmApproval(false)}>
         <DialogTitle>Agent Approval Required</DialogTitle>
         <DialogContent>
           <Typography>The agent wants to execute: <strong>{pendingApproval?.toolName}</strong></Typography>
@@ -1166,8 +1209,8 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
           </Box>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => { window.wordapp?.agent.confirmToolApproval(false); setPendingApproval(null) }}>Deny</Button>
-          <Button variant="contained" onClick={() => { window.wordapp?.agent.confirmToolApproval(true); setPendingApproval(null) }}>Approve</Button>
+          <Button onClick={() => confirmApproval(false)}>Deny</Button>
+          <Button variant="contained" onClick={() => confirmApproval(true)}>Approve</Button>
         </DialogActions>
       </Dialog>
     </>
