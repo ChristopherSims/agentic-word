@@ -12,6 +12,7 @@ import { NativeWordCatalogDialog } from '../../src/renderer/components/NativeWor
 import { NativeWordStyleDialog } from '../../src/renderer/components/NativeWordStyleDialog'
 import { useAppStore } from '../../src/renderer/store/app-store'
 import type { WordAnnotations } from '../../src/shared/ooxml-annotations'
+import { isWordCatalogOperation } from '../../src/shared/ooxml-annotations'
 import type { WordStyleSummary } from '../../src/shared/ooxml-style-metadata'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -218,6 +219,50 @@ describe('NativeWordCatalogDialog native operations', () => {
       await Promise.resolve()
     })
     expect(toasts().every(toast => !/Save As/.test(toast.message))).toBe(true)
+  })
+
+  it('builds a valid multi-block range operation that passes the central validator', async () => {
+    setup({ wordAnnotations: annotationsFixture() })
+    let closed = 0
+    await act(async () => { root.render(<NativeWordCatalogDialog open onClose={() => { closed++ }} />) })
+    // Switch the operation kind to the new multi-block range create.
+    await act(async () => {
+      const kindSelect = document.querySelectorAll('[role="combobox"]')[0] as HTMLElement
+      kindSelect.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+    })
+    await act(async () => {
+      const option = Array.from(document.querySelectorAll('[role="option"]'))
+        .find(candidate => candidate.textContent === 'Create comment (multi-block range)') as HTMLElement
+      option.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    const byLabel = (label: string) =>
+      Array.from(document.querySelectorAll('input, textarea'))
+        .find(input => (input.closest('.MuiTextField-root')?.textContent || '').includes(label))!
+    const setValue = async (input: Element, value: string) => {
+      const prototype = input.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype
+      const setter = Object.getOwnPropertyDescriptor(prototype, 'value')!.set!
+      await act(async () => {
+        setter.call(input, value)
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+    }
+    await setValue(byLabel('Start block ID'), 'blk-1')
+    await setValue(byLabel('Start offset'), '1')
+    await setValue(byLabel('End offset'), '4')
+    await setValue(byLabel('End block ID'), 'blk-2')
+    await setValue(byLabel('Comment text'), 'Span')
+    await clickButton('Review native operation')
+    await act(async () => { await Promise.resolve() })
+    expect(closed).toBe(1)
+    expect(prepare).toHaveBeenCalledTimes(1)
+    const request = prepare.mock.calls[0][0]
+    expect(request.domain).toBe('annotation')
+    expect(request.operation).toMatchObject({
+      op: 'comment-create-range', startBlockId: 'blk-1', startOffset: 1,
+      endBlockId: 'blk-2', endOffset: 4, text: 'Span'
+    })
+    // The exact shape the dialog builds passes the central operation validator.
+    expect(isWordCatalogOperation(request.operation)).toBe(true)
   })
 })
 

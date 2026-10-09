@@ -35,9 +35,13 @@ import {
   compileStructuralSectionChange, prepareStructuralSectionChange,
   type StructuralSectionPreparation, type StructuralSectionProvenance
 } from './structural-section-publication'
-import { isWordSection, isWordSections, type WordSections } from '../../shared/ooxml-sections'
-import { isWordStories, type WordStories, type WordStory } from '../../shared/word-stories'
-import { assertXmlText, attribute, children, escapeXml, name, parseXml } from './xml'
+import { isWordSection, isWordSections, normalizePageNumbering, type WordSections } from '../../shared/ooxml-sections'
+import { type WordStories, type WordStory } from '../../shared/word-stories'
+import { attribute, children, name, parseXml } from './xml'
+import { proveWordStoryPart, renderWordStoryPart } from './story-authoring'
+import { authorRichWordStoryPart, wordStoryRichContext } from './story-rich-authoring'
+import { isWordRichStories } from '../../shared/word-story-rich'
+import { storyFieldBlockIds } from '../../shared/word-story-fields'
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 const isBlockId = (value: unknown): value is string =>
@@ -117,41 +121,6 @@ export interface CanonicalStructuralPlan {
   proof: CanonicalStructuralProof
 }
 
-// ─── Draft story rendering (plain paragraphs only; never field code) ───
-
-function renderDraftInline(node: Record<string, unknown>): string {
-  if (node?.type === 'hardBreak') return '<w:br/>'
-  if (node?.type !== 'text') throw new Error('Unsupported Word story draft inline content')
-  const value = String(node.text || '')
-  assertXmlText(value)
-  const marks = Array.isArray(node.marks) ? node.marks as Array<{ type?: string }> : []
-  const properties = marks.map(mark => {
-    switch (mark.type) {
-      case 'bold': return '<w:b/>'
-      case 'italic': return '<w:i/>'
-      case 'underline': return '<w:u w:val="single"/>'
-      case 'strike': return '<w:strike/>'
-      default: throw new Error(`Unsupported Word story draft mark: ${String(mark.type)}`)
-    }
-  }).join('')
-  const space = /^ | $/.test(value) ? ' xml:space="preserve"' : ''
-  return `<w:r>${properties ? `<w:rPr>${properties}</w:rPr>` : ''}<w:t${space}>${escapeXml(value)}</w:t></w:r>`
-}
-
-function renderStoryDraft(story: WordStory, wordNamespace: string): Buffer {
-  const model = story.model!
-  const content = (model.content || []) as Array<Record<string, unknown>>
-  const paragraphs = content.length ? content : [null]
-  const rendered = paragraphs.map(node => {
-    if (node === null) return '<w:p/>'
-    if (node.type !== 'paragraph') throw new Error('Word story drafts support paragraphs only')
-    const inline = ((node.content || []) as Array<Record<string, unknown>>).map(renderDraftInline).join('')
-    return inline ? `<w:p>${inline}</w:p>` : '<w:p/>'
-  }).join('')
-  const tag = story.kind === 'header' ? 'w:hdr' : 'w:ftr'
-  return Buffer.from(`<${tag} xmlns:w="${escapeXml(wordNamespace)}">${rendered}</${tag}>`)
-}
-
 // ─── Baseline extraction ───
 
 interface BaselineBody { blockIds: string[]; content: Array<Record<string, unknown>> }
@@ -171,7 +140,7 @@ function baselineBody(baseline: Record<string, unknown>): BaselineBody {
 function baselineStories(baseline: Record<string, unknown>): WordStories {
   const stories = (baseline.attrs as Record<string, unknown> | undefined)?.wordStories
   if (stories === undefined || stories === null) return { version: 1, stories: [] }
-  if (!isWordStories(stories)) throw new Error('Invalid canonical baseline Word stories')
+  if (!isWordRichStories(stories)) throw new Error('Invalid canonical baseline Word stories')
   return stories
 }
 
@@ -224,12 +193,23 @@ export function prepareCanonicalStructuralSectionChange(args: CanonicalStructura
     if (!Array.isArray(draft.placements) || !draft.placements.length) {
       throw new Error('Canonical story drafts require at least one section placement')
     }
-    const partBytes = renderStoryDraft(story, context.wordNamespace)
-    const assigned = publishStoryPartBound(candidateParts, story, partBytes, relationshipNamespace)
-    const draftContent = (story.model.content || []) as Array<Record<string, unknown>>
-    published.push({ draftId: draft.draftId, relationshipId: assigned.relationshipId, partName: assigned.partName,
-      checksum: 'sha256:' + sha256(partBytes), blank: !draftContent.length || draftContent.every(node =>
-        !((node?.content || []) as Array<Record<string, unknown>>).some(inline => inline?.type === 'text' && inline.text)) })
+    const rich = JSON.stringify(story.model).includes('"wordStoryImage"') ||
+      JSON.stringify(story.model).includes('"wordStoryTable"') ||
+      ((story.model.content ?? []) as Array<{ attrs?: Record<string, unknown> }>).some(node =>
+        node.attrs?.styleId != null || node.attrs?.wordNumbering != null)
+    if (rich) {
+      const assigned = authorRichWordStoryPart(candidateParts, story, wordStoryRichContext(candidateParts, context.wordNamespace))
+      published.push({ draftId: draft.draftId, relationshipId: assigned.relationshipId, partName: assigned.partName,
+        checksum: assigned.checksum, blank: assigned.proof.blank && !assigned.proof.fields.fields.length &&
+          !assigned.proof.images.length && !assigned.proof.tables.length })
+    } else {
+      const partBytes = renderWordStoryPart(story, context.wordNamespace)
+      const storyProof = proveWordStoryPart(partBytes, story.kind,
+        storyFieldBlockIds(Math.max(1, ((story.model.content || []) as unknown[]).length)))
+      const assigned = publishStoryPartBound(candidateParts, story, partBytes, relationshipNamespace)
+      published.push({ draftId: draft.draftId, relationshipId: assigned.relationshipId, partName: assigned.partName,
+        checksum: 'sha256:' + sha256(partBytes), blank: storyProof.blank && !storyProof.fields.fields.length })
+    }
   }
 
   // 2. Target section catalog: intent catalog or baseline, then placements.
@@ -303,7 +283,7 @@ export function prepareCanonicalStructuralSectionChange(args: CanonicalStructura
     })],
     ...(intents.activateEvenStories === true ? { evenAndOddHeaders: true } : {})
   }
-  if (!isWordStories(targetStories)) throw new Error('Canonical target stories failed validation')
+  if (!isWordRichStories(targetStories)) throw new Error('Canonical target stories failed validation')
   const model: Record<string, unknown> = { ...baseline,
     attrs: { ...(baseline.attrs as Record<string, unknown> | undefined),
       wordSections: preparation.sections, wordStories: targetStories },
@@ -356,6 +336,19 @@ function provePlan(source: Buffer, candidate: Buffer, model: Record<string, unkn
     if (!isWordSection(actual)) throw new Error('Canonical structural proof found an invalid section')
     if (requested.titlePage !== undefined && (actual.titlePage ?? false) !== requested.titlePage) {
       throw new Error('Canonical structural proof found a stale title-page flag')
+    }
+    // Declared page numbering is compared before review; unmanaged sections
+    // keep their raw source bytes and stay absent in metadata.
+    if (requested.pageNumbering !== undefined &&
+      JSON.stringify(normalizePageNumbering(actual.pageNumbering)) !==
+      JSON.stringify(normalizePageNumbering(requested.pageNumbering))) {
+      throw new Error('Canonical structural proof found stale page-numbering metadata')
+    }
+    if ((actual.pageNumberingOpaque === true) !== (requested.pageNumberingOpaque === true)) {
+      throw new Error('Canonical structural proof found a stale page-numbering opaque marker')
+    }
+    if (JSON.stringify(actual.pageNumberingChapter ?? null) !== JSON.stringify(requested.pageNumberingChapter ?? null)) {
+      throw new Error('Canonical structural proof found stale chapter page-numbering metadata')
     }
     // Captured packages keep inheritance implicit; explicit slots must be
     // present with their exact targets and resolvable relationships.

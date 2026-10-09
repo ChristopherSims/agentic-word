@@ -9,7 +9,9 @@ import { useShallow } from 'zustand/react/shallow'
 
 type CloseMode = 'single' | 'others' | 'right' | 'all'
 
-export const TabBar: FC = () => {
+// Memo boundary: TabBar takes no props and reads the store through its own
+// structural subscriptions, so parent-driven per-keystroke re-renders bail out.
+const TabBarImpl: FC = () => {
   useAppStore(state => JSON.stringify(state.docTabs.map(tab =>
     [tab.id, tab.title, tab.isDirty, tab.type, tab.filePath])))
   const docTabs = useAppStore.getState().docTabs
@@ -359,3 +361,6 @@ export const TabBar: FC = () => {
     </>
   )
 }
+
+export const TabBar = React.memo(TabBarImpl)
+TabBar.displayName = 'TabBar'

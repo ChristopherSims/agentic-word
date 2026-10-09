@@ -40,18 +40,73 @@ export interface WordTableLayout {
   /** Preferred table width in twips; `pct` widths are preserved but not modeled. */
   width?: number
   styleId?: string
+  /** `w:jc` table alignment. Absent means the source value is preserved. */
+  alignment?: WordTableAlignment
 }
 export function isWordTableLayout(value: unknown): value is WordTableLayout {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const attrs = value as Record<string, unknown>
   if (attrs.version !== 1 || Object.keys(attrs).some(key =>
-    !['version', 'columns', 'layout', 'width', 'styleId'].includes(key))) return false
+    !['version', 'columns', 'layout', 'width', 'styleId', 'alignment'].includes(key))) return false
   if (!Array.isArray(attrs.columns) || attrs.columns.length > 64 ||
     !attrs.columns.every(column => Number.isInteger(column) && (column as number) > 0 && (column as number) <= 31680)) return false
   if (attrs.layout !== undefined && !['fixed', 'autofit'].includes(String(attrs.layout))) return false
   if (attrs.width !== undefined && (!Number.isInteger(attrs.width) || (attrs.width as number) <= 0 || (attrs.width as number) > 31680)) return false
   if (attrs.styleId !== undefined &&
     (typeof attrs.styleId !== 'string' || !attrs.styleId.length || attrs.styleId.length > 128 || /[\u0000-\u001F\u007F]/.test(attrs.styleId))) return false
+  if (attrs.alignment !== undefined && !wordTableAlignments.includes(String(attrs.alignment) as WordTableAlignment)) return false
+  return true
+}
+
+export const wordTableAlignments = ['left', 'center', 'right'] as const
+export type WordTableAlignment = (typeof wordTableAlignments)[number]
+
+/** Bounded `w:trPr` row properties carried on a `tableRow` node. */
+export interface WordRowHeight {
+  /** `w:trHeight w:val`, twips. */
+  twips: number
+  rule: 'auto' | 'atLeast' | 'exact'
+}
+export interface WordRowProperties {
+  version: 1
+  height?: WordRowHeight
+  /** `w:cantSplit`: the row may not break across pages. */
+  cantSplit?: true
+}
+export function isWordRowProperties(value: unknown): value is WordRowProperties {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const attrs = value as Record<string, unknown>
+  if (attrs.version !== 1 || Object.keys(attrs).some(key => !['version', 'height', 'cantSplit'].includes(key))) return false
+  if (attrs.height !== undefined) {
+    const height = attrs.height
+    if (!height || typeof height !== 'object' || Array.isArray(height)) return false
+    const entry = height as Record<string, unknown>
+    if (Object.keys(entry).some(key => !['twips', 'rule'].includes(key))) return false
+    if (!Number.isInteger(entry.twips) || (entry.twips as number) < 1 || (entry.twips as number) > 31680) return false
+    if (!['auto', 'atLeast', 'exact'].includes(String(entry.rule))) return false
+  }
+  if (attrs.cantSplit !== undefined && attrs.cantSplit !== true) return false
+  return true
+}
+
+/** Bounded `w:tcPr` cell properties carried on a `tableCell`/`tableHeader` node. */
+export interface WordCellProperties {
+  version: 1
+  /** `w:vAlign`. */
+  verticalAlign?: 'top' | 'center' | 'bottom'
+  /** `w:shd w:fill` as `#rrggbb`; `auto`/pattern values stay unmodeled. */
+  shading?: string
+  /** `w:noWrap`: the cell content never wraps. */
+  noWrap?: true
+}
+export function isWordCellProperties(value: unknown): value is WordCellProperties {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const attrs = value as Record<string, unknown>
+  if (attrs.version !== 1 || Object.keys(attrs).some(key =>
+    !['version', 'verticalAlign', 'shading', 'noWrap'].includes(key))) return false
+  if (attrs.verticalAlign !== undefined && !['top', 'center', 'bottom'].includes(String(attrs.verticalAlign))) return false
+  if (attrs.shading !== undefined && (typeof attrs.shading !== 'string' || !/^#[0-9a-f]{6}$/.test(attrs.shading))) return false
+  if (attrs.noWrap !== undefined && attrs.noWrap !== true) return false
   return true
 }
 
@@ -214,12 +269,33 @@ export interface WordMixedParagraphPublication {
   anchoredRuns?: WordAnchoredRunImage[]
   /** Ordered segments covering every physical source run. */
   segments: WordMixedRunSegment[]
+  /**
+   * Durable bindings for drawings INSERTED into the paragraph (no canonical
+   * provenance). Keyed by the index of their canonical-null segment so the
+   * next compile can re-verify the media and edit size/alt/media without a
+   * reimport. Absent for paragraphs with no inserted drawings.
+   */
+  insertedRuns?: WordInsertedRunBinding[]
+}
+/** Durable binding of one inserted (canonical-null) drawing run. */
+export interface WordInsertedRunBinding {
+  version: 1
+  /** Index into the publication `segments` array of this drawing. */
+  segment: number
+  binding: WordImageRunBinding
+}
+export function isWordInsertedRunBinding(value: unknown): value is WordInsertedRunBinding {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const attrs = value as Record<string, unknown>
+  if (attrs.version !== 1 || Object.keys(attrs).some(key => !['version', 'segment', 'binding'].includes(key))) return false
+  return Number.isInteger(attrs.segment) && (attrs.segment as number) >= 0 && (attrs.segment as number) < 64 &&
+    isWordImageRunBinding(attrs.binding)
 }
 export function isWordMixedParagraphPublication(value: unknown): value is WordMixedParagraphPublication {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const attrs = value as Record<string, unknown>
   if (attrs.version !== 1 || Object.keys(attrs).some(key =>
-    !['version', 'blockId', 'sourceHash', 'binding', 'anchoredRuns', 'segments'].includes(key))) return false
+    !['version', 'blockId', 'sourceHash', 'binding', 'anchoredRuns', 'segments', 'insertedRuns'].includes(key))) return false
   if (typeof attrs.blockId !== 'string' || !attrs.blockId.length || attrs.blockId.length > 200) return false
   if (!isChecksum(attrs.sourceHash) || !isWordImageParagraph(attrs.binding)) return false
   if (attrs.anchoredRuns !== undefined &&
@@ -232,6 +308,18 @@ export function isWordMixedParagraphPublication(value: unknown): value is WordMi
     if (segment.canonical === null) continue
     if (canonicals.has(segment.canonical)) return false
     canonicals.add(segment.canonical)
+  }
+  if (attrs.insertedRuns !== undefined) {
+    if (!Array.isArray(attrs.insertedRuns) || attrs.insertedRuns.length > 16 ||
+      !(attrs.insertedRuns as unknown[]).every(isWordInsertedRunBinding)) return false
+    const segments = attrs.segments as WordMixedRunSegment[]
+    const seen = new Set<number>()
+    for (const entry of attrs.insertedRuns as WordInsertedRunBinding[]) {
+      // Each binding must key a distinct canonical-null single-run segment.
+      const segment = segments[entry.segment]
+      if (!segment || segment.canonical !== null || segment.end !== segment.start + 1 || seen.has(entry.segment)) return false
+      seen.add(entry.segment)
+    }
   }
   return true
 }
@@ -294,10 +382,84 @@ export type WordAnchorAlignV = 'top' | 'center' | 'bottom' | 'inside' | 'outside
 export const MAX_ANCHOR_OFFSET_EMU = EMU_PER_PIXEL * 40000
 const isAnchorOffset = (value: unknown): value is number =>
   Number.isInteger(value) && Math.abs(value as number) <= MAX_ANCHOR_OFFSET_EMU
+
+/** `w:wrapText` side selection shared by wrapSquare/wrapTight/wrapThrough. */
+export const wordWrapTexts = ['bothSides', 'left', 'right', 'largest'] as const
+export type WordWrapText = (typeof wordWrapTexts)[number]
+/** Wrap distance attributes (`wp:anchor` distT/distB/distL/distR) in EMU. */
+export const MAX_WRAP_DISTANCE_EMU = EMU_PER_PIXEL * 1000
+/** `wp:effectExtent` overflow allowance in EMU (may be negative). */
+export const MAX_EFFECT_EXTENT_EMU = EMU_PER_PIXEL * 1000
+/** Bounded wrap-polygon point budget (start point + lineTo vertices). */
+export const MAX_WRAP_POLYGON_POINTS = 64
+const isDistance = (value: unknown): value is number =>
+  Number.isInteger(value) && Math.abs(value as number) <= MAX_WRAP_DISTANCE_EMU
+const isEffectExtent = (value: unknown): value is number =>
+  Number.isInteger(value) && Math.abs(value as number) <= MAX_EFFECT_EXTENT_EMU
+
+/**
+ * Read-only anchored drawing geometry: the wrap side selection, wrap
+ * distances, effect extents and the wrap polygon of a captured drawing.
+ * Captured for inspection and preservation; polygon edits always refuse.
+ */
+export interface WordWrapPolygon {
+  /** Local coordinate space (`wp:wrapPolygon` start point space), EMU. */
+  width: number
+  height: number
+  /** Closed outline vertices in local coordinates (bounded, may be negative). */
+  points: Array<{ x: number; y: number }>
+}
+export interface WordAnchorGeometry {
+  version: 1
+  wrapText?: WordWrapText
+  distance?: { top: number; bottom: number; left: number; right: number }
+  effectExtent?: { left: number; top: number; right: number; bottom: number }
+  polygon?: WordWrapPolygon
+}
+export function isWordAnchorGeometry(value: unknown): value is WordAnchorGeometry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const attrs = value as Record<string, unknown>
+  if (attrs.version !== 1 || Object.keys(attrs).some(key =>
+    !['version', 'wrapText', 'distance', 'effectExtent', 'polygon'].includes(key))) return false
+  if (attrs.wrapText !== undefined && !wordWrapTexts.includes(String(attrs.wrapText) as WordWrapText)) return false
+  if (attrs.distance !== undefined) {
+    const distance = attrs.distance
+    if (!distance || typeof distance !== 'object' || Array.isArray(distance)) return false
+    const entry = distance as Record<string, unknown>
+    if (Object.keys(entry).length !== 4 || Object.keys(entry).some(key => !['top', 'bottom', 'left', 'right'].includes(key))) return false
+    if (!['top', 'bottom', 'left', 'right'].every(key => isDistance(entry[key]))) return false
+  }
+  if (attrs.effectExtent !== undefined) {
+    const extent = attrs.effectExtent
+    if (!extent || typeof extent !== 'object' || Array.isArray(extent)) return false
+    const entry = extent as Record<string, unknown>
+    if (Object.keys(entry).length !== 4 || Object.keys(entry).some(key => !['left', 'top', 'right', 'bottom'].includes(key))) return false
+    if (!['left', 'top', 'right', 'bottom'].every(key => isEffectExtent(entry[key]))) return false
+  }
+  if (attrs.polygon !== undefined) {
+    const polygon = attrs.polygon
+    if (!polygon || typeof polygon !== 'object' || Array.isArray(polygon)) return false
+    const entry = polygon as Record<string, unknown>
+    if (Object.keys(entry).some(key => !['width', 'height', 'points'].includes(key))) return false
+    if (!Number.isInteger(entry.width) || (entry.width as number) < 0 || (entry.width as number) > EMU_PER_PIXEL * 10000) return false
+    if (!Number.isInteger(entry.height) || (entry.height as number) < 0 || (entry.height as number) > EMU_PER_PIXEL * 10000) return false
+    if (!Array.isArray(entry.points) || entry.points.length < 3 || entry.points.length > MAX_WRAP_POLYGON_POINTS) return false
+    return (entry.points as unknown[]).every(point => {
+      if (!point || typeof point !== 'object' || Array.isArray(point)) return false
+      const vertex = point as Record<string, unknown>
+      return Object.keys(vertex).length === 2 &&
+        Number.isInteger(vertex.x) && Math.abs(vertex.x as number) <= EMU_PER_PIXEL * 20000 &&
+        Number.isInteger(vertex.y) && Math.abs(vertex.y as number) <= EMU_PER_PIXEL * 20000
+    })
+  }
+  return true
+}
+
 /**
  * Bounded anchored-image edit contract. Only placement, wrap (polygon-free
- * modes), size, behindDoc and alt text are modeled; any new shape semantics
- * (rotation, effects, cropping, polygons, tight/through) refuse.
+ * modes), size, behindDoc, alt text and the polygon-free geometry attributes
+ * (`wrapText`, `distance`, `effectExtent`) are modeled; any new shape
+ * semantics (rotation, cropping, polygons, tight/through) refuse.
  */
 export interface WordAnchorEdit {
   version: 1
@@ -309,17 +471,34 @@ export interface WordAnchorEdit {
   alt?: string | null
   positionH?: { align?: WordAnchorAlignH; offsetEmu?: number }
   positionV?: { align?: WordAnchorAlignV; offsetEmu?: number }
+  /** Wrap side selection; only valid on the polygon-free wrap modes. */
+  wrapText?: WordWrapText
+  /** Partial wrap-distance edits (attributes of `wp:anchor`). */
+  distance?: { top?: number; bottom?: number; left?: number; right?: number }
+  /** Partial `wp:effectExtent` edits. */
+  effectExtent?: { left?: number; top?: number; right?: number; bottom?: number }
+}
+const partial = (value: unknown, keys: readonly string[], guard: (entry: unknown) => boolean): boolean => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const entry = value as Record<string, unknown>
+  const present = Object.keys(entry)
+  if (!present.length || present.some(key => !keys.includes(key))) return false
+  return present.every(key => guard(entry[key]))
 }
 export function isWordAnchorEdit(value: unknown): value is WordAnchorEdit {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const attrs = value as Record<string, unknown>
   if (attrs.version !== 1 || Object.keys(attrs).some(key =>
-    !['version', 'wrap', 'behindDoc', 'widthEmu', 'heightEmu', 'alt', 'positionH', 'positionV'].includes(key))) return false
+    !['version', 'wrap', 'behindDoc', 'widthEmu', 'heightEmu', 'alt', 'positionH', 'positionV',
+      'wrapText', 'distance', 'effectExtent'].includes(key))) return false
   if (attrs.wrap !== undefined && !(wordAnchorSafeWraps as readonly string[]).includes(String(attrs.wrap))) return false
   if (attrs.behindDoc !== undefined && typeof attrs.behindDoc !== 'boolean') return false
   if (attrs.widthEmu !== undefined && !isEmu(attrs.widthEmu)) return false
   if (attrs.heightEmu !== undefined && !isEmu(attrs.heightEmu)) return false
   if (attrs.alt !== undefined && attrs.alt !== null && !isAltText(attrs.alt)) return false
+  if (attrs.wrapText !== undefined && !wordWrapTexts.includes(String(attrs.wrapText) as WordWrapText)) return false
+  if (attrs.distance !== undefined && !partial(attrs.distance, ['top', 'bottom', 'left', 'right'], isDistance)) return false
+  if (attrs.effectExtent !== undefined && !partial(attrs.effectExtent, ['left', 'top', 'right', 'bottom'], isEffectExtent)) return false
   const position = (entry: unknown, aligns: readonly string[]): boolean => {
     if (entry === undefined) return true
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false

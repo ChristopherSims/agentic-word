@@ -15,6 +15,7 @@ import {
   isWordImageBinding, isWordNotes, isWordMixedParagraphPublication, isWordAnchoredPublication,
   type WordImageBinding, type WordNotes, type WordMixedParagraphPublication, type WordAnchoredPublication
 } from '../../shared/ooxml-complex-content'
+import { isWordAnchoredDrawingPublication, type WordAnchoredDrawingPublication } from '../../shared/ooxml-anchored-drawings'
 
 export interface WordDerivedPublication {
   /** Derived note publication metadata (allocated ids, part checksums). */
@@ -30,7 +31,7 @@ export interface WordDerivedPublication {
    */
   mixedParagraphs?: Record<string, WordMixedParagraphPublication>
   /** Derived standalone anchored-image bindings keyed by trusted blockId. */
-  anchoredRuns?: Record<string, WordAnchoredPublication>
+  anchoredRuns?: Record<string, WordAnchoredPublication | WordAnchoredDrawingPublication>
 }
 
 /** Bounded string-keyed record check shared by the keyed derived maps. */
@@ -49,6 +50,7 @@ export function isWordDerivedPublication(value: unknown): value is WordDerivedPu
   if (derived.notes !== undefined && !isWordNotes(derived.notes)) return false
   if (derived.images !== undefined && !keyedMap(derived.images, isWordImageBinding)) return false
   if (derived.mixedParagraphs !== undefined && !keyedMap(derived.mixedParagraphs, isWordMixedParagraphPublication)) return false
-  if (derived.anchoredRuns !== undefined && !keyedMap(derived.anchoredRuns, isWordAnchoredPublication)) return false
+  if (derived.anchoredRuns !== undefined && !keyedMap(derived.anchoredRuns,
+    entry => isWordAnchoredPublication(entry) || isWordAnchoredDrawingPublication(entry))) return false
   return true
 }

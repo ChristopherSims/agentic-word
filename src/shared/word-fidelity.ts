@@ -2,7 +2,7 @@ import { Extension, Node, mergeAttributes } from '@tiptap/core'
 import { isWordStyleId, isWordParagraphFormat, wordParagraphCss } from './word-formatting'
 import { isWordNumbering, isWordNumberingLabel, parseWordNumberingDataAttr, wordNumberingDataAttr } from './ooxml-numbering'
 import { isWordStyleDisplay, isWordStyleSummary, wordStyleDisplayCss } from './ooxml-style-metadata'
-import { isWordTableLayout, isWordImageBinding, isWordNotes, isWordNoteBodyRef } from './ooxml-complex-content'
+import { isWordTableLayout, isWordImageBinding, isWordNotes, isWordNoteBodyRef, isWordRowProperties, isWordCellProperties } from './ooxml-complex-content'
 import { isWordAnnotations, isWordFields } from './ooxml-annotations'
 
 /** Source references are indexes, not XML or filesystem authority. Main verifies them. */
@@ -13,7 +13,8 @@ export const WordSourceReferences = Extension.create({
     attributes: { wordPageLayout: { default: null, rendered: false }, wordStories: { default: null, rendered: false },
       wordSections: { default: null, rendered: false }, wordStyles: { default: null, rendered: false },
       wordNotes: { default: null, rendered: false }, wordAnnotations: { default: null, rendered: false },
-      wordFields: { default: null, rendered: false } }
+      wordFields: { default: null, rendered: false }, wordStyleAssets: { default: null, rendered: false },
+      wordStoryFields: { default: null, rendered: false } }
   }, {
     types: ['paragraph', 'heading', 'pageBreak', 'table'],
     attributes: {
@@ -101,10 +102,37 @@ export const WordSourceReferences = Extension.create({
   }, {
     types: ['tableRow'],
     attributes: {
+      wordRowProperties: {
+        default: null,
+        parseHTML: element => {
+          try { const value = JSON.parse(element.getAttribute('data-word-row-properties') || 'null'); return isWordRowProperties(value) ? value : null } catch { return null }
+        },
+        renderHTML: attrs => isWordRowProperties(attrs.wordRowProperties) ? {
+          'data-word-row-properties': JSON.stringify(attrs.wordRowProperties),
+          style: [attrs.wordRowProperties.height ? `height:${attrs.wordRowProperties.height.twips / 15}px` : '',
+            attrs.wordRowProperties.cantSplit ? 'break-inside:avoid' : ''].filter(Boolean).join(';')
+        } : {}
+      },
       wordRepeatHeader: {
         default: null,
         parseHTML: element => element.getAttribute('data-word-repeat-header') === 'true' ? true : null,
         renderHTML: attrs => attrs.wordRepeatHeader === true ? { 'data-word-repeat-header': 'true' } : {}
+      }
+    }
+  }, {
+    types: ['tableCell', 'tableHeader'],
+    attributes: {
+      wordCellProperties: {
+        default: null,
+        parseHTML: element => {
+          try { const value = JSON.parse(element.getAttribute('data-word-cell-properties') || 'null'); return isWordCellProperties(value) ? value : null } catch { return null }
+        },
+        renderHTML: attrs => isWordCellProperties(attrs.wordCellProperties) ? {
+          'data-word-cell-properties': JSON.stringify(attrs.wordCellProperties),
+          style: [attrs.wordCellProperties.shading ? `background-color:${attrs.wordCellProperties.shading}` : '',
+            attrs.wordCellProperties.verticalAlign ? `vertical-align:${attrs.wordCellProperties.verticalAlign === 'center' ? 'middle' : attrs.wordCellProperties.verticalAlign}` : '',
+            attrs.wordCellProperties.noWrap ? 'white-space:nowrap' : ''].filter(Boolean).join(';')
+        } : {}
       }
     }
   }, {

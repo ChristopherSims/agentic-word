@@ -40,6 +40,111 @@ export interface WordColumns {
   widths?: WordColumnWidth[]
 }
 
+/**
+ * Bounded native page-number formats (`w:fmt` domain this editor manages).
+ * Unsupported source formats are preserved raw and fail closed on edit.
+ */
+export const WORD_SECTION_PAGE_NUMBER_FORMATS =
+  ['decimal', 'decimalZero', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter'] as const
+export type WordPageNumberFormat = typeof WORD_SECTION_PAGE_NUMBER_FORMATS[number]
+/**
+ * `w:start` domain: OOXML ST_DecimalNumber is nonnegative; Word's UI maximum
+ * is 32767. An explicit 0 is legal (Word's front-matter convention) and means
+ * "start at zero", while an absent start means inherit/sequential — removal
+ * never forces 1.
+ */
+export const WORD_SECTION_PAGE_START_MAX = 32767
+
+/** Native section page-numbering declaration (`w:pgNumType` managed attributes). */
+export interface WordSectionPageNumbering {
+  /** Explicit restart value 0..32767; absent means continue the previous section's numbering. */
+  start?: number
+  /** Display format; absent leaves the effective inherited/default format undeclared. */
+  format?: WordPageNumberFormat
+}
+
+export function isWordPageNumberFormat(value: unknown): value is WordPageNumberFormat {
+  return typeof value === 'string' && (WORD_SECTION_PAGE_NUMBER_FORMATS as readonly string[]).includes(value)
+}
+
+/**
+ * `w:chapSep` separators this editor models. Word also writes legacy/unknown
+ * tokens (for example a numeric value); those are preserved raw and reported as
+ * an unmodeled separator (`null`) instead of being normalized.
+ */
+export const WORD_CHAPTER_SEPARATORS = ['hyphen', 'period', 'colon', 'emDash', 'enDash'] as const
+export type WordChapterSeparator = typeof WORD_CHAPTER_SEPARATORS[number]
+export const isWordChapterSeparator = (value: unknown): value is WordChapterSeparator =>
+  typeof value === 'string' && (WORD_CHAPTER_SEPARATORS as readonly string[]).includes(value)
+
+/**
+ * Read-only capture of a chapter-composite `w:pgNumType`
+ * (`w:chapStyle`/`w:chapSep`). Fully modeled for capture, byte-preserving
+ * render and section-semantics proof; display stays fail-closed
+ * (`pageNumberingOpaque`) because the chapter counter is not derivable from
+ * the section declaration alone. Never authored: only a fresh source import
+ * may set it, and rendering verifies it against the captured element.
+ */
+export interface WordSectionPageNumberingChapter {
+  /** Heading style number supplying the chapter counter (1-9). */
+  style: number
+  /** Modeled separator; `null` when the captured token is not in the modeled set. */
+  separator: WordChapterSeparator | null
+}
+
+export const isWordSectionPageNumberingChapter = (value: unknown): value is WordSectionPageNumberingChapter => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const chapter = value as Record<string, unknown>
+  if (Object.keys(chapter).some(key => !['style', 'separator'].includes(key))) return false
+  if (!Number.isInteger(chapter.style) || (chapter.style as number) < 1 || (chapter.style as number) > 9) return false
+  return chapter.separator === null || isWordChapterSeparator(chapter.separator)
+}
+
+export function isWordSectionPageNumbering(value: unknown): value is WordSectionPageNumbering {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const attrs = value as Record<string, unknown>
+  if (Object.keys(attrs).some(key => !['start', 'format'].includes(key))) return false
+  if (attrs.start !== undefined &&
+    (!Number.isInteger(attrs.start) || (attrs.start as number) < 0 || (attrs.start as number) > WORD_SECTION_PAGE_START_MAX)) return false
+  return attrs.format === undefined || isWordPageNumberFormat(attrs.format)
+}
+
+/**
+ * Empty declarations normalize to absent. Explicit decimal is not equivalent
+ * to inheritance: it resets a preceding Roman/alphabetic format.
+ */
+export function normalizePageNumbering(value: WordSectionPageNumbering | undefined):
+  { start: number | null; format: WordPageNumberFormat | null } | null {
+  if (!isWordSectionPageNumbering(value)) {
+    if (value === undefined) return null
+    throw new Error('Invalid Word section page numbering')
+  }
+  const start = value.start ?? null
+  const format = value.format ?? null
+  if (start === null && format === null) return null
+  return { start, format }
+}
+
+/**
+ * Word semantics for display: the format carries forward from the nearest
+ * previous declaration; an explicit start resets the counter only on the
+ * declaring section (null = continue sequentially). Layout resolves the
+ * display number; formats whose domain cannot represent a value (e.g. Roman
+ * 0) are refused at preview, never silently substituted.
+ */
+export function effectivePageNumbering(sections: WordSections, index: number):
+  { start: number | null; format: WordPageNumberFormat } {
+  if (!isWordSections(sections) || !Number.isInteger(index) || index < 0 || index >= sections.sections.length) {
+    throw new Error('Invalid Word section page-numbering resolution')
+  }
+  let format: WordPageNumberFormat = 'decimal'
+  for (let current = 0; current <= index; current++) {
+    const declared = sections.sections[current].pageNumbering
+    if (declared?.format) format = declared.format
+  }
+  return { start: sections.sections[index].pageNumbering?.start ?? null, format }
+}
+
 export interface WordSectionStorySlot {
   kind: 'header' | 'footer'
   variant: 'default' | 'first' | 'even'
@@ -68,6 +173,36 @@ export interface WordSection {
   columns?: WordColumns
   /** `w:titlePg`: this section has a distinct first-page header/footer. */
   titlePage?: boolean
+  /**
+   * Declared native page-numbering (`w:pgNumType`). Absent means unmanaged:
+   * captured sources keep their raw element byte-for-byte and authored output
+   * declares nothing (never an inferred restart). An explicit empty object
+   * removes managed restart/format attributes — the section inherits the
+   * running counter — while unknown source attributes (chapter composites)
+   * stay raw.
+   */
+  pageNumbering?: WordSectionPageNumbering
+  /**
+   * Source-bound read-only marker (metadata only, never serialized): the
+   * captured `w:pgNumType` carries display-affecting state this editor does
+   * not model — unsupported/malformed managed values, nonempty content, or
+   * chapter composites (`w:chapStyle`/`w:chapSep`, even when start/fmt are
+   * valid and imported). Layout must fail closed on this marker rather than
+   * invent a numeric label. Strictly `true` when present; only a fresh
+   * source import may set it and proofs reject any mismatch.
+   */
+  pageNumberingOpaque?: true
+  /**
+   * Captured chapter-composite numbering metadata (`w:chapStyle`/`w:chapSep`),
+   * read-only and source-bound. Present only when a fresh source import found
+   * a bounded `w:chapStyle` (1-9); `separator` is null when the captured
+   * `w:chapSep` token is outside the modeled set (its raw attribute is still
+   * preserved byte-exactly). Authored sections can never declare it and
+   * rendering verifies it against the captured element, so it can never be
+   * forged or cleared; display still fails closed through
+   * `pageNumberingOpaque`.
+   */
+  pageNumberingChapter?: WordSectionPageNumberingChapter
   /**
    * Explicit header/footer references of this section only. A kind/variant
    * slot absent here inherits the effective story from the previous section
@@ -136,11 +271,14 @@ export function isWordSection(value: unknown): value is WordSection {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const attrs = value as Record<string, unknown>
   if (attrs.version !== 1 ||
-    Object.keys(attrs).some(key => !['version', 'breakType', 'layout', 'columns', 'titlePage', 'stories', 'anchor'].includes(key))) return false
+    Object.keys(attrs).some(key => !['version', 'breakType', 'layout', 'columns', 'titlePage', 'stories', 'anchor', 'pageNumbering', 'pageNumberingOpaque', 'pageNumberingChapter'].includes(key))) return false
   if (attrs.breakType !== undefined && !isWordSectionBreakType(attrs.breakType)) return false
   if (attrs.layout !== null && !isWordPageLayout(attrs.layout)) return false
   if (attrs.columns !== undefined && !isWordColumns(attrs.columns)) return false
   if (attrs.titlePage !== undefined && typeof attrs.titlePage !== 'boolean') return false
+  if (attrs.pageNumbering !== undefined && !isWordSectionPageNumbering(attrs.pageNumbering)) return false
+  if (attrs.pageNumberingOpaque !== undefined && attrs.pageNumberingOpaque !== true) return false
+  if (attrs.pageNumberingChapter !== undefined && !isWordSectionPageNumberingChapter(attrs.pageNumberingChapter)) return false
   if (attrs.anchor !== undefined &&
     (!Number.isInteger(attrs.anchor) || (attrs.anchor as number) < -1 || (attrs.anchor as number) > 10000)) return false
   if (attrs.stories !== undefined) {
@@ -216,7 +354,13 @@ export function sameSectionSemantics(a: WordSection, b: WordSection): boolean {
       .filter(([, entry]) => entry !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, entry]) => [key, stable(entry)])) : value
   const normalize = (section: WordSection) => JSON.stringify(stable({
     ...section, anchor: undefined, breakType: section.breakType || 'nextPage', titlePage: section.titlePage === true,
-    stories: section.stories || [], layout: section.layout ? {
+    stories: section.stories || [], pageNumbering: normalizePageNumbering(section.pageNumbering),
+    pageNumberingOpaque: section.pageNumberingOpaque === true,
+    pageNumberingChapter: section.pageNumberingChapter ? {
+      style: section.pageNumberingChapter.style,
+      separator: section.pageNumberingChapter.separator ?? null
+    } : null,
+    layout: section.layout ? {
       ...section.layout, header: section.layout.header ?? 720, footer: section.layout.footer ?? 720, gutter: section.layout.gutter || 0
     } : null,
     columns: section.columns ? { ...section.columns, separator: section.columns.separator === true,

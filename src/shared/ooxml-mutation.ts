@@ -14,10 +14,13 @@ import { isWordCatalogOperation, type WordCatalogOperation } from './ooxml-annot
 import { isWordStyleEditPlan, type WordStyleEditOp } from './ooxml-style-edit'
 import { isWordSections, type WordSections } from './ooxml-sections'
 import type { WordStory } from './word-stories'
+import { isWordStyleAuthoringPlan, type WordStyleAuthoringOp } from './ooxml-style-authoring'
+import { isWordStoryFieldOperation, type WordStoryFieldOperation } from './word-story-fields'
+import { isWordRichStoryOperation, type WordRichStoryOperation } from './word-story-rich-request'
 
 export const OOXML_MUTATION_REQUEST_VERSION = 1
 
-export type OoxmlMutationDomain = 'annotation' | 'section' | 'style'
+export type OoxmlMutationDomain = 'annotation' | 'section' | 'style' | 'styleAuthoring' | 'storyField' | 'storyRich'
 
 /** Placement of a new story draft into the TARGET section catalog. */
 export interface OoxmlStoryPlacementRequest {
@@ -44,6 +47,9 @@ export type OoxmlMutationDomainRequest =
   | { version: typeof OOXML_MUTATION_REQUEST_VERSION; domain: 'annotation'; operation: WordCatalogOperation }
   | { version: typeof OOXML_MUTATION_REQUEST_VERSION; domain: 'section'; intents: OoxmlStructuralIntentsRequest }
   | { version: typeof OOXML_MUTATION_REQUEST_VERSION; domain: 'style'; ops: WordStyleEditOp[] }
+  | { version: typeof OOXML_MUTATION_REQUEST_VERSION; domain: 'styleAuthoring'; ops: WordStyleAuthoringOp[] }
+  | { version: typeof OOXML_MUTATION_REQUEST_VERSION; domain: 'storyField'; operation: WordStoryFieldOperation }
+  | { version: typeof OOXML_MUTATION_REQUEST_VERSION; domain: 'storyRich'; operation: WordRichStoryOperation }
 
 const SAFE_ID = /^[a-zA-Z0-9_-]{1,128}$/
 
@@ -100,6 +106,16 @@ export const isOoxmlMutationDomainRequest = (value: unknown): value is OoxmlMuta
         Array.isArray(request.ops) && request.ops.length > 0 &&
         // Reuse the plan validator's per-op fail-closed checks.
         isWordStyleEditPlan({ version: 1, checksum: 'sha256:' + '0'.repeat(64), ops: request.ops })
+    case 'styleAuthoring':
+      return Object.keys(request).every(key => ['version', 'domain', 'ops'].includes(key)) &&
+        Array.isArray(request.ops) && request.ops.length > 0 &&
+        isWordStyleAuthoringPlan({ version: 1, checksum: 'sha256:' + '0'.repeat(64), ops: request.ops })
+    case 'storyField':
+      return Object.keys(request).every(key => ['version', 'domain', 'operation'].includes(key)) &&
+        isWordStoryFieldOperation(request.operation)
+    case 'storyRich':
+      return Object.keys(request).every(key => ['version', 'domain', 'operation'].includes(key)) &&
+        isWordRichStoryOperation(request.operation)
     default:
       return false
   }

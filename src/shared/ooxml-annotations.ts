@@ -107,6 +107,36 @@ export type WordCommentStatus = typeof wordCommentStatuses[number]
 export const isWordCommentStatus = (value: unknown): value is WordCommentStatus =>
   typeof value === 'string' && (wordCommentStatuses as readonly string[]).includes(value)
 
+/**
+ * Hex paragraph identity used by modern Word comment threading
+ * (`w14:paraId` on the comment's first body paragraph, mirrored by
+ * `w15:commentEx` in `commentsExtended.xml`).
+ */
+export const isWordCommentParaId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9A-Fa-f]{8}$/.test(value)
+
+/**
+ * Captured modern-comments thread metadata for one comment. Captured only
+ * when the comments-part ↔ commentsExtended linkage is unambiguous on both
+ * sides; otherwise the part stays preserved verbatim and `thread` is absent.
+ * `done` mirrors the native resolved flag (`w15:done`); `paraIdParent` marks
+ * a reply in a captured thread (replies are never status-edited).
+ */
+export interface WordCommentThread {
+  paraId: string
+  paraIdParent: string | null
+  done: boolean
+}
+
+export const isWordCommentThread = (value: unknown): value is WordCommentThread => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
+  const thread = value as Record<string, unknown>
+  if (Object.keys(thread).some(key => !['paraId', 'paraIdParent', 'done'].includes(key))) return false
+  return isWordCommentParaId(thread.paraId) &&
+    (thread.paraIdParent === null || isWordCommentParaId(thread.paraIdParent)) &&
+    typeof thread.done === 'boolean'
+}
+
 export interface WordComment {
   /** Stable document-owned identity (e.g. `comment-<n>`), unique in the catalog. */
   id: string
@@ -124,10 +154,17 @@ export interface WordComment {
   bodyChecksum: string | null
   /** Anchored text ranges; may be empty for orphan comment definitions. */
   anchors: WordAnnotationAnchor[]
+  /**
+   * Captured modern-comment thread metadata (commentsExtended linkage).
+   * Absent or null when the document has no trustworthy thread capture
+   * (classic comments, ambiguous linkage, or a load path without the
+   * commentsExtended part); the source part is preserved verbatim either way.
+   */
+  thread?: WordCommentThread | null
 }
 
 export const MAX_WORD_COMMENTS = 1000
-const commentKeys = ['id', 'sourceId', 'author', 'initials', 'date', 'status', 'text', 'editableBody', 'bodyChecksum', 'anchors']
+const commentKeys = ['id', 'sourceId', 'author', 'initials', 'date', 'status', 'text', 'editableBody', 'bodyChecksum', 'anchors', 'thread']
 export const isWordComment = (value: unknown): value is WordComment => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const comment = value as Record<string, unknown>
@@ -142,6 +179,7 @@ export const isWordComment = (value: unknown): value is WordComment => {
   if (typeof comment.editableBody !== 'boolean') return false
   if (comment.bodyChecksum !== null && !isChecksum(comment.bodyChecksum)) return false
   if (comment.editableBody && comment.bodyChecksum !== null) return false
+  if (comment.thread !== undefined && comment.thread !== null && !isWordCommentThread(comment.thread)) return false
   return isAnchorList(comment.anchors, 200)
 }
 
@@ -415,17 +453,33 @@ const isHash64 = (value: unknown): value is string => typeof value === 'string' 
 export type WordCatalogOperation =
   | { op: 'comment-create'; id: string; anchor: WordAnnotationAnchor;
       author: string | null; initials: string | null; date: string | null; text: string }
+  | { op: 'comment-create-range'; id: string; startBlockId: string; startOffset: number;
+      endBlockId: string; endOffset: number;
+      author: string | null; initials: string | null; date: string | null; text: string }
   | { op: 'comment-delete'; id: string }
   | { op: 'comment-text'; id: string; text: string }
   | { op: 'comment-move'; id: string; anchor: WordAnnotationAnchor }
+  | { op: 'comment-move-range'; id: string; startBlockId: string; startOffset: number;
+      endBlockId: string; endOffset: number }
+  | { op: 'comment-status'; id: string; status: WordCommentStatus }
+  | { op: 'revision-insert'; id: string; blockId: string; offset: number; text: string;
+      author: string | null; date: string | null }
+  | { op: 'revision-delete-range'; id: string; startBlockId: string; startOffset: number;
+      endBlockId: string; endOffset: number; author: string | null; date: string | null }
   | { op: 'revision-resolve'; id: string; action: 'accept' | 'reject' }
   | { op: 'field-cache'; scope: WordFieldScope; id: string; cached: string }
   | { op: 'citation-author'; blockId: string; source: WordCitationSource; displayText: string }
 
 export const wordCatalogOperationKinds = [
-  'comment-create', 'comment-delete', 'comment-text', 'comment-move',
-  'revision-resolve', 'field-cache', 'citation-author'
+  'comment-create', 'comment-create-range', 'comment-delete', 'comment-text',
+  'comment-move', 'comment-move-range', 'comment-status',
+  'revision-resolve', 'revision-insert', 'revision-delete-range',
+  'field-cache', 'citation-author'
 ] as const
+
+/** Range boundary offsets address UTF-16 code units over a block's `w:t` text. */
+const isAnnotationOffset = (value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= 0 && (value as number) <= ANNOTATION_OFFSET_LIMIT
 
 export const isWordCatalogOperation = (value: unknown): value is WordCatalogOperation => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
@@ -439,6 +493,17 @@ export const isWordCatalogOperation = (value: unknown): value is WordCatalogOper
           (typeof operation.initials === 'string' && operation.initials.length <= 16 && hasNoControls(operation.initials))) &&
         (operation.date === null || isWordAnnotationDate(operation.date)) &&
         isWordCommentText(operation.text)
+    case 'comment-create-range':
+      return Object.keys(operation).every(key =>
+        ['op', 'id', 'startBlockId', 'startOffset', 'endBlockId', 'endOffset', 'author', 'initials', 'date', 'text'].includes(key)) &&
+        isWordAnnotationId(operation.id) &&
+        isAnnotationBlockId(operation.startBlockId) && isAnnotationBlockId(operation.endBlockId) &&
+        isAnnotationOffset(operation.startOffset) && isAnnotationOffset(operation.endOffset) &&
+        (operation.author === null || isWordAnnotationAuthor(operation.author)) &&
+        (operation.initials === null ||
+          (typeof operation.initials === 'string' && operation.initials.length <= 16 && hasNoControls(operation.initials))) &&
+        (operation.date === null || isWordAnnotationDate(operation.date)) &&
+        isWordCommentText(operation.text)
     case 'comment-delete':
       return Object.keys(operation).every(key => ['op', 'id'].includes(key)) && isWordAnnotationId(operation.id)
     case 'comment-text':
@@ -447,9 +512,34 @@ export const isWordCatalogOperation = (value: unknown): value is WordCatalogOper
     case 'comment-move':
       return Object.keys(operation).every(key => ['op', 'id', 'anchor'].includes(key)) &&
         isWordAnnotationId(operation.id) && isWordAnnotationAnchor(operation.anchor)
+    case 'comment-move-range':
+      return Object.keys(operation).every(key =>
+        ['op', 'id', 'startBlockId', 'startOffset', 'endBlockId', 'endOffset'].includes(key)) &&
+        isWordAnnotationId(operation.id) &&
+        isAnnotationBlockId(operation.startBlockId) && isAnnotationBlockId(operation.endBlockId) &&
+        isAnnotationOffset(operation.startOffset) && isAnnotationOffset(operation.endOffset)
+    case 'comment-status':
+      return Object.keys(operation).every(key => ['op', 'id', 'status'].includes(key)) &&
+        isWordAnnotationId(operation.id) && isWordCommentStatus(operation.status)
     case 'revision-resolve':
       return Object.keys(operation).every(key => ['op', 'id', 'action'].includes(key)) &&
         isWordAnnotationId(operation.id) && (operation.action === 'accept' || operation.action === 'reject')
+    case 'revision-insert':
+      return Object.keys(operation).every(key =>
+        ['op', 'id', 'blockId', 'offset', 'text', 'author', 'date'].includes(key)) &&
+        isWordAnnotationId(operation.id) && isAnnotationBlockId(operation.blockId) &&
+        isAnnotationOffset(operation.offset) &&
+        isWordCommentText(operation.text) && (operation.text as string).length >= 1 &&
+        (operation.author === null || isWordAnnotationAuthor(operation.author)) &&
+        (operation.date === null || isWordAnnotationDate(operation.date))
+    case 'revision-delete-range':
+      return Object.keys(operation).every(key =>
+        ['op', 'id', 'startBlockId', 'startOffset', 'endBlockId', 'endOffset', 'author', 'date'].includes(key)) &&
+        isWordAnnotationId(operation.id) &&
+        isAnnotationBlockId(operation.startBlockId) && isAnnotationBlockId(operation.endBlockId) &&
+        isAnnotationOffset(operation.startOffset) && isAnnotationOffset(operation.endOffset) &&
+        (operation.author === null || isWordAnnotationAuthor(operation.author)) &&
+        (operation.date === null || isWordAnnotationDate(operation.date))
     case 'field-cache':
       return Object.keys(operation).every(key => ['op', 'scope', 'id', 'cached'].includes(key)) &&
         isWordFieldScope(operation.scope) && isWordAnnotationId(operation.id) && isWordFieldCache(operation.cached)
@@ -511,6 +601,10 @@ export interface WordCatalogPreparationPlan {
   createdComments: Array<{ id: string; sourceId: string }>
   removedComments: Array<{ id: string; sourceId: string }>
   movedComments: Array<{ id: string; sourceId: string }>
+  /** Modern-comment resolve/reopen transitions applied via commentsExtended. */
+  resolvedComments: Array<{ id: string; sourceId: string; status: WordCommentStatus }>
+  /** Authored tracked changes with their allocated source identities. */
+  createdRevisions: Array<{ id: string; sourceId: string }>
   resolvedRevisions: Array<{ id: string; sourceId: string; action: 'accept' | 'reject' }>
   refreshedFields: Array<{ scope: WordFieldScope; id: string }>
   authoredCitation: { sourceKey: string; sourcesPart: string; createdPart: boolean } | null
@@ -535,8 +629,9 @@ export const isWordCatalogPreparationPlan = (value: unknown): value is WordCatal
   const plan = value as Record<string, unknown>
   const keys = ['format', 'version', 'documentId', 'sequence', 'nonce', 'sourcePackageHash', 'modelHash',
     'targetPackageHash', 'targetModelHash', 'operation', 'createdComments', 'removedComments', 'movedComments',
-    'resolvedRevisions', 'refreshedFields', 'authoredCitation', 'touchedBlockIds', 'changedParts', 'rebindings',
-    'bodyChanged', 'bodyModelPreserved', 'requiresModelReprojection', 'rebindOnly', 'digest']
+    'resolvedComments', 'createdRevisions', 'resolvedRevisions', 'refreshedFields', 'authoredCitation',
+    'touchedBlockIds', 'changedParts',
+    'rebindings', 'bodyChanged', 'bodyModelPreserved', 'requiresModelReprojection', 'rebindOnly', 'digest']
   if (Object.keys(plan).some(key => !keys.includes(key))) return false
   if (plan.format !== WORD_CATALOG_PREPARATION_FORMAT || plan.version !== WORD_CATALOG_PREPARATION_VERSION) return false
   for (const field of ['sourcePackageHash', 'modelHash', 'targetPackageHash', 'targetModelHash', 'digest'] as const) {
@@ -555,6 +650,10 @@ const isWordCatalogPlanTail = (plan: Record<string, unknown>): boolean => {
     Array.isArray(list) && list.length <= limit && list.every(isIdSourcePair)
   if (!pairs(plan.createdComments, MAX_WORD_COMMENTS) || !pairs(plan.removedComments, MAX_WORD_COMMENTS) ||
       !pairs(plan.movedComments, MAX_WORD_COMMENTS)) return false
+  if (!Array.isArray(plan.resolvedComments) || plan.resolvedComments.length > MAX_WORD_COMMENTS ||
+      !(plan.resolvedComments as unknown[]).every(entry =>
+        isIdSourcePair(entry) && isWordCommentStatus((entry as Record<string, unknown>).status))) return false
+  if (!pairs(plan.createdRevisions, MAX_WORD_REVISIONS)) return false
   if (!Array.isArray(plan.resolvedRevisions) || plan.resolvedRevisions.length > MAX_WORD_REVISIONS ||
       !(plan.resolvedRevisions as unknown[]).every(entry =>
         isIdSourcePair(entry) &&
@@ -619,6 +718,10 @@ export interface WordCanonicalCatalogPlan {
   createdComments: Array<{ id: string; sourceId: string }>
   removedComments: Array<{ id: string; sourceId: string }>
   movedComments: Array<{ id: string; sourceId: string }>
+  /** Modern-comment resolve/reopen transitions applied via commentsExtended. */
+  resolvedComments: Array<{ id: string; sourceId: string; status: WordCommentStatus }>
+  /** Authored tracked changes with their allocated source identities. */
+  createdRevisions: Array<{ id: string; sourceId: string }>
   resolvedRevisions: Array<{ id: string; sourceId: string; action: 'accept' | 'reject' }>
   refreshedFields: Array<{ scope: WordFieldScope; id: string }>
   authoredCitation: { sourceKey: string; sourcesPart: string; createdPart: boolean } | null
@@ -642,8 +745,9 @@ export const isWordCanonicalCatalogPlan = (value: unknown): value is WordCanonic
   const plan = value as Record<string, unknown>
   const keys = ['format', 'version', 'documentId', 'sequence', 'nonce', 'sourcePackageHash', 'sourcePartsDigest',
     'modelHash', 'catalogDigest', 'targetPackageHash', 'targetPartsDigest', 'targetModelHash', 'targetCatalogDigest',
-    'operation', 'createdComments', 'removedComments', 'movedComments', 'resolvedRevisions', 'refreshedFields',
-    'authoredCitation', 'touchedBlockIds', 'changedParts', 'rebindings', 'rekeyedNodeIds', 'freshNodeIds',
+    'operation', 'createdComments', 'removedComments', 'movedComments', 'resolvedComments', 'createdRevisions',
+    'resolvedRevisions', 'refreshedFields', 'authoredCitation', 'touchedBlockIds', 'changedParts', 'rebindings',
+    'rekeyedNodeIds', 'freshNodeIds',
     'bodyChanged', 'bodyModelPreserved', 'requiresModelReprojection', 'rebindOnly', 'digest']
   if (Object.keys(plan).some(key => !keys.includes(key))) return false
   if (plan.format !== WORD_CANONICAL_PREPARATION_FORMAT || plan.version !== WORD_CANONICAL_PREPARATION_VERSION) return false

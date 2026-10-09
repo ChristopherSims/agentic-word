@@ -14,6 +14,7 @@
  * imported here.
  */
 import { isWordPageLayout, type WordPageLayout } from '../../shared/word-formatting'
+import { formatWordPageNumber } from '../../shared/ooxml-page-number'
 
 export type OoxmlStoryVariant = 'default' | 'first' | 'even'
 export type OoxmlStoryKind = 'header' | 'footer'
@@ -21,11 +22,23 @@ export type OoxmlStoryKind = 'header' | 'footer'
 /** How a section starts relative to the previous one (Word `w:type`). */
 export type OoxmlSectionStartType = 'nextPage' | 'continuous' | 'oddPage' | 'evenPage'
 
+/** One unequal-width column entry (Word `w:cols` with `w:equalWidth` off). */
+export interface OoxmlLayoutColumnWidth {
+  /** Column width in twips. */
+  width: number
+  /** Trailing gap before the next column in twips; overrides `space`. Ignored on the last column. */
+  space?: number
+}
+
 /**
- * Equal-width multi-column section layout (Word `w:cols` with
- * `w:equalWidth` on). Unequal-width column sets are approximated to equal
- * widths by the caller with an explicit `unequal-columns-approximated`
- * warning; this module never measures unequal columns silently.
+ * Multi-column section layout (Word `w:cols`). Equal-width sets use `count`
+ * and `space`; unequal sets additionally carry `widths` (one entry per
+ * column, matching the shared `WordColumns.widths` contract). Unequal sets
+ * are packed by the measured column-slot packer at each column's ACTUAL
+ * width — never approximated to equal widths. Widths whose sum (plus gaps)
+ * exceeds the section content box are refused outright at validation;
+ * a positive residual is left as trailing slack on the right (Word packs
+ * explicit column widths from the left edge).
  */
 export interface OoxmlLayoutColumns {
   /** Column count, 2..45 (1 is equivalent to no columns). */
@@ -34,7 +47,12 @@ export interface OoxmlLayoutColumns {
   space?: number
   /** `w:sep`: draw a vertical separator rule between columns. */
   separator?: boolean
+  /** Per-column widths in twips (unequal sets only); length must equal `count`. */
+  widths?: OoxmlLayoutColumnWidth[]
 }
+
+/** Word `w:pgNumType w:fmt` display formats for page numbers. */
+export type OoxmlPageNumberFormat = 'decimal' | 'decimalZero' | 'upperRoman' | 'lowerRoman' | 'upperLetter' | 'lowerLetter'
 
 /** One document section as a layout input. HTML must already be sanitized. */
 export interface OoxmlLayoutSection {
@@ -50,6 +68,8 @@ export interface OoxmlLayoutSection {
   titlePage?: boolean
   /** Restart displayed page numbering at this value (Word pgNumType start). */
   pageNumberStart?: number
+  /** Display format for page numbers (Word pgNumType fmt). Default decimal. */
+  pageNumberFormat?: OoxmlPageNumberFormat
 }
 
 /** Pre-rendered, sanitized story HTML per variant. Missing variant = not authored. */
@@ -115,31 +135,71 @@ export function geometriesEqual(a: WordPageLayout, b: WordPageLayout): boolean {
 
 const normalizeColumns = (columns?: OoxmlLayoutColumns) =>
   !columns || columns.count <= 1 ? null :
-    { count: columns.count, space: columns.space ?? 720, separator: columns.separator === true }
+    {
+      count: columns.count, space: columns.space ?? 720, separator: columns.separator === true,
+      widths: columns.widths
+        ? columns.widths.map(column => ({ width: column.width, space: column.space }))
+        : null
+    }
 
 /** Column-spec equality for flow merging (single-column ≡ absent). */
 export function columnsEqual(a?: OoxmlLayoutColumns, b?: OoxmlLayoutColumns): boolean {
   const x = normalizeColumns(a)
   const y = normalizeColumns(b)
   if (x === null || y === null) return x === y
-  return x.count === y.count && x.space === y.space && x.separator === y.separator
+  if (x.count !== y.count || x.space !== y.space || x.separator !== y.separator) return false
+  if (x.widths === null || y.widths === null) return x.widths === y.widths
+  return x.widths.length === y.widths.length &&
+    x.widths.every((column, index) =>
+      column.width === y.widths![index].width && (column.space ?? null) === (y.widths![index].space ?? null))
 }
 
 export interface OoxmlColumnGeometryPx {
-  /** Width of one text column in CSS px. */
+  /**
+   * Width of one text column in CSS px (equal sets). For unequal sets this
+   * is the equal-share width kept for legacy callers; use `widths` instead.
+   */
   columnWidth: number
-  /** Gap between columns in CSS px. */
+  /** Default gap between columns in CSS px. */
   gap: number
   /** Text columns per page (one "page row" = perPage columns). */
   perPage: number
   separator: boolean
+  /** Unequal sets: actual per-column widths in CSS px (length `perPage`). */
+  widths?: number[]
+  /** Unequal sets: actual per-gap widths in CSS px (length `perPage - 1`). */
+  gaps?: number[]
+}
+
+/** True when the column set carries explicit unequal widths. */
+export function columnsAreUnequal(columns?: OoxmlLayoutColumns): boolean {
+  return !!columns && columns.count > 1 && Array.isArray(columns.widths)
+}
+
+/**
+ * Strict unequal-width budget check. Returns the residual content-box width
+ * in twips (≥ 0: trailing slack left empty on the right, matching Word's
+ * left-packed explicit column widths; < 0: the widths do not fit and must
+ * be REFUSED, never silently equalized). Returns null for equal sets.
+ */
+export function unequalColumnResidualTwips(geometry: WordPageLayout, columns?: OoxmlLayoutColumns): number | null {
+  const normalized = normalizeColumns(columns)
+  if (!normalized || !normalized.widths) return null
+  const boxTwips = geometry.width - geometry.left - geometry.right - (geometry.gutter || 0)
+  const widths = normalized.widths.reduce((sum, column) => sum + column.width, 0)
+  let gaps = 0
+  for (let index = 0; index < normalized.count - 1; index++) {
+    gaps += normalized.widths[index].space ?? normalized.space
+  }
+  return boxTwips - widths - gaps
 }
 
 /**
  * Fragmentation geometry for a multi-column section: the content box splits
- * into `count` equal columns separated by `space`. Returns null for
- * single-column sections. Returns a degenerate (too-narrow) width that the
- * measured pass must refuse when columns cannot fit the content box.
+ * into `count` columns. Equal sets divide the box evenly; unequal sets use
+ * each column's actual width and per-column trailing gap. Returns null for
+ * single-column sections. Callers must have run validation (budget refusal)
+ * first; degenerate (too-narrow) widths are reported by the measured pass.
  */
 export function columnGeometryPx(geometry: WordPageLayout, columns?: OoxmlLayoutColumns): OoxmlColumnGeometryPx | null {
   const normalized = normalizeColumns(columns)
@@ -147,7 +207,70 @@ export function columnGeometryPx(geometry: WordPageLayout, columns?: OoxmlLayout
   const box = contentBoxPx(geometry)
   const gap = twipsToPx(normalized.space)
   const columnWidth = (box.width - (normalized.count - 1) * gap) / normalized.count
+  if (normalized.widths) {
+    const widths = normalized.widths.map(column => twipsToPx(column.width))
+    const gaps: number[] = []
+    for (let index = 0; index < normalized.count - 1; index++) {
+      gaps.push(twipsToPx(normalized.widths[index].space ?? normalized.space))
+    }
+    return { columnWidth, gap, perPage: normalized.count, separator: normalized.separator, widths, gaps }
+  }
   return { columnWidth, gap, perPage: normalized.count, separator: normalized.separator }
+}
+
+/** Left edge (CSS px, relative to the content box) of each column slot. */
+export function columnOffsetsPx(columns: OoxmlColumnGeometryPx): number[] {
+  const offsets: number[] = []
+  let left = 0
+  for (let index = 0; index < columns.perPage; index++) {
+    offsets.push(left)
+    const width = columns.widths ? columns.widths[index] : columns.columnWidth
+    const gap = columns.gaps ? (columns.gaps[index] ?? 0) : columns.gap
+    left += width + gap
+  }
+  return offsets
+}
+
+/** Actual width (CSS px) of each column slot. */
+export function columnWidthsPx(columns: OoxmlColumnGeometryPx): number[] {
+  return Array.from({ length: columns.perPage }, (_, index) =>
+    columns.widths ? columns.widths[index] : columns.columnWidth)
+}
+
+const OOXML_PAGE_NUMBER_FORMATS: readonly OoxmlPageNumberFormat[] =
+  ['decimal', 'decimalZero', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter']
+
+export function isOoxmlPageNumberFormat(value: unknown): value is OoxmlPageNumberFormat {
+  return typeof value === 'string' && (OOXML_PAGE_NUMBER_FORMATS as readonly string[]).includes(value)
+}
+
+const ROMAN_TABLE: Array<[number, string]> = [
+  [1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'],
+  [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']
+]
+
+/**
+ * Format a displayed page number (Word `w:pgNumType w:fmt`). Formats whose
+ * domain cannot represent the value (Roman 0 or > 3999, letters ≤ 0) are
+ * REFUSED with an error — never silently substituted (matching the shared
+ * sections contract). Letter formats follow Word's A..Z, AA, BB sequence.
+ */
+export function formatOoxmlPageNumber(value: number, format?: OoxmlPageNumberFormat): string {
+  if (!Number.isInteger(value) || value < 0 || value > 32767) throw new Error('Invalid page number to format')
+  const kind = format ?? 'decimal'
+  if (kind === 'decimal') return String(value)
+  if (kind === 'decimalZero') return String(value).padStart(2, '0')
+  if (value < 1) throw new Error(`Page number format '${kind}' cannot display ${value}`)
+  if (kind === 'upperRoman' || kind === 'lowerRoman') {
+    if (value > 3999) throw new Error(`Page number format '${kind}' cannot display ${value}`)
+    let remaining = value
+    let out = ''
+    for (const [amount, glyph] of ROMAN_TABLE) {
+      while (remaining >= amount) { out += glyph; remaining -= amount }
+    }
+    return kind === 'lowerRoman' ? out.toLowerCase() : out
+  }
+  return formatWordPageNumber(value, kind)
 }
 
 /** Validate the plain layout input; throws on hard errors before any DOM work. */
@@ -177,10 +300,34 @@ export function validateLayoutSections(sections: readonly OoxmlLayoutSection[]):
       if (columns.separator !== undefined && typeof columns.separator !== 'boolean') {
         throw new Error(`Layout section ${index + 1} has an invalid column separator flag`)
       }
+      if (columns.widths !== undefined) {
+        if (!Array.isArray(columns.widths) || columns.widths.length !== columns.count) {
+          throw new Error(`Layout section ${index + 1} column widths must provide exactly ${columns.count} entries`)
+        }
+        columns.widths.forEach((column: OoxmlLayoutColumnWidth, columnIndex: number) => {
+          if (!column || typeof column !== 'object' ||
+            !Number.isInteger(column.width) || column.width < 1 || column.width > 31680) {
+            throw new Error(`Layout section ${index + 1} column ${columnIndex + 1} has an invalid width`)
+          }
+          if (column.space !== undefined &&
+            (!Number.isInteger(column.space) || column.space < 0 || column.space > 31680)) {
+            throw new Error(`Layout section ${index + 1} column ${columnIndex + 1} has an invalid trailing gap`)
+          }
+        })
+        // Strict budget policy: widths + gaps must fit the content box.
+        // Overflow is REFUSED here — never silently equalized. A positive
+        // residual is legal trailing slack (explicit widths pack left).
+        if (unequalColumnResidualTwips(section.geometry, columns)! < 0) {
+          throw new Error(`Layout section ${index + 1} column widths exceed the content box; refusing to equalize`)
+        }
+      }
     }
     if (section.pageNumberStart !== undefined &&
-      (!Number.isInteger(section.pageNumberStart) || section.pageNumberStart < 1 || section.pageNumberStart > 32767)) {
+      (!Number.isInteger(section.pageNumberStart) || section.pageNumberStart < 0 || section.pageNumberStart > 32767)) {
       throw new Error(`Layout section ${index + 1} has an invalid page number restart`)
+    }
+    if (section.pageNumberFormat !== undefined && !isOoxmlPageNumberFormat(section.pageNumberFormat)) {
+      throw new Error(`Layout section ${index + 1} has an invalid page number format`)
     }
     total += section.contentHtml.length
     if (section.contentHtml.length > OOXML_LAYOUT_MAX_SECTION_HTML_BYTES) {
@@ -268,6 +415,12 @@ export interface OoxmlPlannedPage {
   index: number
   /** Displayed page number (respects section restarts). Blank pages consume a number. */
   pageNumber: number
+  /**
+   * Formatted page label when the governing section defines
+   * `pageNumberFormat` (e.g. 'iv', 'C'); undefined for plain decimal.
+   * Blank pages carry the label of the number they consumed.
+   */
+  displayNumber?: string
   flowIndex: number
   /** Column index within the flow's fragmentation container; -1 on blank pages. */
   columnIndex: number
@@ -372,10 +525,12 @@ export function planOoxmlPages(
         code: 'implicit-blank-page', pageIndex: pages.length, sectionIndex: startSectionIndex,
         message: `Section ${startSectionIndex + 1} starts on an ${startType === 'oddPage' ? 'odd' : 'even'} page; inserted blank physical page ${pages.length + 1}`
       })
+      const blankFormat = sections[startSectionIndex].pageNumberFormat
       pages.push({
         index: pages.length, pageNumber, flowIndex, columnIndex: -1, sectionIndex: startSectionIndex,
         sectionsOnPage: [], isFirstOfSection: false, headerVariant: null, footerVariant: null,
-        storyFallback: false, blank: true
+        storyFallback: false, blank: true,
+        displayNumber: blankFormat ? formatOoxmlPageNumber(pageNumber, blankFormat) : undefined
       })
     }
     const columnCount = flowColumnCounts[flowIndex]
@@ -415,7 +570,8 @@ export function planOoxmlPages(
       pages.push({
         index: pages.length, pageNumber, flowIndex, columnIndex: column, sectionIndex: governing,
         sectionsOnPage, isFirstOfSection, headerVariant: header.variant, footerVariant: footer.variant,
-        storyFallback: header.fellBack || footer.fellBack
+        storyFallback: header.fellBack || footer.fellBack,
+        displayNumber: section.pageNumberFormat ? formatOoxmlPageNumber(pageNumber, section.pageNumberFormat) : undefined
       })
     }
   })

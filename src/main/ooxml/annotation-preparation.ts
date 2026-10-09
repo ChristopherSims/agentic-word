@@ -34,7 +34,11 @@ import { readZipParts, writeZipParts, type OoxmlZipPart } from '../ooxml-zip'
 import { importWordFidelity } from '../word-fidelity'
 import { canonicalModelJSON } from '../canonical-model'
 import { applyWordCatalogEdits, type WordCatalogReceipt } from './annotation-publication'
-import { importWordAnnotations, resolveCommentsPartName } from './annotations'
+import {
+  commentAnchorsForRange, commentRangeTargetFromAnchors, importWordAnnotations, insertTrackedText,
+  markTrackedDeletionRange, nextRevisionSourceId,
+  resolveCommentsExtendedPartName, resolveCommentsPartName
+} from './annotations'
 import { importWordFields, importWordStoryFields } from './fields'
 import { authorWordCitation } from './citations'
 import { children, name, parseXml } from './xml'
@@ -43,10 +47,11 @@ import {
   isWordCatalogPreparationPlan, isWordFieldScope, isWordFields,
   WORD_CANONICAL_PREPARATION_FORMAT, WORD_CANONICAL_PREPARATION_VERSION,
   WORD_CATALOG_PREPARATION_FORMAT, WORD_CATALOG_PREPARATION_VERSION,
-  type WordAnnotations, type WordCanonicalCatalogPlan, type WordCatalogOperation,
+  type WordAnnotationAnchor, type WordAnnotations, type WordCanonicalCatalogPlan, type WordCatalogOperation,
   type WordCatalogPartRebinding, type WordCatalogPreparationPlan, type WordFieldScope, type WordFields
 } from '../../shared/ooxml-annotations'
-import { isWordStories, type WordStories, type WordStory } from '../../shared/word-stories'
+import { type WordStories, type WordStory } from '../../shared/word-stories'
+import { isWordRichStories } from '../../shared/word-story-rich'
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 
@@ -211,10 +216,68 @@ export function applyWordCatalogOperation(
     parts = authored.parts
     authoredCitation = { sourceKey: authored.sourceKey, sourcesPart: authored.sourcesPart, createdPart: authored.createdPart }
     receipt = {
-      commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [],
-      resolvedRevisions: [], refreshedFields: [], changedParts: authored.changedParts,
+      commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [], resolvedComments: [],
+      createdRevisions: [], resolvedRevisions: [], refreshedFields: [], changedParts: authored.changedParts,
       bodyChanged: true, bodyModelPreserved: false,
       requiresModelReprojection: true, rebindOnly: false, touchedBlockIds: [operation.blockId]
+    }
+    return { parts, receipt, authoredCitation }
+  }
+
+  if (operation.op === 'revision-insert' || operation.op === 'revision-delete-range') {
+    // Tracked-change authoring: verify the trusted baseline against the
+    // verified bytes first (same staleness checks as a real edit), then apply
+    // the native w:ins / multi-block w:del edit directly. The generic
+    // before/after annotation diff stays closed for revision creation: the
+    // inserted text never transits the canonical model.
+    const check = applyWordCatalogEdits({
+      parts: sourceParts, blockIds,
+      beforeAnnotations: annotations, afterAnnotations: structuredClone(annotations),
+      ...(fields ? { beforeFields: fields, afterFields: structuredClone(fields) } : {}),
+      storyFields: storyFields.map(story => ({
+        scope: story.scope, blockIds: story.blockIds, before: story.fields, after: structuredClone(story.fields)
+      }))
+    })
+    if (check.receipt.changedParts.length) throw new Error('Word catalog baseline verification changed package bytes')
+    if (baseline.annotations.comments.some(comment => comment.id === operation.id) ||
+        baseline.annotations.revisions.some(revision => revision.id === operation.id)) {
+      throw new Error('Word revision identity already exists')
+    }
+    const documentXml = (() => {
+      const part = check.parts.find(entry => entry.name === 'word/document.xml')
+      if (!part) throw new Error('Word package part missing: word/document.xml')
+      return part.data.toString('utf8')
+    })()
+    const sourceId = nextRevisionSourceId(documentXml)
+    const draft = { sourceId, author: operation.author ?? null, date: operation.date ?? null }
+    let nextDocument: string
+    let anchors: WordAnnotationAnchor[]
+    if (operation.op === 'revision-insert') {
+      const blockIndex = blockIds.indexOf(operation.blockId)
+      if (blockIndex === -1) throw new Error('Word revision target block is not in the trusted block list')
+      nextDocument = insertTrackedText(documentXml, blockIndex, operation.offset, operation.text, draft)
+      anchors = [{
+        blockId: operation.blockId,
+        start: operation.offset,
+        end: operation.offset + operation.text.length
+      }]
+    } else {
+      // Canonical anchor derivation + proven range validation, exactly as for
+      // comment ranges: boundaries land in the single owning paragraphs,
+      // intermediates must be plain paragraphs; tables refuse.
+      anchors = commentAnchorsForRange(documentXml, blockIds, operation)
+      const target = commentRangeTargetFromAnchors(documentXml, blockIds, anchors)
+      nextDocument = markTrackedDeletionRange(documentXml, target, draft)
+    }
+    parts = check.parts.map(part =>
+      part.name === 'word/document.xml' ? { name: part.name, data: Buffer.from(nextDocument) } : part)
+    const touchedBlockIds = Array.from(new Set(anchors.map(anchor => anchor.blockId)))
+    receipt = {
+      commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [], resolvedComments: [],
+      createdRevisions: [{ id: operation.id, sourceId, anchors }],
+      resolvedRevisions: [], refreshedFields: [], changedParts: ['word/document.xml'],
+      bodyChanged: true, bodyModelPreserved: false,
+      requiresModelReprojection: true, rebindOnly: false, touchedBlockIds
     }
     return { parts, receipt, authoredCitation }
   }
@@ -222,16 +285,25 @@ export function applyWordCatalogOperation(
   const afterAnnotations = structuredClone(annotations)
   const afterFields = fields ? structuredClone(fields) : undefined
   const afterStories = storyFields.map(story => structuredClone(story))
+  const documentXmlOf = (): string => {
+    const part = sourceParts.find(entry => entry.name === 'word/document.xml')
+    if (!part) throw new Error('Word package part missing: word/document.xml')
+    return part.data.toString('utf8')
+  }
 
   switch (operation.op) {
-    case 'comment-create': {
+    case 'comment-create':
+    case 'comment-create-range': {
       if (afterAnnotations.comments.some(comment => comment.id === operation.id)) {
         throw new Error('Word comment identity already exists')
       }
+      const anchors = operation.op === 'comment-create'
+        ? [operation.anchor]
+        : commentAnchorsForRange(documentXmlOf(), blockIds, operation)
       afterAnnotations.comments.push({
         id: operation.id, sourceId: null, author: operation.author, initials: operation.initials,
         date: operation.date, status: 'open', text: operation.text,
-        editableBody: true, bodyChecksum: null, anchors: [operation.anchor]
+        editableBody: true, bodyChecksum: null, anchors, thread: null
       })
       break
     }
@@ -247,6 +319,21 @@ export function applyWordCatalogOperation(
     }
     case 'comment-move': {
       findComment(afterAnnotations, operation.id).anchors = [operation.anchor]
+      break
+    }
+    case 'comment-move-range': {
+      findComment(afterAnnotations, operation.id).anchors =
+        commentAnchorsForRange(documentXmlOf(), blockIds, operation)
+      break
+    }
+    case 'comment-status': {
+      // Modern-comment resolve/reopen: the bridge verifies the captured
+      // thread linkage and rewrites `w15:done` byte-precisely; the model
+      // mirrors both the status and the thread's done flag so the reprojected
+      // reimport matches exactly.
+      const comment = findComment(afterAnnotations, operation.id)
+      comment.status = operation.status
+      if (comment.thread) comment.thread = { ...comment.thread, done: operation.status === 'resolved' }
       break
     }
     case 'revision-resolve': {
@@ -300,7 +387,11 @@ export function reprojectWordCatalogTarget(
   const documentXml = parts.find(part => part.name === 'word/document.xml')!.data.toString('utf8')
   const commentsPartName = resolveCommentsPartName(parts)
   const commentsPart = commentsPartName ? parts.find(part => part.name === commentsPartName) : undefined
-  const reimported = importWordAnnotations(documentXml, commentsPart?.data.toString('utf8') ?? null, blockIds)
+  const extendedPartName = resolveCommentsExtendedPartName(parts)
+  const extendedPart = extendedPartName ? parts.find(part => part.name === extendedPartName) : undefined
+  const reimported = importWordAnnotations(
+    documentXml, commentsPart?.data.toString('utf8') ?? null, blockIds,
+    extendedPart?.data.toString('utf8') ?? null)
   const commentIds = new Map<string, string>()
   for (const comment of baseline.annotations.comments) {
     if (comment.sourceId !== null) commentIds.set(comment.sourceId, comment.id)
@@ -313,14 +404,39 @@ export function reprojectWordCatalogTarget(
   for (const revision of baseline.annotations.revisions) {
     if (revision.sourceId !== null) revisionIds.set(revision.sourceId, revision.id)
   }
+  for (const created of receipt.createdRevisions) revisionIds.set(created.sourceId, created.id)
   for (const revision of reimported.revisions) {
     if (revision.sourceId !== null && revisionIds.has(revision.sourceId)) revision.id = revisionIds.get(revision.sourceId)!
   }
-  // Moved comment ranges must round-trip exactly to the requested anchors.
+  // Authored tracked changes must round-trip exactly to the requested
+  // anchors under the allocated source identity — proven by the reimport.
+  for (const created of receipt.createdRevisions) {
+    const revision = reimported.revisions.find(entry => entry.id === created.id)
+    if (!revision || revision.state !== 'pending' ||
+        stableStringify(revision.anchors) !== stableStringify(created.anchors)) {
+      throw new Error('Word revision creation reprojection mismatch')
+    }
+  }
+  // Created and moved comment ranges must round-trip exactly to the requested
+  // anchors: the source-bound range is proven by the reimport, never assumed.
+  for (const created of receipt.createdComments) {
+    const comment = reimported.comments.find(entry => entry.id === created.id)
+    if (!comment || stableStringify(comment.anchors) !== stableStringify(created.anchors)) {
+      throw new Error('Word comment creation reprojection mismatch')
+    }
+  }
   for (const moved of receipt.movedComments) {
     const comment = reimported.comments.find(entry => entry.id === moved.id)
     if (!comment || stableStringify(comment.anchors) !== stableStringify(moved.anchors)) {
       throw new Error('Word comment range reprojection mismatch')
+    }
+  }
+  // Resolved/reopened comments must reimport with exactly the requested
+  // status: the w15:done round-trip is proven by the reimport, never assumed.
+  for (const resolved of receipt.resolvedComments) {
+    const comment = reimported.comments.find(entry => entry.id === resolved.id)
+    if (!comment || comment.status !== resolved.status) {
+      throw new Error('Word comment status reprojection mismatch')
     }
   }
   const annotations: WordAnnotations = { version: 1, comments: reimported.comments, revisions: reimported.revisions }
@@ -414,6 +530,8 @@ export function prepareWordCatalogChange(input: WordCatalogPreparationInput): Wo
     createdComments: receipt.createdComments.map(({ id, sourceId }) => ({ id, sourceId })),
     removedComments: receipt.removedComments.map(({ id, sourceId }) => ({ id, sourceId })),
     movedComments: receipt.movedComments.map(({ id, sourceId }) => ({ id, sourceId })),
+    resolvedComments: receipt.resolvedComments,
+    createdRevisions: receipt.createdRevisions.map(({ id, sourceId }) => ({ id, sourceId })),
     resolvedRevisions: receipt.resolvedRevisions,
     refreshedFields: receipt.refreshedFields,
     authoredCitation,
@@ -719,7 +837,7 @@ function canonicalCatalogBaseline(
   }
   let stories: WordStories | undefined
   if (attrs.wordStories != null) {
-    if (!isWordStories(attrs.wordStories)) throw new Error('Invalid Word stories in canonical model')
+    if (!isWordRichStories(attrs.wordStories)) throw new Error('Invalid Word stories in canonical model')
     stories = attrs.wordStories
   }
   return { annotations, fields, storyFields: deriveStoryBaselines(parts, stories) }
@@ -881,6 +999,8 @@ export function prepareCanonicalWordCatalogChange(
     createdComments: applied.receipt.createdComments.map(({ id, sourceId }) => ({ id, sourceId })),
     removedComments: applied.receipt.removedComments.map(({ id, sourceId }) => ({ id, sourceId })),
     movedComments: applied.receipt.movedComments.map(({ id, sourceId }) => ({ id, sourceId })),
+    resolvedComments: applied.receipt.resolvedComments,
+    createdRevisions: applied.receipt.createdRevisions.map(({ id, sourceId }) => ({ id, sourceId })),
     resolvedRevisions: applied.receipt.resolvedRevisions,
     refreshedFields: applied.receipt.refreshedFields,
     authoredCitation: applied.authoredCitation,

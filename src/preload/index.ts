@@ -34,6 +34,7 @@ const api = {
     coverage: (runId: string) => invokeDocument('backend-action-coverage', runId)
   },
   ooxmlMutation: {
+    storyCatalogs: () => invokeDocument('ooxml-story-catalogs') as Promise<import('../shared/word-story-rich-request').WordRichStoryCatalogs>,
     prepare: (request: import('../shared/ooxml-mutation').OoxmlMutationDomainRequest) =>
       invokeDocument('ooxml-mutation-prepare', request) as Promise<import('../shared/ooxml-mutation').OoxmlMutationPrepareResult>,
     apply: (targetPath: string) =>

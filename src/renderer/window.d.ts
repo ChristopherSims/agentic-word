@@ -51,6 +51,7 @@ declare global {
         coverage: (runId: string) => Promise<unknown>
       }
       ooxmlMutation: {
+        storyCatalogs: () => Promise<import('../shared/word-story-rich-request').WordRichStoryCatalogs>
         prepare: (request: import('../shared/ooxml-mutation').OoxmlMutationDomainRequest) =>
           Promise<import('../shared/ooxml-mutation').OoxmlMutationPrepareResult>
         apply: (targetPath: string) => Promise<import('../shared/ooxml-mutation').OoxmlMutationApplyResult>

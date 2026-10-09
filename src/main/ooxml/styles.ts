@@ -268,6 +268,12 @@ const TEXT_ALIGNMENT_VALUES = new Set(['top', 'center', 'baseline', 'bottom', 'a
 const EFFECT_VALUES = new Set(['none', 'blinkBackground', 'lights', 'antsBlack', 'antsRed', 'shimmer', 'sparkle'])
 const EM_VALUES = new Set(['none', 'dot', 'comma', 'circle', 'underDot'])
 const LINE_RULE_VALUES = new Set(['auto', 'exact', 'atLeast'])
+const BORDER_VALUES = new Set(['nil', 'none', 'single', 'thick', 'double', 'dotted', 'dashed', 'dotDash', 'dotDotDash',
+  'triple', 'thinThickSmallGap', 'thickThinSmallGap', 'thinThickThinSmallGap', 'thinThickMediumGap', 'thickThinMediumGap',
+  'thinThickThinMediumGap', 'thinThickLargeGap', 'thickThinLargeGap', 'thinThickThinLargeGap', 'wave', 'doubleWave',
+  'dashSmallGap', 'dashDotStroked', 'threeDEmboss', 'threeDEngrave', 'outset', 'inset'])
+const TEXT_DIRECTION_VALUES = new Set(['lrTb', 'tbRl', 'btLr', 'lrTbV', 'tbRlV', 'tbLrV'])
+const COMBINE_BRACKET_VALUES = new Set(['none', 'round', 'square', 'angle', 'curly'])
 
 type AttrSpec =
   | { kind: 'boolean' } | { kind: 'color' } | { kind: 'themeColor' } | { kind: 'tintShade' }
@@ -323,13 +329,28 @@ const SUPPORTED_STYLE_PROPERTIES: Record<'rPr' | 'pPr', Record<string, StyleProp
     'w:effect': { attrs: { val: enumeration(EFFECT_VALUES) } },
     'w:em': { attrs: { val: enumeration(EM_VALUES) } },
     'w:vertAlign': { attrs: { val: enumeration(VERT_ALIGN_VALUES) } },
-    'w:lang': { attrs: { val: text(84), bidi: text(84), eastAsia: text(84) } }
+    'w:lang': { attrs: { val: text(84), bidi: text(84), eastAsia: text(84) } },
+    'w:bdr': {
+      attrs: { val: enumeration(BORDER_VALUES), sz: int(0, 96), space: int(0, 31), color: { kind: 'color' },
+        themeColor: { kind: 'themeColor' }, themeTint: { kind: 'tintShade' }, themeShade: { kind: 'tintShade' },
+        shadow: flag(), frame: flag() },
+      exclusive: [['color', 'themeColor'], ['themeTint', 'themeShade']]
+    },
+    'w:fitText': { attrs: { val: int(-31680, 31680), id: int(0, 31680) } },
+    'w:eastAsianLayout': {
+      attrs: { id: int(0, 2147483647), combine: flag(), combineBrackets: enumeration(COMBINE_BRACKET_VALUES),
+        vert: flag(), vertCompress: flag() }
+    },
+    'w:oMath': FLAG_SPEC
   },
   pPr: {
     'w:keepNext': FLAG_SPEC, 'w:keepLines': FLAG_SPEC, 'w:pageBreakBefore': FLAG_SPEC, 'w:widowControl': FLAG_SPEC,
     'w:suppressLineNumbers': FLAG_SPEC, 'w:suppressAutoHyphens': FLAG_SPEC, 'w:bidi': FLAG_SPEC,
     'w:adjustRightInd': FLAG_SPEC, 'w:contextualSpacing': FLAG_SPEC, 'w:snapToGrid': FLAG_SPEC,
+    'w:kinsoku': FLAG_SPEC, 'w:wordWrap': FLAG_SPEC, 'w:overflowPunct': FLAG_SPEC, 'w:topLinePunct': FLAG_SPEC,
+    'w:autoSpaceDE': FLAG_SPEC, 'w:autoSpaceDN': FLAG_SPEC, 'w:mirrorIndents': FLAG_SPEC, 'w:suppressOverlap': FLAG_SPEC,
     'w:jc': { attrs: { val: enumeration(JC_VALUES) } },
+    'w:textDirection': { attrs: { val: enumeration(TEXT_DIRECTION_VALUES) } },
     'w:textAlignment': { attrs: { val: enumeration(TEXT_ALIGNMENT_VALUES) } },
     'w:outlineLvl': { attrs: { val: int(0, 9) } },
     'w:spacing': {
@@ -422,10 +443,12 @@ const STYLE_CHILD_ORDER = ['w:name', 'w:aliases', 'w:basedOn', 'w:next', 'w:link
 const RUN_PROPERTY_ORDER = ['w:rStyle', 'w:rFonts', 'w:b', 'w:bCs', 'w:i', 'w:iCs', 'w:caps', 'w:smallCaps', 'w:strike',
   'w:dstrike', 'w:outline', 'w:shadow', 'w:emboss', 'w:imprint', 'w:noProof', 'w:snapToGrid', 'w:vanish', 'w:webHidden',
   'w:color', 'w:spacing', 'w:w', 'w:kern', 'w:position', 'w:sz', 'w:szCs', 'w:highlight', 'w:u', 'w:effect', 'w:bdr',
-  'w:shd', 'w:fitText', 'w:vertAlign', 'w:rtl', 'w:cs', 'w:em', 'w:lang', 'w:eastAsianLayout', 'w:specVanish']
+  'w:shd', 'w:fitText', 'w:vertAlign', 'w:rtl', 'w:cs', 'w:em', 'w:lang', 'w:eastAsianLayout', 'w:specVanish', 'w:oMath']
 const PARAGRAPH_PROPERTY_ORDER = ['w:pStyle', 'w:keepNext', 'w:keepLines', 'w:pageBreakBefore', 'w:framePr', 'w:widowControl',
-  'w:numPr', 'w:suppressLineNumbers', 'w:pBdr', 'w:shd', 'w:tabs', 'w:suppressAutoHyphens', 'w:bidi', 'w:adjustRightInd',
-  'w:snapToGrid', 'w:spacing', 'w:ind', 'w:contextualSpacing', 'w:jc', 'w:textAlignment', 'w:outlineLvl', 'w:rPr', 'w:sectPr']
+  'w:numPr', 'w:suppressLineNumbers', 'w:pBdr', 'w:shd', 'w:tabs', 'w:suppressAutoHyphens', 'w:kinsoku', 'w:wordWrap',
+  'w:overflowPunct', 'w:topLinePunct', 'w:autoSpaceDE', 'w:autoSpaceDN', 'w:bidi', 'w:adjustRightInd', 'w:snapToGrid',
+  'w:spacing', 'w:ind', 'w:contextualSpacing', 'w:mirrorIndents', 'w:suppressOverlap', 'w:jc', 'w:textDirection',
+  'w:textAlignment', 'w:outlineLvl', 'w:rPr', 'w:sectPr']
 
 /** Append a fragment at the end of an element, expanding self-closing tags safely. */
 function appendToElement(xml: string, node: XmlNode, fragment: string): string {
@@ -476,7 +499,8 @@ function orderedInsertIntoSection(sectionXml: string, uri: string, order: string
 const CONTROLLED_ATTRIBUTES: Record<string, string[]> = {
   'w:color': ['val', 'themeColor', 'themeTint', 'themeShade'],
   'w:rFonts': ['ascii', 'hAnsi', 'asciiTheme', 'hAnsiTheme'],
-  'w:shd': ['val', 'color', 'fill', 'themeColor', 'themeFill', 'themeTint', 'themeShade', 'themeFillTint', 'themeFillShade']
+  'w:shd': ['val', 'color', 'fill', 'themeColor', 'themeFill', 'themeTint', 'themeShade', 'themeFillTint', 'themeFillShade'],
+  'w:bdr': ['val', 'color', 'themeColor', 'themeTint', 'themeShade']
 }
 
 /** Rebuild a scalar property element, replacing controlled Word attributes and retaining all others. */
@@ -592,6 +616,51 @@ export function setStyleMetadata(parts: OoxmlZipPart[], styleId: string,
     }
   }
   part.data = Buffer.from(current)
+}
+
+/**
+ * Reciprocal paragraph/character style linking (Word "linked styles").
+ *
+ * A paragraph style may link to at most one character style and vice versa
+ * (`w:link` on both sides). `characterStyleId === null` unlinks the pairing:
+ * the reciprocal `w:link` is cleared only when it points back at this
+ * paragraph style, so an unrelated pairing is never silently broken. Type
+ * mismatches (non-paragraph source, non-character target), self-links and
+ * targets already linked to a different paragraph style refuse; every other
+ * captured metadata byte is retained. Relinking clears the previous
+ * reciprocal link first, keeping the invariant that a link is one-to-one.
+ */
+export function linkStyles(parts: OoxmlZipPart[], paragraphStyleId: string, characterStyleId: string | null): void {
+  const catalog = readStyleCatalog(parts)
+  if (!catalog) throw new Error('Word style linking requires a captured styles part')
+  const paragraph = catalog.styles.find(style => style.styleId === paragraphStyleId)
+  if (!paragraph) throw new Error('Word style is not defined in the captured package')
+  if (paragraph.type !== 'paragraph') throw new Error('Word linked styles require a paragraph style source')
+  if (characterStyleId === null) {
+    const current = paragraph.link ?? null
+    if (current) {
+      const linked = catalog.styles.find(style => style.styleId === current)
+      if (linked && (linked.link ?? null) === paragraphStyleId) setStyleMetadata(parts, current, { link: null })
+    }
+    setStyleMetadata(parts, paragraphStyleId, { link: null })
+    return
+  }
+  if (!/^[A-Za-z0-9_][A-Za-z0-9_ .-]{0,254}$/.test(characterStyleId)) throw new Error('Invalid Word style reference')
+  if (characterStyleId === paragraphStyleId) throw new Error('Word style cannot link to itself')
+  const character = catalog.styles.find(style => style.styleId === characterStyleId)
+  if (!character) throw new Error('Word style is not defined in the captured package')
+  if (character.type !== 'character') throw new Error('Word linked styles require a character style target')
+  const characterLink = character.link ?? null
+  if (characterLink !== null && characterLink !== paragraphStyleId) {
+    throw new Error('Word character style is already linked to another paragraph style')
+  }
+  const current = paragraph.link ?? null
+  if (current && current !== characterStyleId) {
+    const previous = catalog.styles.find(style => style.styleId === current)
+    if (previous && (previous.link ?? null) === paragraphStyleId) setStyleMetadata(parts, current, { link: null })
+  }
+  setStyleMetadata(parts, paragraphStyleId, { link: characterStyleId })
+  setStyleMetadata(parts, characterStyleId, { link: paragraphStyleId })
 }
 
 export interface OoxmlStyleAuthoring {

@@ -23,15 +23,22 @@
 import type { OoxmlZipPart } from '../ooxml-zip'
 import { createHash } from 'crypto'
 import {
-  defineStyle, readStyleCatalog, setDocDefaultProperty, setStyleDefault, setStyleMetadata, setStyleProperty,
+  defineStyle, linkStyles, readStyleCatalog, setDocDefaultProperty, setStyleDefault, setStyleMetadata, setStyleProperty,
   validateStylePropertyEdit, type OoxmlStyleCatalog
 } from './styles'
 import { resolveEffectiveParagraphProperties, resolveEffectiveRunProperties } from './style-resolution'
-import { readTheme, type OoxmlTheme } from './theme'
-import { computeInheritedNumberingLabels } from './numbering'
+import { readTheme, resolveThemePartName, setThemeColorSlot, setThemeColorTransforms, setThemeFont, setThemeSupplementalFont, validateThemeAuthoringRegion, type OoxmlTheme } from './theme'
+import {
+  computeInheritedNumberingLabels, importNumberingSummary, readNumberingCatalog,
+  setNumberingContinuation, setNumberingLevelOverride, setNumberingLevelStyleLink, setNumberingOverrideLevel
+} from './numbering'
 import { isWordStyleSummary, type WordStyleDisplay, type WordStyleSummary, type WordStyleSummaryEntry } from '../../shared/ooxml-style-metadata'
 import { isWordNumbering, type WordNumbering } from '../../shared/ooxml-numbering'
 import { isWordStyleEditPlan, type WordStyleEditOp, type WordStyleEditPlan } from '../../shared/ooxml-style-edit'
+import {
+  isWordStyleAuthoringPlan, WORD_STYLE_AUTHORING_VERSION,
+  type WordStyleAuthoringOp, type WordStyleAuthoringPlan
+} from '../../shared/ooxml-style-authoring'
 
 /** Derive the typed canonical style summary from the captured styles part. */
 export function importStyleCatalog(parts: OoxmlZipPart[]): WordStyleSummary | null {
@@ -416,6 +423,258 @@ export function prepareStyleCatalogMutation(parts: OoxmlZipPart[], baseline: Wor
       sourceStyleChecksum: current ? current.checksum : null,
       planDigest
     },
+    plan
+  }
+}
+
+// ─── Expanded authoring: linked styles, theme and numbering ──────────────────
+
+/**
+ * Validate an expanded authoring plan against the live captured package and
+ * bind it to the whole-source package hash. References (styles, numbering
+ * instances, abstract definitions, theme presence) are checked here so a
+ * stale or dangling plan fails closed before any byte is touched.
+ */
+export function planStyleAuthoringEdit(parts: OoxmlZipPart[], ops: WordStyleAuthoringOp[]): WordStyleAuthoringPlan {
+  if (!Array.isArray(ops) || ops.length > 256) throw new Error('Invalid Word style authoring operations')
+  const plan: WordStyleAuthoringPlan = { version: WORD_STYLE_AUTHORING_VERSION, checksum: 'sha256:' + packageHash(parts), ops }
+  if (!isWordStyleAuthoringPlan(plan)) throw new Error('Invalid Word style authoring plan')
+  const catalog = readStyleCatalog(parts)
+  const numbering = readNumberingCatalog(parts)
+  const themePartName = resolveThemePartName(parts)
+  for (const op of ops) {
+    switch (op.op) {
+      case 'linkStyles': {
+        if (!catalog) throw new Error('Word style linking requires a captured styles part')
+        const paragraph = catalog.styles.find(style => style.styleId === op.paragraphStyleId)
+        if (!paragraph) throw new Error(`Word style is not defined: ${op.paragraphStyleId}`)
+        if (paragraph.type !== 'paragraph') throw new Error('Word linked styles require a paragraph style source')
+        if (op.characterStyleId !== null) {
+          if (op.characterStyleId === op.paragraphStyleId) throw new Error('Word style cannot link to itself')
+          const character = catalog.styles.find(style => style.styleId === op.characterStyleId)
+          if (!character) throw new Error(`Word style is not defined: ${op.characterStyleId}`)
+          if (character.type !== 'character') throw new Error('Word linked styles require a character style target')
+          if ((character.link ?? null) !== null && character.link !== op.paragraphStyleId) {
+            throw new Error('Word character style is already linked to another paragraph style')
+          }
+        }
+        break
+      }
+      case 'setThemeColor':
+        if (!themePartName) throw new Error('Word theme editing requires a captured theme part')
+        // Every DrawingML palette slot is required by CT_ColorScheme: clearing one
+        // would publish a theme Word rejects, so the plan refuses it up front.
+        if (op.color === null) {
+          throw new Error(`Word theme palette slot is required by the DrawingML color scheme and cannot be cleared: ${op.slot}`)
+        }
+        validateThemeAuthoringRegion(parts, 'color')
+        break
+      case 'setThemeFont':
+        if (!themePartName) throw new Error('Word theme editing requires a captured theme part')
+        // latin/ea/cs are mandatory script entries; the region must be complete.
+        validateThemeAuthoringRegion(parts, 'font')
+        break
+      case 'setThemeSupplementalFont':
+        if (!themePartName) throw new Error('Word theme editing requires a captured theme part')
+        // Supplemental `a:font` entries are optional (minOccurs=0), so a `null`
+        // typeface (removal) is valid here; the controlled region must still be
+        // complete and in schema order before any splice.
+        validateThemeAuthoringRegion(parts, 'font')
+        break
+      case 'setThemeColorTransforms':
+        if (!themePartName) throw new Error('Word theme editing requires a captured theme part')
+        // An empty list (clearing all transforms) is schema-valid: transforms
+        // are optional children of the color choice. Slots carrying transforms
+        // outside the modeled subset refuse at apply time, never dropped.
+        validateThemeAuthoringRegion(parts, 'color')
+        break
+      case 'setNumberingLevelOverride':
+      case 'setNumberingOverrideLevel':
+      case 'setNumberingContinuation':
+        if (!numbering) throw new Error('Word numbering editing requires a captured numbering part')
+        if (!numbering.nums.some(num => num.numId === op.numId)) {
+          throw new Error(`Word numbering instance is not defined: ${op.numId}`)
+        }
+        break
+      case 'linkNumberingStyle': {
+        if (!numbering) throw new Error('Word numbering editing requires a captured numbering part')
+        if (!numbering.abstracts.some(abstract => abstract.abstractNumId === op.abstractNumId)) {
+          throw new Error(`Word abstract numbering is not defined: ${op.abstractNumId}`)
+        }
+        if (op.styleId !== null) {
+          if (!catalog) throw new Error('Word numbering style links require a captured styles part')
+          const style = catalog.styles.find(candidate => candidate.styleId === op.styleId)
+          if (!style) throw new Error(`Word style is not defined: ${op.styleId}`)
+          if (style.type !== 'paragraph') throw new Error('Word numbering style links require a paragraph style')
+        }
+        break
+      }
+      default:
+        throw new Error('Unsupported Word style authoring operation')
+    }
+  }
+  return plan
+}
+
+/** Apply a validated expanded authoring plan in order; unknown XML is preserved by the underlying adapters. */
+export function compileStyleAuthoringOps(parts: OoxmlZipPart[], plan: WordStyleAuthoringPlan): void {
+  if (!isWordStyleAuthoringPlan(plan)) throw new Error('Invalid Word style authoring plan')
+  for (const op of plan.ops) {
+    switch (op.op) {
+      case 'linkStyles':
+        linkStyles(parts, op.paragraphStyleId, op.characterStyleId)
+        break
+      case 'setThemeColor':
+        setThemeColorSlot(parts, op.slot, op.color)
+        break
+      case 'setThemeColorTransforms':
+        setThemeColorTransforms(parts, op.slot, op.transforms)
+        break
+      case 'setThemeFont':
+        setThemeFont(parts, op.scheme, op.script, op.typeface)
+        break
+      case 'setThemeSupplementalFont':
+        setThemeSupplementalFont(parts, op.scheme, op.script, op.typeface)
+        break
+      case 'setNumberingLevelOverride':
+        setNumberingLevelOverride(parts, op.numId, op.ilvl, op.startOverride)
+        break
+      case 'setNumberingOverrideLevel':
+        setNumberingOverrideLevel(parts, op.numId, op.ilvl, op.level)
+        break
+      case 'setNumberingContinuation':
+        setNumberingContinuation(parts, op.numId, op.ilvl, op.mode === 'restart' ? op.restartAt ?? null : null)
+        break
+      case 'linkNumberingStyle':
+        setNumberingLevelStyleLink(parts, op.abstractNumId, op.ilvl, op.styleId)
+        break
+    }
+  }
+}
+
+/** The accepted baseline a theme/numbering authoring mutation binds to. */
+export interface WordStyleAuthoringBaseline extends WordStyleMutationBaseline {
+  /** Pinned sha256 (bare hex) of the captured numbering part, or null when none is captured. */
+  numberingChecksum?: string | null
+  /** Pinned sha256 (bare hex) of the captured theme part, or null when none is captured. */
+  themeChecksum?: string | null
+}
+
+export interface PreparedStyleAuthoringMutation {
+  /** Candidate package with the plan applied (deep clone; the source parts are never mutated). */
+  candidateParts: OoxmlZipPart[]
+  /**
+   * Exact target canonical fields computed from the candidate BEFORE acceptance.
+   * `wordStyles`/`display` mirror the style-domain target; `numbering`/`theme`
+   * are the refreshed source-bound summaries for the parent to publish under
+   * its own model fields once those seams exist.
+   */
+  target: {
+    wordStyles: WordStyleSummary | null
+    display: Record<string, WordStyleDisplay>
+    numberingLabels?: Array<string | null>
+    numbering?: Record<string, unknown> | null
+    theme?: OoxmlTheme | null
+  }
+  /** Binding proof: every hash pins the source the mutation was prepared under. */
+  proof: {
+    sourcePackageHash: string
+    modelHash: string
+    sourceStyleChecksum: string | null
+    sourceNumberingChecksum: string | null
+    sourceThemeChecksum: string | null
+    planDigest: string
+  }
+  /** False when the plan carried no ops (no-op save; part bytes untouched). */
+  changed: boolean
+  /** The validated, deeply frozen plan. Reuse after publication refuses as stale. */
+  plan: Readonly<WordStyleAuthoringPlan>
+}
+
+/**
+ * Prepare a reviewed expanded authoring mutation under a pinned source.
+ *
+ * Validates the baseline (model hash, styles summary, optional numbering/theme
+ * checksums, paragraph references), refuses stale baselines, validates the ops
+ * against the live parts, clones the package and applies the plan to the CLONE
+ * only, then derives the exact target fields. The source parts and the accepted
+ * canonical model are never mutated. Reusing a plan after the package changed
+ * fails closed (the plan is bound to the whole-source package hash).
+ */
+export function prepareStyleAuthoringMutation(parts: OoxmlZipPart[], baseline: WordStyleAuthoringBaseline,
+  ops: WordStyleAuthoringOp[]): PreparedStyleAuthoringMutation {
+  if (!baseline || typeof baseline !== 'object') throw new Error('Invalid Word style authoring baseline')
+  if (typeof baseline.modelHash !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(baseline.modelHash)) {
+    throw new Error('Invalid canonical model hash in style authoring baseline')
+  }
+  if (baseline.styles !== null && !isWordStyleSummary(baseline.styles)) {
+    throw new Error('Invalid wordStyles summary in style authoring baseline')
+  }
+  for (const key of ['numberingChecksum', 'themeChecksum'] as const) {
+    const value = baseline[key]
+    if (value !== undefined && value !== null && (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value))) {
+      throw new Error('Invalid source part checksum in style authoring baseline')
+    }
+  }
+  if (baseline.paragraphs !== undefined) {
+    if (!Array.isArray(baseline.paragraphs) || baseline.paragraphs.length > 100000) {
+      throw new Error('Invalid paragraph references in style authoring baseline')
+    }
+    for (const paragraph of baseline.paragraphs) {
+      if (!paragraph || typeof paragraph !== 'object') throw new Error('Invalid paragraph reference in style authoring baseline')
+      if (paragraph.numbering !== undefined && paragraph.numbering !== null && !isWordNumbering(paragraph.numbering)) {
+        throw new Error('Invalid paragraph numbering reference in style authoring baseline')
+      }
+    }
+  }
+  const liveStyles = importStyleCatalog(parts)
+  const liveNumbering = readNumberingCatalog(parts)
+  const themePartName = resolveThemePartName(parts)
+  const liveThemeChecksum = themePartName ? sha256(parts.find(part => part.name === themePartName)!.data) : null
+  if (baseline.styles === null) {
+    if (liveStyles !== null) throw new Error('Word style authoring baseline is stale: the package now captures a styles part')
+  } else if (!liveStyles || liveStyles.checksum !== baseline.styles.checksum) {
+    throw new Error('Word style authoring baseline is stale: the captured styles part changed')
+  }
+  const liveNumberingChecksum = liveNumbering ? liveNumbering.checksum : null
+  if (baseline.numberingChecksum !== undefined && baseline.numberingChecksum !== liveNumberingChecksum) {
+    throw new Error('Word style authoring baseline is stale: the captured numbering part changed')
+  }
+  if (baseline.themeChecksum !== undefined && baseline.themeChecksum !== liveThemeChecksum) {
+    throw new Error('Word style authoring baseline is stale: the captured theme part changed')
+  }
+  const sourcePackageHash = packageHash(parts)
+  const plan = deepFreeze(planStyleAuthoringEdit(parts, ops))
+  const planDigest = sha256(JSON.stringify(plan.ops))
+  // Clone first: the source package and its buffers are never mutated.
+  const candidate = parts.map(part => ({ name: part.name, data: Buffer.from(part.data) }))
+  compileStyleAuthoringOps(candidate, plan)
+  if (packageHash(parts) !== sourcePackageHash) throw new Error('Source package mutated during style authoring preparation')
+  const afterStyles = readStyleCatalog(candidate)
+  const target: PreparedStyleAuthoringMutation['target'] = {
+    wordStyles: afterStyles ? summaryOf(afterStyles) : null,
+    display: refreshStyleDisplay(candidate, { catalog: afterStyles ?? undefined }) ?? {},
+    numbering: importNumberingSummary(candidate),
+    theme: readTheme(candidate)
+  }
+  if (baseline.paragraphs) {
+    target.numberingLabels = computeInheritedNumberingLabels(candidate, baseline.paragraphs.map(paragraph => ({
+      styleId: paragraph.styleId ?? null,
+      direct: paragraph.numbering ? { numId: paragraph.numbering.numId, ilvl: paragraph.numbering.ilvl } : null
+    }))).map(result => result.label)
+  }
+  return {
+    candidateParts: candidate,
+    target,
+    proof: {
+      sourcePackageHash,
+      modelHash: baseline.modelHash,
+      sourceStyleChecksum: liveStyles ? liveStyles.checksum : null,
+      sourceNumberingChecksum: liveNumberingChecksum,
+      sourceThemeChecksum: liveThemeChecksum,
+      planDigest
+    },
+    changed: plan.ops.length > 0,
     plan
   }
 }

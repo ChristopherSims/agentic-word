@@ -17,6 +17,7 @@ import Color from '@tiptap/extension-color'
 import FontFamily from '@tiptap/extension-font-family'
 import { WordHighlight as Highlight } from '../../shared/ooxml-run-highlight'
 import { WordRunLanguageMark } from '../../shared/ooxml-run-language'
+import { WordFieldNode } from '../../shared/story-field-node'
 import TextAlign from '@tiptap/extension-text-align'
 import Collaboration from '@tiptap/extension-collaboration'
 import { Toolbar } from './Toolbar'
@@ -45,7 +46,8 @@ import { WordSourceReferences, WordPreservedBlock, WordNoteBody } from '../../sh
 import { publishEditorTransaction } from '../utils/transaction-recovery'
 import { selectionProposalHTML } from '../utils/selection-proposal'
 import { hashDocumentContent } from '../../shared/document-hash'
-import { createHtmlSerializationCache } from '../utils/editor-html-cache'
+import { createIncrementalDocSerializer, type IncrementalDocSerializer } from '../utils/editor-html-cache'
+import { createDeltaNodeTracker, type DeltaNodeTracker } from '../utils/incremental-node-tracker'
 import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
 
 // ─── Timing Constants (ms) ───
@@ -57,7 +59,11 @@ const DEBOUNCE_STATS = 1500
 // How much plain text before the cursor is kept for the agent's context
 const CURSOR_CONTEXT_CHARS = 1500
 
-export const EditorPanel: React.FC = () => {
+// Memo boundary: App subscribes to `documentContent`, so without this the
+// whole editor subtree (MUI toolbar, tab bar, overlays) re-rendered on every
+// keystroke. EditorPanel takes no props; all of its inputs arrive through its
+// own selective zustand subscriptions, which fire independently of memo.
+const EditorPanelImpl: React.FC = () => {
   // Selective subscriptions: only fields that directly affect rendered JSX
   const documentTitle = useAppStore((s) => s.documentTitle)
   const currentFilePath = useAppStore((s) => s.currentFilePath)
@@ -101,13 +107,40 @@ export const EditorPanel: React.FC = () => {
   const spellCorrectionRef = useRef(false)
   const editorElRef = useRef<HTMLElement | null>(null)
   const updateRafRef = useRef<number | null>(null)
-  // One full-document HTML serialization per dispatched transaction, shared by
-  // onTransaction (durable projection), onUpdate and the rAF-batched pass.
-  const htmlCacheRef = useRef(createHtmlSerializationCache())
+  // Block-granular incremental serializers keyed by editor instance. Because
+  // ProseMirror documents are persistent, a keystroke only rebuilds the blocks
+  // on its path; every untouched top-level block keeps its node identity, so
+  // HTML/JSON projections stay authoritative while re-serializing only the
+  // changed block instead of the whole document. One serializer per editor
+  // serves onTransaction (durable projection), onUpdate and the rAF pass.
+  const docSerializersRef = useRef(new WeakMap<Editor, IncrementalDocSerializer>())
+  const getDocSerializer = (ed: Editor): IncrementalDocSerializer => {
+    let serializer = docSerializersRef.current.get(ed)
+    if (!serializer) {
+      serializer = createIncrementalDocSerializer(ed.schema)
+      docSerializersRef.current.set(ed, serializer)
+    }
+    return serializer
+  }
+  // Transaction-delta tracker for outline headings: full `doc.descendants`
+  // rescans only happen when a step could actually touch a heading; otherwise
+  // positions are mapped through the transaction (O(headings) per keystroke
+  // instead of O(document)).
+  const headingTrackerRef = useRef<DeltaNodeTracker<{ level: number; text: string }> | null>(null)
+  const getHeadingTracker = () => {
+    if (!headingTrackerRef.current) {
+      headingTrackerRef.current = createDeltaNodeTracker<{ level: number; text: string }>({
+        isTarget: (node) => node.type.name === 'heading',
+        project: (node) => ({ level: node.attrs.level as number, text: node.textContent })
+      })
+    }
+    return headingTrackerRef.current
+  }
+  // Last heading list handed to the store; reference-stable while unchanged.
+  const lastOutlineRef = useRef<Array<{ id: string; level: number; text: string; position: number }> | null>(null)
 
   const timers = useDebounceManager()
   const sentContent = useCachedValue<string>()
-  const headingsHtml = useCachedValue<string>()
   const htmlForStats = useCachedValue<string>()
 
   // Keep the store's cursorContext fresh: plain text just before the cursor,
@@ -137,20 +170,26 @@ export const EditorPanel: React.FC = () => {
 
     htmlForStats.update(html)
 
-      // Update outline headings only if content changed (cache optimization)
-      if (headingsHtml.hasChanged(html)) {
-        headingsHtml.update(html)
-        const headings: Array<{ id: string; level: number; text: string; position: number }> = []
-        editor.state.doc.descendants((node, pos) => {
-          if (node.type.name === 'heading') {
-            headings.push({
-              id: `${node.attrs.level}-${pos}`,
-              level: node.attrs.level as number,
-              text: node.textContent,
-              position: pos
-            })
-          }
+      // Update outline headings only when the heading projection changed.
+      // The delta tracker is fed every doc-changing transaction in
+      // onTransaction; a keystroke in body text maps cached positions
+      // (O(headings)) instead of rescanning the whole document.
+      const headingRecords = getHeadingTracker().records(editor.state.doc)
+      const previousOutline = lastOutlineRef.current
+      const outlineChanged = !previousOutline || previousOutline.length !== headingRecords.length ||
+        headingRecords.some((record, index) => {
+          const previous = previousOutline[index]
+          return !previous || previous.position !== record.pos ||
+            previous.level !== record.data.level || previous.text !== record.data.text
         })
+      if (outlineChanged) {
+        const headings = headingRecords.map((record) => ({
+          id: `${record.data.level}-${record.pos}`,
+          level: record.data.level,
+          text: record.data.text,
+          position: record.pos
+        }))
+        lastOutlineRef.current = headings
         useAppStore.getState().setOutlineHeadings(headings)
       }
 
@@ -265,6 +304,7 @@ export const EditorPanel: React.FC = () => {
       CanonicalInlineImage,
       CanonicalAnchoredInlineImage,
       WordRunMark,
+      WordFieldNode,
       PageBreak,
       CommentMark,
       BlockIdentities,
@@ -284,20 +324,28 @@ export const EditorPanel: React.FC = () => {
       const state = useAppStore.getState()
       if (state.activeTabId !== activeTabId) return
       ensureBlockIdentities(editor)
-      const html = editor.getHTML()
+      const serializer = getDocSerializer(editor)
+      const html = serializer.serializeHtml(editor.state.doc, () => editor.getHTML())
       sentContent.update(html)
-      state.syncDocumentProjection(html, editor.getJSON())
+      state.syncDocumentProjection(html, serializer.serializeJson(editor.state.doc, () => editor.getJSON()))
     },
     onTransaction: ({ editor, transaction }) => {
+      // Feed the outline delta tracker for every document-changing
+      // transaction (including programmatic ones) so its position mapping
+      // never drifts from the editor's actual document history.
+      if (transaction.docChanged) getHeadingTracker().applyTransaction(transaction)
       if (transaction.docChanged && !settingContentRef.current && !transaction.getMeta('block-identities-normalize')) {
         const state = useAppStore.getState()
         if (state.activeTabId !== activeTabId) return
         // Durable path — runs for every document-changing transaction so
         // save, structured tool reads and crash recovery always see the
         // latest authoritative model. Never debounce or coalesce this.
-        const html = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
+        // The serializer is block-granular but the output is bit-identical
+        // to a full getHTML()/getJSON() walk for the current document.
+        const serializer = getDocSerializer(editor)
+        const html = serializer.serializeHtml(editor.state.doc, () => editor.getHTML())
         sentContent.update(html)
-        state.setDocumentContent(html, editor.getJSON())
+        state.setDocumentContent(html, serializer.serializeJson(editor.state.doc, () => editor.getJSON()))
         publishEditorTransaction(editor, activeTabId)
       }
     },
@@ -308,7 +356,7 @@ export const EditorPanel: React.FC = () => {
       // Only derived statistics and spellcheck work may be delayed.
       // Reuse the serialization onTransaction just produced for this same
       // document instead of walking the whole doc a second time.
-      const html = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
+      const html = getDocSerializer(editor).serializeHtml(editor.state.doc, () => editor.getHTML())
       sentContent.update(html)
       htmlForStats.update(html)
       useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
@@ -322,7 +370,7 @@ export const EditorPanel: React.FC = () => {
         updateRafRef.current = null
         // Read the serialization at frame time so a burst of keystrokes only
         // pays for the latest document state, not every intermediate one.
-        const frameHtml = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
+        const frameHtml = getDocSerializer(editor).serializeHtml(editor.state.doc, () => editor.getHTML())
         handleEditorUpdate(editor, frameHtml)
       })
     },  // end onUpdate
@@ -579,9 +627,10 @@ export const EditorPanel: React.FC = () => {
           const pos = editor.state.selection.from
           const model = useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model
           replaceEditorContent(editor, model ?? (documentContent || '<p></p>'))
-          const html = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
+          const serializer = getDocSerializer(editor)
+          const html = serializer.serializeHtml(editor.state.doc, () => editor.getHTML())
           sentContent.update(html)
-          useAppStore.getState().syncDocumentProjection(html, editor.getJSON())
+          useAppStore.getState().syncDocumentProjection(html, serializer.serializeJson(editor.state.doc, () => editor.getJSON()))
           if (useAppStore.getState().isDirty) publishEditorTransaction(editor, activeTabId)
           useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
           // Content came from outside the editor (file open, tab switch, template,
@@ -1176,3 +1225,6 @@ export const EditorPanel: React.FC = () => {
       </div>
     )
   }
+
+export const EditorPanel = React.memo(EditorPanelImpl)
+EditorPanel.displayName = 'EditorPanel'

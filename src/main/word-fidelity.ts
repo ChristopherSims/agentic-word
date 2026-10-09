@@ -19,6 +19,10 @@ import { isWordSections, sameSectionSemantics } from '../shared/ooxml-sections'
 import { isWordNumbering } from '../shared/ooxml-numbering'
 import { importStyleSummary } from './ooxml/styles'
 import { readTheme } from './ooxml/theme'
+import { readWordStyleAssets } from './ooxml/style-assets'
+import { renderWordStoryPart } from './ooxml/story-authoring'
+import { importRichWordStoryPart, wordStoryRichContext } from './ooxml/story-rich-authoring'
+import { capturedStoryFieldBaselines } from './ooxml/story-field-baselines'
 import { resolveEffectiveParagraphProperties, resolveEffectiveRunProperties } from './ooxml/style-resolution'
 import {
   computeInheritedNumberingLabels, ensureNumberingPart, paragraphNumberingFragment, readNumberingCatalog, readParagraphNumbering
@@ -30,13 +34,18 @@ import {
   importMixedImageParagraph, importAnchoredImageBlock, compileMixedImageParagraphEdits, compileAnchoredImageEdit,
   captureMixedPublication
 } from './ooxml/advanced-images'
+import {
+  renderNewAnchoredDrawingParagraph, compileInsertedAnchoredDrawingEdit,
+  captureAnchoredDrawingPublication, verifyAnchoredDrawingRemoval
+} from './ooxml/anchored-drawings'
+import { isWordAnchoredDrawingPublication, type WordAnchoredDrawingPublication } from '../shared/ooxml-anchored-drawings'
 import { importRichNotes, compileRichNotes, type RichNoteTableAdapters } from './ooxml/advanced-notes'
 import {
   isWordImageBinding, isWordNotes, type WordImageBinding, type WordNoteKind, type WordNotes,
   type WordMixedParagraphPublication, type WordAnchoredPublication
 } from '../shared/ooxml-complex-content'
 import { isWordDerivedPublication, type WordDerivedPublication } from './ooxml/derived-publication'
-import { importWordAnnotations, resolveCommentsPartName } from './ooxml/annotations'
+import { importWordAnnotations, resolveCommentsPartName, resolveCommentsExtendedPartName } from './ooxml/annotations'
 import { importWordFields } from './ooxml/fields'
 import { applyWordCatalogEdits } from './ooxml/annotation-publication'
 import { emptyWordAnnotations, emptyWordFields, type WordAnnotations, type WordFields } from '../shared/ooxml-annotations'
@@ -183,9 +192,20 @@ function importStories(source: ReturnType<typeof partsFor>): WordStories | null 
     const blocks = children(roots[0]).filter(node => !(node.type === 'text' && !node.data.trim()))
     const variant = attribute(reference, 'type')
     if (!['default', 'first', 'even'].includes(variant || '')) throw new Error('Unsupported Word story variant')
-    const model = blocks.every(block => editable(block)) ? canonicalModelJSON({ type: 'doc', content: blocks.length ?
+    let model = blocks.every(block => editable(block)) ? canonicalModelJSON({ type: 'doc', content: blocks.length ?
       blocks.map(block => ({ type: 'paragraph', attrs: { blockId: randomUUID(), ...paragraphAttributes(block) }, content: inlineModel(block) })) :
       [{ type: 'paragraph', attrs: { blockId: randomUUID() } }] }) : null
+    if (blocks.some(block => name(block) === 'w:tbl' || find(block, 'w:drawing').length ||
+      find(block, 'w:pStyle').length || find(block, 'w:numPr').length)) {
+      try {
+        const rels = source.parts.find(item => item.name === `word/_rels/${partName.slice(5)}.rels`)
+        model = importRichWordStoryPart(part.data, rels?.data.toString('utf8') ?? null,
+          wordStoryRichContext(source.parts, source.wordNamespace))
+      } catch {
+        // Unsupported captured properties remain opaque and byte-preserved.
+        model = null
+      }
+    }
     result.stories.push({ kind, variant: variant as 'default' | 'first' | 'even', relationshipId: id, partName,
       checksum: 'sha256:' + digest(part.data), model })
   }
@@ -299,7 +319,8 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
   // Rich note bodies (multi-paragraph + tables) import through the advanced
   // adapter; all-paragraph bodies keep the legacy multipart representation.
   const richNoteTables: RichNoteTableAdapters = {
-    importTable: (block, index) => importComplexTable(block, index, noteAdapters),
+    structuralTables: true,
+    importTable: (block, index) => importComplexTable(block, index, noteAdapters, { extendedProperties: true }),
     compileTable: () => { throw new Error('Word note table rendering is unavailable during import') }
   }
   let notesImported: ImportedNotes | null = null
@@ -317,7 +338,7 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
     if (table) return table
     // Fallback after the historical plain-table path: merged/nested tables
     // import with a layout binding; anything else stays opaque.
-    const complex = importComplexTable(block, index, tableAdapters)
+    const complex = importComplexTable(block, index, tableAdapters, { extendedProperties: true })
     if (complex) return complex
     // Standalone anchored pictures and mixed text+drawing paragraphs import
     // as ONE source-bound paragraph each, before the plain single-image and
@@ -344,7 +365,10 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
     const commentsPartName = resolveCommentsPartName(source.parts)
     const commentsXml = commentsPartName
       ? source.parts.find(part => part.name === commentsPartName)!.data.toString('utf8') : null
-    const catalog = importWordAnnotations(xml, commentsXml, blockIds)
+    const extendedPartName = resolveCommentsExtendedPartName(source.parts)
+    const extendedXml = extendedPartName
+      ? source.parts.find(part => part.name === extendedPartName)!.data.toString('utf8') : null
+    const catalog = importWordAnnotations(xml, commentsXml, blockIds, extendedXml)
     if (catalog.comments.length || catalog.revisions.length) annotations = catalog
   } catch { annotations = null }
   let fields: WordFields | null = null
@@ -395,10 +419,15 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
   const layout = !find(body, 'w:pPr').some(node => find(node, 'w:sectPr').length)
     ? importPageLayout(children(body).find(node => name(node) === 'w:sectPr')) : null
   const stories = importStories(source)
+  const storyFields = capturedStoryFieldBaselines(source.parts, stories)
+  let styleAssets: ReturnType<typeof readWordStyleAssets> = null
+  try { styleAssets = readWordStyleAssets(source.parts) } catch { /* Opaque catalogs remain source-preserved. */ }
   return canonicalModelJSON({ type: 'doc', attrs: { ...(layout ? { wordPageLayout: layout } : {}), ...(stories ? { wordStories: stories } : {}),
     ...(sectionData?.sections ? { wordSections: sectionData.sections } : {}), ...(styles ? { wordStyles: styles } : {}),
     ...(notesImported ? { wordNotes: notesImported.metadata } : {}),
-    ...(annotations ? { wordAnnotations: annotations } : {}), ...(fields ? { wordFields: fields } : {}) }, content })
+    ...(annotations ? { wordAnnotations: annotations } : {}), ...(fields ? { wordFields: fields } : {}),
+    ...(styleAssets ? { wordStyleAssets: styleAssets } : {}),
+    ...(storyFields.length ? { wordStoryFields: { version: 1, stories: storyFields } } : {}) }, content })
 }
 
 const withoutIdentity = (value: ModelNode): ModelNode => {
@@ -546,9 +575,7 @@ function writeStories(previous: WordStories | null, next: WordStories | null, so
     if (capturedKinds.has(key)) throw new Error('Story variant already exists')
     capturedKinds.add(key)
     if (!story.model || story.model.attrs && Object.values(story.model.attrs).some(value => value != null)) throw new Error('Unsupported new story properties')
-    const nodes = (canonicalModelJSON(story.model).content || []) as unknown as ModelNode[]
-    const tag = story.kind === 'header' ? 'w:hdr' : 'w:ftr'
-    const xml = `<${tag} xmlns:w="${source.wordNamespace}">${nodes.map(node => paragraphXml(node, undefined, undefined, source)).join('')}</${tag}>`
+    const xml = renderWordStoryPart(story, source.wordNamespace).toString('utf8')
     return publishStoryPart(source.parts, story, Buffer.from(xml), relationshipNs)
   }).join('')
   if (added.some(story => story.variant === 'even')) {
@@ -629,6 +656,9 @@ const normalizedNotes = (value: WordNotes | null): WordNotes | null => {
 /** Paragraphs carrying advanced source-bound image bindings. */
 const isMixedImageBlock = (node: ModelNode): boolean =>
   node.type === 'paragraph' && (node.attrs?.wordImageRuns != null || node.attrs?.wordAnchorStandalone != null)
+const isAuthoredStandaloneAnchor = (node: ModelNode): boolean =>
+  node.type === 'paragraph' && node.attrs?.wordImageRuns == null && node.attrs?.wordAnchorStandalone == null &&
+  node.content?.length === 1 && node.content[0].type === 'anchoredImage' && node.content[0].attrs?.wordAnchorRun == null
 /**
  * Renderer-independent comparison of a mixed/anchored paragraph: text plus
  * marks (provenance `wordRun` marks excluded) and per-image editable attrs
@@ -894,7 +924,7 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   const next = canonicalModelJSON(model) as unknown as ModelNode
   const stripDerived = (attrs: ModelNode['attrs']) => ({
     ...attrs, wordPageLayout: null, wordStories: null, wordSections: null, wordStyles: null,
-    wordNotes: null, wordAnnotations: null, wordFields: null
+    wordNotes: null, wordAnnotations: null, wordFields: null, wordStyleAssets: null, wordStoryFields: null
   })
   if (JSON.stringify(stripDerived(before.attrs)) !== JSON.stringify(stripDerived(next.attrs))) {
     throw new Error('Word document properties require a fidelity adapter')
@@ -904,6 +934,12 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   // never re-checksummed against the source, so saved baselines stay valid.
   if (JSON.stringify(before.attrs?.wordStyles ?? null) !== JSON.stringify(next.attrs?.wordStyles ?? null)) {
     throw new Error('Word style metadata is derived from the source package and cannot be edited directly')
+  }
+  if (JSON.stringify(before.attrs?.wordStyleAssets ?? null) !== JSON.stringify(next.attrs?.wordStyleAssets ?? null)) {
+    throw new Error('Word style assets are derived from the source package and cannot be edited directly')
+  }
+  if (JSON.stringify(before.attrs?.wordStoryFields ?? null) !== JSON.stringify(next.attrs?.wordStoryFields ?? null)) {
+    throw new Error('Word story fields require their source-bound preparation adapter')
   }
   const source = partsFor(bytes)
   if (source.parts.some(part => /(?:^|\/)vbaProject\.bin$/i.test(part.name))) throw new Error('Macro-bearing Word packages cannot be exported')
@@ -951,14 +987,22 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       throw new Error('Derived Word image paragraph bindings do not match the authored baseline')
     }
   }
+  const ctx = packageContext(source)
   for (const [id, entry] of Object.entries(priorDerived?.anchoredRuns ?? {})) {
     const base = oldBlocks.find(node => String(node.attrs?.blockId || '') === id)
-    if (!base || base.attrs?.wordAnchorStandalone == null || entry.blockId !== id) {
+    if (!base || entry.blockId !== id ||
+      (base.attrs?.wordAnchorStandalone == null && !(isAuthoredStandaloneAnchor(base) && isWordAnchoredDrawingPublication(entry)))) {
       throw new Error('Derived Word anchored bindings do not match the authored baseline')
     }
   }
   oldBlocks.forEach((node, index) => {
     const projected = imported.content![index]
+    if (isAuthoredStandaloneAnchor(node)) {
+      const publication = priorDerived?.anchoredRuns?.[String(node.attrs?.blockId)]
+      if (!isWordAnchoredDrawingPublication(publication)) throw new Error('Authored anchored drawing requires prior publication provenance')
+      captureAnchoredDrawingPublication(source.xml, node, source.blocks[index], ctx, publication)
+      return
+    }
     // Historical sidecars may still expose a newly supported object as opaque.
     if (node.type === 'wordPreservedBlock' && node.attrs?.checksum === `sha256:${digest(raw(source.xml, source.blocks[index]))}`) return
     if (isMixedImageBlock(node)) {
@@ -976,12 +1020,17 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       (node.type === 'wordPreservedBlock' && node.attrs?.checksum !== projected.attrs?.checksum)) throw new Error('Word baseline does not match source bytes')
   })
   const retained = new Set(newBlocks.map(node => node.attrs?.blockId))
+  oldBlocks.forEach((node, index) => {
+    if (!isAuthoredStandaloneAnchor(node) || retained.has(node.attrs?.blockId)) return
+    const publication = priorDerived?.anchoredRuns?.[String(node.attrs?.blockId)]
+    if (!isWordAnchoredDrawingPublication(publication)) throw new Error('Authored anchored removal requires publication provenance')
+    verifyAnchoredDrawingRemoval(source.xml, source.blocks[index], publication, ctx)
+  })
   if (oldBlocks.some(node => node.type === 'wordPreservedBlock' && !retained.has(node.attrs?.blockId))) throw new Error('Word structure cannot delete preserved objects')
   const oldOpaque = oldBlocks.filter(node => node.type === 'wordPreservedBlock').map(node => node.attrs?.blockId)
   const newOpaque = newBlocks.filter(node => node.type === 'wordPreservedBlock').map(node => node.attrs?.blockId)
   if (JSON.stringify(oldOpaque) !== JSON.stringify(newOpaque)) throw new Error('Word preserved object order cannot change')
   if (JSON.stringify(before) === JSON.stringify(next)) return Buffer.from(bytes)
-  const ctx = packageContext(source)
   // ── Annotation/field catalogs (comments, revisions, field caches) ──
   // Historical baselines may predate the catalog attributes; their effective
   // baseline is the catalog freshly imported from the verified source bytes,
@@ -1162,13 +1211,14 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   // (the compiler passes it as ctx.xml); paragraph renders reuse the trusted
   // note-aware paragraph compiler.
   const richNoteTables: RichNoteTableAdapters = {
-    importTable: (block, index) => importComplexTable(block, index, noteAdapters),
+    structuralTables: true,
+    importTable: (block, index) => importComplexTable(block, index, noteAdapters, { extendedProperties: true }),
     compileTable: (node, previous, block, tableCtx) => compileComplexTable(node, previous, block, tableCtx, {
       editableParagraph: item => editable(withoutNoteMark(item)),
       importInline: item => inlineModel(withoutNoteMark(item)),
       paragraphAttributes,
       renderParagraph: (child, prior, item) => paragraphXml(child, prior, item, { ...source, xml: tableCtx.xml }, notesMap)
-    })
+    }, { extendedProperties: true })
   }
   if (notesChanged) {
     const kindById = new Map<string, WordNoteKind>()
@@ -1201,7 +1251,8 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   const imageBindings = new Map<string, unknown>()
   /** Durable advanced-image restart bindings derived during publication. */
   const mixedDerived = new Map<string, WordMixedParagraphPublication>()
-  const anchoredDerived = new Map<string, WordAnchoredPublication>()
+  const anchoredDerived = new Map<string, WordAnchoredPublication | WordAnchoredDrawingPublication>()
+  let anchorReservationXml = source.xml
   // Keep the existing minimal XML text-range path when it can faithfully apply.
   const legacy = oldBlocks.length === newBlocks.length && oldBlocks.every((node, index) =>
     ['paragraph', 'wordPreservedBlock'].includes(node.type) && node.attrs?.wordBlock === index && node.attrs?.blockId === newBlocks[index].attrs?.blockId &&
@@ -1241,6 +1292,21 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       return raw(source.xml, block!)
     }
     if (previous?.type === 'wordPreservedBlock') throw new Error('Preserved Word objects cannot be changed')
+    if (isAuthoredStandaloneAnchor(node)) {
+      const publication = priorDerived?.anchoredRuns?.[id]
+      if (previous && block) {
+        if (!isWordAnchoredDrawingPublication(publication)) throw new Error('Authored anchored drawing requires prior publication provenance')
+        const edited = compileInsertedAnchoredDrawingEdit(source.xml, node, previous, block, ctx, publication)
+        anchoredDerived.set(id, edited.derived)
+        const delta = edited.xml.length - source.xml.length
+        return edited.xml.slice(block.startIndex!, block.endIndex! + 1 + delta)
+      }
+      if (previous || block || node.attrs?.wordBlock != null || publication) throw new Error('Foreign authored anchored drawing binding')
+      const inserted = renderNewAnchoredDrawingParagraph(node, ctx, anchorReservationXml)
+      anchorReservationXml += inserted.paragraph
+      anchoredDerived.set(id, inserted.derived)
+      return inserted.paragraph
+    }
     // ── Advanced source-bound image paragraphs (mixed runs / standalone anchored) ──
     if (isMixedImageBlock(node)) {
       if (!previous || previous.type !== 'paragraph' || !block || name(block) !== 'w:p') {
@@ -1277,12 +1343,12 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
           }
           mixedDerived.set(id, priorMixed)
         } else {
-          mixedDerived.set(id, captureMixedPublication(source.xml, node, block, source.wordNamespace))
+          mixedDerived.set(id, captureMixedPublication(source.xml, node, block, source.wordNamespace, priorMixed))
         }
         return raw(source.xml, block)
       }
       const edited = compileMixedImageParagraphEdits(source.xml, node, previous, block, ctx,
-        priorMixed ? { derived: priorMixed } : undefined)
+        { structuralDrawings: true, ...(priorMixed ? { derived: priorMixed } : {}) })
       mixedDerived.set(id, edited.derived)
       const mixedDelta = edited.xml.length - source.xml.length
       return edited.xml.slice(block.startIndex!, block.endIndex! + 1 + mixedDelta)
@@ -1318,7 +1384,7 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       const beforeLayout = previous.attrs?.wordTableLayout
       if (layout != null || beforeLayout != null) {
         if (layout == null || beforeLayout == null) throw new Error('Word table layout binding changed')
-        return compileComplexTable(node, previous, block, { xml: source.xml, wordNamespace: source.wordNamespace }, tableAdapters)
+        return compileComplexTable(node, previous, block, { xml: source.xml, wordNamespace: source.wordNamespace }, tableAdapters, { extendedProperties: true })
       }
       return tableXml(node, previous, block, source)
     }
@@ -1393,6 +1459,13 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     (projected.attrs?.wordPageLayout as Record<string, unknown> | undefined)?.[key] !== value)) throw new Error('Word output page layout does not match the canonical model')
   newBlocks.forEach((node, index) => {
     const result = projected.content![index]
+    if (isAuthoredStandaloneAnchor(node)) {
+      const publication = anchoredDerived.get(String(node.attrs?.blockId))
+      if (!isWordAnchoredDrawingPublication(publication)) throw new Error('Authored anchored output lost its publication provenance')
+      captureAnchoredDrawingPublication(projectedSource.xml, node, projectedSource.blocks[index],
+        packageContext(projectedSource), publication)
+      return
+    }
     if (node.type === 'wordPreservedBlock' && node.attrs?.checksum === `sha256:${digest(raw(projectedSource.xml, projectedSource.blocks[index]))}`) return
     const previousIndex = binding.blocks.get(String(node.attrs?.blockId || ''))
     const previous = previousIndex === undefined ? undefined : oldBlocks[previousIndex]
@@ -1507,7 +1580,10 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     const commentsPartName = resolveCommentsPartName(projectedSource.parts)
     const commentsXml = commentsPartName
       ? projectedSource.parts.find(part => part.name === commentsPartName)!.data.toString('utf8') : null
-    const projectedAnnotations = importWordAnnotations(projectedSource.xml, commentsXml, newBlockIds)
+    const extendedPartName = resolveCommentsExtendedPartName(projectedSource.parts)
+    const extendedXml = extendedPartName
+      ? projectedSource.parts.find(part => part.name === extendedPartName)!.data.toString('utf8') : null
+    const projectedAnnotations = importWordAnnotations(projectedSource.xml, commentsXml, newBlockIds, extendedXml)
     if (JSON.stringify(projectedAnnotations) !== JSON.stringify(nextAnnotations ?? emptyWordAnnotations())) {
       throw new Error('Word output annotations do not match the canonical model')
     }

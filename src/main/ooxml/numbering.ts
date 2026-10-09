@@ -3,6 +3,7 @@ import { posix } from 'path'
 import { attribute, children, escapeXml, name, namespace, parseXml, raw, WORD_NAMESPACES, type XmlNode } from './xml'
 import { resolveEffectiveParagraphProperties } from './style-resolution'
 import type { OoxmlZipPart } from '../ooxml-zip'
+import { formatWordPageNumber } from '../../shared/ooxml-page-number'
 
 /**
  * OOXML numbering (list) adapters: multilevel abstract definitions, numbering
@@ -128,9 +129,11 @@ function parseLevel(level: XmlNode, xml: string): OoxmlNumberingLevel {
     isLgl: children(level).some(node => name(node) === 'w:isLgl' && !['0', 'false', 'off'].includes(attribute(node, 'val') || '')),
     restart: restart === undefined ? null /* absent: restart on any higher level */ : integer(restart, 0, 9),
     pStyle: scalar('w:pStyle'),
+    // Omit absent members entirely: a `{ left: 720, hanging: undefined }` shape
+    // is not canonical JSON and breaks source-derived projections that embed it.
     indent: left || hanging ? {
-      left: left && /^-?\d+$/.test(left) ? Number(left) : undefined,
-      hanging: hanging && /^-?\d+$/.test(hanging) ? Number(hanging) : undefined
+      ...(left && /^-?\d+$/.test(left) ? { left: Number(left) } : {}),
+      ...(hanging && /^-?\d+$/.test(hanging) ? { hanging: Number(hanging) } : {})
     } : undefined,
     preservedChildren: children(level)
       .filter(node => !KNOWN_LEVEL_CHILDREN.has(name(node)) && !(node.type === 'text' && !node.data.trim()))
@@ -211,12 +214,17 @@ export function importNumberingSummary(parts: OoxmlZipPart[]): Record<string, un
       styleLink: abstract.styleLink ?? null,
       levels: abstract.levels.map(level => ({
         ilvl: level.ilvl, start: level.start, numFmt: level.numFmt, lvlText: level.lvlText,
-        suffix: level.suffix ?? null, isLgl: level.isLgl, pStyle: level.pStyle ?? null, indent: level.indent ?? null
+        suffix: level.suffix ?? null, isLgl: level.isLgl, restart: level.restart,
+        pStyle: level.pStyle ?? null, indent: level.indent ?? null
       }))
     })),
     nums: catalog.nums.map(num => ({
       numId: num.numId, abstractNumId: num.abstractNumId,
-      overrides: num.overrides.map(override => ({ ilvl: override.ilvl, startOverride: override.startOverride ?? null }))
+      overrides: num.overrides.map(override => ({
+        ilvl: override.ilvl,
+        startOverride: override.startOverride ?? null,
+        replacesLevel: override.level !== undefined
+      }))
     }))
   }
 }
@@ -247,13 +255,7 @@ export function formatNumberingValue(numFmt: string, value: number): string {
     case 'upperLetter':
     case 'lowerLetter': {
       if (value < 1) throw new Error('Word letter numbering requires a positive counter')
-      let letters = '', remaining = value
-      while (remaining > 0) {
-        remaining--
-        letters = String.fromCharCode(65 + (remaining % 26)) + letters
-        remaining = Math.floor(remaining / 26)
-      }
-      return numFmt === 'upperLetter' ? letters : letters.toLowerCase()
+      return formatWordPageNumber(value, numFmt)
     }
     case 'upperRoman':
     case 'lowerRoman': {
@@ -312,7 +314,10 @@ export function computeNumberingLabels(catalog: OoxmlNumberingCatalog, items: Nu
   const abstracts = new Map(catalog.abstracts.map(abstract => [abstract.abstractNumId, abstract]))
   const nums = new Map(catalog.nums.map(num => [num.numId, num]))
   // Counters are scoped per numbering instance (w:numId), never per abstract.
-  const counters = new Map<number, number[]>()
+  // `null` is the distinct "not started / reset by restart" state; 0 is a real
+  // counter value (an explicit startOverride, restartAt or full-replacement
+  // start of 0) and must never be read as "unset".
+  const counters = new Map<number, Array<number | null>>()
   const appliedOverrides = new Set<string>()
   return items.map(item => {
     if (!Number.isInteger(item.numId) || item.numId < 1) throw new Error('Invalid Word numbering reference')
@@ -327,39 +332,43 @@ export function computeNumberingLabels(catalog: OoxmlNumberingCatalog, items: Nu
     if (!level) throw new Error('Word numbering level is not defined')
     let counter = counters.get(num.numId)
     if (!counter) {
-      counter = new Array(9).fill(0)
+      counter = new Array<number | null>(9).fill(null)
       counters.set(num.numId, counter)
     }
-    // Apply a startOverride at the first use of this instance/level.
+    // Apply a startOverride at the first use of this instance/level; an explicit
+    // 0 pins the first counter to 0 and later uses continue 1, 2, ...
     const overrideKey = `${num.numId}:${ilvl}`
+    const current = counter[ilvl]
     if (override?.startOverride !== undefined && !appliedOverrides.has(overrideKey)) {
       appliedOverrides.add(overrideKey)
       counter[ilvl] = override.startOverride
     } else {
-      counter[ilvl] = counter[ilvl] === 0 ? level.start : counter[ilvl] + 1
+      counter[ilvl] = current === null ? level.start : current + 1
     }
-    // Restart deeper levels per w:lvlRestart semantics.
+    // Restart deeper levels per w:lvlRestart semantics (reset, not zero).
     for (let deeper = ilvl + 1; deeper < 9; deeper++) {
-      if (counter[deeper] === 0) continue
+      if (counter[deeper] === null) continue
       const deeperLevel = num.overrides.find(entry => entry.ilvl === deeper)?.level ||
         abstract.levels.find(entry => entry.ilvl === deeper)
       if (!deeperLevel) continue
       if (deeperLevel.restart === 0) continue // never restarts
       const boundary = deeperLevel.restart === null ? deeper : deeperLevel.restart
-      if (ilvl < boundary) counter[deeper] = 0
+      if (ilvl < boundary) counter[deeper] = null
     }
     const format = (levelIndex: number): string => {
       const entry = num.overrides.find(candidate => candidate.ilvl === levelIndex)?.level ||
         abstract.levels.find(candidate => candidate.ilvl === levelIndex)
       if (!entry) return ''
-      const value = counter![levelIndex] === 0 ? entry.start : counter![levelIndex]
+      const counterValue = counter![levelIndex]
+      const value = counterValue === null ? entry.start : counterValue
       return formatNumberingValue(level.isLgl || entry.isLgl ? 'decimal' : entry.numFmt, value)
     }
+    const value = counter[ilvl]!
     if (level.numFmt === 'bullet' || !/%[1-9]/.test(level.lvlText)) {
-      return { label: level.lvlText, level, value: counter[ilvl] }
+      return { label: level.lvlText, level, value }
     }
     const label = level.lvlText.replace(/%([1-9])/g, (_, digit) => format(Number(digit) - 1))
-    return { label, level, value: counter[ilvl] }
+    return { label, level, value }
   })
 }
 
@@ -557,37 +566,77 @@ export interface OoxmlAuthoredLevel {
   numFmt: string
   lvlText: string
   start?: number
-  indent?: { left: number; hanging?: number }
+  /** w:suff separator (tab/space/nothing). */
+  suffix?: string
+  /** Legal numbering substitution (w:isLgl). */
+  isLgl?: boolean
+  /** Restart after the given level (0 = never); absent = restart on any higher level. */
+  restart?: number
   pStyle?: string
+  indent?: { left: number; hanging?: number }
 }
 
 const AUTHORABLE_FORMATS = new Set(['bullet', 'decimal', 'decimalZero', 'upperLetter', 'lowerLetter', 'upperRoman',
   'lowerRoman', 'ordinal', 'cardinalText', 'ordinalText', 'none'])
+
+const AUTHORABLE_SUFFIXES = new Set(['tab', 'space', 'nothing'])
+const STYLE_REFERENCE = /^[A-Za-z0-9_][A-Za-z0-9_ .-]{0,254}$/
+
+/** Validate one authored level; unknown formats/values refuse rather than being written. */
+function validateAuthoredLevel(level: OoxmlAuthoredLevel, seen: Set<number>): void {
+  if (!Number.isInteger(level.ilvl) || level.ilvl < 0 || level.ilvl > 8 || seen.has(level.ilvl)) {
+    throw new Error('Invalid Word numbering level')
+  }
+  seen.add(level.ilvl)
+  if (!AUTHORABLE_FORMATS.has(level.numFmt)) throw new Error(`Unsupported Word numbering format: ${level.numFmt}`)
+  if (typeof level.lvlText !== 'string' || level.lvlText.length > 32 || /[\u0000-\u001f\u007f<>]/.test(level.lvlText)) {
+    throw new Error('Word numbering text too long')
+  }
+  if (level.numFmt === 'bullet' && level.lvlText.length !== 1) throw new Error('Word bullet levels require a single character')
+  if (level.start !== undefined && (!Number.isInteger(level.start) || level.start < 0 || level.start > 32767)) {
+    throw new Error('Invalid Word numbering start value')
+  }
+  if (level.suffix !== undefined && !AUTHORABLE_SUFFIXES.has(level.suffix)) throw new Error('Unsupported Word numbering suffix')
+  if (level.restart !== undefined && (!Number.isInteger(level.restart) || level.restart < 0 || level.restart > 9)) {
+    throw new Error('Invalid Word numbering restart level')
+  }
+  if (level.isLgl !== undefined && typeof level.isLgl !== 'boolean') throw new Error('Invalid Word numbering legal flag')
+  if (level.pStyle !== undefined && !STYLE_REFERENCE.test(level.pStyle)) throw new Error('Invalid Word numbering style reference')
+  if (level.indent !== undefined) {
+    for (const value of [level.indent.left, level.indent.hanging]) {
+      if (value !== undefined && (!Number.isInteger(value) || value < 0 || value > 31680)) {
+        throw new Error('Invalid Word numbering indent value')
+      }
+    }
+    if (level.indent.left === undefined && level.indent.hanging === undefined) {
+      throw new Error('Word numbering indent requires a left or hanging value')
+    }
+  }
+}
+
+/** Render an authored level in schema order (start, numFmt, lvlRestart, pStyle, isLgl, suff, lvlText, pPr). */
+function renderAuthoredLevel(level: Omit<OoxmlAuthoredLevel, 'ilvl'>, ilvl: number): string {
+  return `<w:lvl w:ilvl="${ilvl}">` +
+    scalar('w:start', String(integer(String(level.start ?? 1), 1))) +
+    `<w:numFmt w:val="${level.numFmt}"/>` +
+    (level.restart !== undefined ? `<w:lvlRestart w:val="${level.restart}"/>` : '') +
+    (level.pStyle ? `<w:pStyle w:val="${escapeXml(level.pStyle)}"/>` : '') +
+    (level.isLgl ? '<w:isLgl/>' : '') +
+    (level.suffix ? `<w:suff w:val="${level.suffix}"/>` : '') +
+    `<w:lvlText w:val="${escapeXml(level.lvlText)}"/>` +
+    (level.indent ? `<w:pPr><w:ind w:left="${level.indent.left}"${level.indent.hanging !== undefined ? ` w:hanging="${level.indent.hanging}"` : ''}/></w:pPr>` : '') +
+    '</w:lvl>'
+}
 
 /** Add a new abstract multilevel definition; returns the new abstractNumId. */
 export function createAbstractNumbering(parts: OoxmlZipPart[], levels: OoxmlAuthoredLevel[]): number {
   const { part, xml, root, catalog } = numberingRoot(parts)
   if (!levels.length || levels.length > 9) throw new Error('Word abstract numbering requires one to nine levels')
   const seen = new Set<number>()
-  for (const level of levels) {
-    if (!Number.isInteger(level.ilvl) || level.ilvl < 0 || level.ilvl > 8 || seen.has(level.ilvl)) {
-      throw new Error('Invalid Word numbering level')
-    }
-    seen.add(level.ilvl)
-    if (!AUTHORABLE_FORMATS.has(level.numFmt)) throw new Error(`Unsupported Word numbering format: ${level.numFmt}`)
-    if (level.numFmt === 'bullet' && level.lvlText.length !== 1) throw new Error('Word bullet levels require a single character')
-    if (level.lvlText.length > 32) throw new Error('Word numbering text too long')
-  }
+  for (const level of levels) validateAuthoredLevel(level, seen)
   const abstractNumId = catalog.abstracts.reduce((max, abstract) => Math.max(max, abstract.abstractNumId), -1) + 1
   if (abstractNumId > 100000) throw new Error('Word abstract numbering budget exceeded')
-  const rendered = levels.slice().sort((a, b) => a.ilvl - b.ilvl).map(level =>
-    `<w:lvl w:ilvl="${level.ilvl}">` +
-    scalar('w:start', String(integer(String(level.start ?? 1), 1))) +
-    `<w:numFmt w:val="${level.numFmt}"/>` +
-    (level.pStyle ? `<w:pStyle w:val="${escapeXml(level.pStyle)}"/>` : '') +
-    `<w:lvlText w:val="${escapeXml(level.lvlText)}"/>` +
-    (level.indent ? `<w:pPr><w:ind w:left="${level.indent.left}"${level.indent.hanging ? ` w:hanging="${level.indent.hanging}"` : ''}/></w:pPr>` : '') +
-    '</w:lvl>').join('')
+  const rendered = levels.slice().sort((a, b) => a.ilvl - b.ilvl).map(level => renderAuthoredLevel(level, level.ilvl)).join('')
   // Abstract definitions precede numbering instances per schema order.
   const fragment = `<w:abstractNum w:abstractNumId="${abstractNumId}">${rendered}</w:abstractNum>`
   const firstNum = children(root).find(node => name(node) === 'w:num')
@@ -626,10 +675,6 @@ export function setNumberingLevelOverride(parts: OoxmlZipPart[], numId: number, 
     part.data = Buffer.from(appendToElement(xml, num, fragment))
     return
   }
-  if (children(override).some(node => name(node) === 'w:lvl')) {
-    // A full replacement level already fixes its own start; refuse ambiguity.
-    throw new Error('Word numbering override replaces the level definition')
-  }
   const starts = children(override).filter(node => name(node) === 'w:startOverride')
   if (starts.length > 1) throw new Error('Duplicate Word numbering start override')
   const start = starts[0]
@@ -658,6 +703,7 @@ export function editAbstractLevel(parts: OoxmlZipPart[], abstractNumId: number, 
   suffix?: string | null
   restart?: number | null
   isLgl?: boolean
+  pStyle?: string | null
 }): void {
   const { part, xml, root } = numberingRoot(parts)
   const abstracts = children(root).filter(node => name(node) === 'w:abstractNum' && attribute(node, 'abstractNumId') === String(abstractNumId))
@@ -726,7 +772,91 @@ export function editAbstractLevel(parts: OoxmlZipPart[], abstractNumId: number, 
     apply('w:lvlText', changes.lvlText)
   }
   if (changes.isLgl !== undefined) apply('w:isLgl', changes.isLgl ? '1' : null)
+  if (changes.pStyle !== undefined) {
+    if (changes.pStyle !== null && !STYLE_REFERENCE.test(changes.pStyle)) throw new Error('Invalid Word numbering style reference')
+    apply('w:pStyle', changes.pStyle)
+  }
   part.data = Buffer.from(current)
+}
+
+/**
+ * Bind (or clear) the paragraph style that inherits a level's numbering
+ * (`w:pStyle`). `numberingForStyle` then resolves the style to this instance.
+ */
+export function setNumberingLevelStyleLink(parts: OoxmlZipPart[], abstractNumId: number, ilvl: number,
+  styleId: string | null): void {
+  if (styleId !== null && !STYLE_REFERENCE.test(styleId)) throw new Error('Invalid Word numbering style reference')
+  editAbstractLevel(parts, abstractNumId, ilvl, { pStyle: styleId })
+}
+
+/**
+ * Author, replace or remove a full replacement level inside a numbering
+ * instance override (`w:num` → `w:lvlOverride` → `w:lvl`). `null` removes the
+ * replacement level; a `w:startOverride` or unknown override children are
+ * preserved, and the override element itself is dropped only when it becomes
+ * empty. A replacement level and a `startOverride` may coexist (Word permits
+ * both): the replacement fixes the format/start and the override pins the
+ * first counter value.
+ */
+export function setNumberingOverrideLevel(parts: OoxmlZipPart[], numId: number, ilvl: number,
+  level: Omit<OoxmlAuthoredLevel, 'ilvl'> | null): void {
+  const { part, xml, root } = numberingRoot(parts)
+  if (!Number.isInteger(ilvl) || ilvl < 0 || ilvl > 8) throw new Error('Invalid Word numbering level')
+  if (level !== null) validateAuthoredLevel({ ...level, ilvl }, new Set<number>())
+  const nums = children(root).filter(node => name(node) === 'w:num' && attribute(node, 'numId') === String(numId))
+  if (nums.length !== 1) throw new Error('Word numbering instance is not defined in the captured package')
+  const num = nums[0]
+  const overrides = children(num).filter(node => name(node) === 'w:lvlOverride' && attribute(node, 'ilvl') === String(ilvl))
+  if (overrides.length > 1) throw new Error('Duplicate Word numbering override')
+  const override = overrides[0]
+  if (!override) {
+    if (level === null) return
+    const fragment = `<w:lvlOverride w:ilvl="${ilvl}">${renderAuthoredLevel(level, ilvl)}</w:lvlOverride>`
+    const anchor = children(num).filter(node => name(node) === 'w:lvlOverride').pop() ||
+      children(num).find(node => name(node) === 'w:abstractNumId')
+    part.data = anchor
+      ? Buffer.from(xml.slice(0, anchor.endIndex! + 1) + fragment + xml.slice(anchor.endIndex! + 1))
+      : Buffer.from(appendToElement(xml, num, fragment))
+    return
+  }
+  const levels = children(override).filter(node => name(node) === 'w:lvl')
+  if (levels.length > 1) throw new Error('Duplicate Word numbering override level definition')
+  const existing = levels[0]
+  if (level === null) {
+    if (!existing) return
+    let updated = xml.slice(0, existing.startIndex!) + xml.slice(existing.endIndex! + 1)
+    const reparsed = parseXml(updated).children.find(node => node.type === 'tag')!
+    const overrideNow = children(reparsed).filter(node => name(node) === 'w:num' && attribute(node, 'numId') === String(numId))
+      .flatMap(node => children(node)).find(node => name(node) === 'w:lvlOverride' && attribute(node, 'ilvl') === String(ilvl))
+    if (overrideNow && !children(overrideNow).some(node => node.type === 'tag')) {
+      updated = updated.slice(0, overrideNow.startIndex!) + updated.slice(overrideNow.endIndex! + 1)
+    }
+    part.data = Buffer.from(updated)
+    return
+  }
+  const fragment = renderAuthoredLevel(level, ilvl)
+  if (existing) {
+    part.data = Buffer.from(xml.slice(0, existing.startIndex!) + fragment + xml.slice(existing.endIndex! + 1))
+    return
+  }
+  // Schema order inside w:lvlOverride is startOverride then lvl.
+  const starts = children(override).filter(node => name(node) === 'w:startOverride')
+  const opening = raw(xml, override).match(/^<[^>]+>/)![0]
+  const insertionPoint = starts.length ? starts[0].endIndex! + 1 : override.startIndex! + opening.length
+  part.data = Buffer.from(xml.slice(0, insertionPoint) + fragment + xml.slice(insertionPoint))
+}
+
+/**
+ * Set or clear an instance-level list restart: a numeric `restartAt` pins the
+ * next counter value (`w:startOverride`), `null` continues the running list.
+ * This is the explicit continuation contract for `computeNumberingLabels`.
+ */
+export function setNumberingContinuation(parts: OoxmlZipPart[], numId: number, ilvl: number,
+  restartAt: number | null): void {
+  if (restartAt !== null && (!Number.isInteger(restartAt) || restartAt < 0 || restartAt > 32767)) {
+    throw new Error('Invalid Word numbering restart value')
+  }
+  setNumberingLevelOverride(parts, numId, ilvl, restartAt)
 }
 
 // ─── Numbering part creation ─────────────────────────────────────────────────

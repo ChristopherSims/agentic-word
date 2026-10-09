@@ -196,7 +196,9 @@ describe('page presentation helper', () => {
 
   it('presents packed pages without column shifting', () => {
     const page = presentOoxmlPage(result, 0)
-    expect(page.contentHtml).toBe('<p>One</p>')
+    // The shared packed-fragment helper wraps the page fragment; the SAME
+    // markup is embedded by buildOoxmlPrintDocument (shared geometry).
+    expect(page.contentHtml).toBe('<div class="lexicon-page-packed"><p>One</p></div>')
     expect(page.contentStyle).toBe('')
     expect(page.blank).toBe(false)
     expect(page.namedPage).toBe('ooxml-page-0')

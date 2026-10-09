@@ -15,11 +15,16 @@
  *   returned parts array carries the original part buffers untouched and
  *   `changedParts` is empty.
  * - Implemented edits: comment text replacement, comment create/delete,
- *   single-anchor comment range moves (Unicode-aware, marker-preserving),
+ *   source-bound single- and multi-block comment range moves (Unicode-aware,
+ *   marker-preserving, cross-paragraph and table-spanning where provable, with
+ *   the `w:commentReference` run relocated verbatim to follow the new end
+ *   marker),
  *   run-level revision accept/reject, explicit field cache refresh (body and
- *   referenced story parts). Author/date/status changes, instruction edits,
- *   unknown/locked field writes and tracked-change authoring through the
- *   catalog refuse rather than flatten.
+ *   referenced story parts), and modern-comment resolve/reopen through
+ *   `commentsExtended.xml` where the thread linkage was captured
+ *   unambiguously. Author/date changes, instruction edits, reply-thread
+ *   status changes, unknown/locked field writes and tracked-change authoring
+ *   through the catalog refuse rather than flatten.
  *
  * Model/receipt contract (opaque-carrier rule): edits that change
  * `word/document.xml` or a story part change bytes behind the canonical body
@@ -35,13 +40,15 @@
  */
 import type { OoxmlZipPart } from '../ooxml-zip'
 import {
-  addWordComment, editWordCommentText, importWordAnnotations, moveWordCommentRange,
-  publishCommentsPart, removeWordComment, resolveCommentsPartName, resolveWordRevision
+  addWordCommentRange, commentRangeTargetFromAnchors, commentReferenceOwnerBlockIndexes,
+  editWordCommentText, importWordAnnotations,
+  moveWordCommentRangeBlocks, publishCommentsPart, removeWordComment, resolveCommentsExtendedPartName,
+  resolveCommentsPartName, resolveWordRevision, setWordCommentThreadDone
 } from './annotations'
 import { importWordStoryFields, updateFieldCache } from './fields'
 import {
   isWordAnnotations, isWordFieldScope, isWordFields,
-  type WordAnnotationAnchor, type WordAnnotations, type WordComment, type WordField,
+  type WordAnnotationAnchor, type WordAnnotations, type WordComment, type WordCommentStatus, type WordField,
   type WordFieldScope, type WordFields, type WordRevision
 } from '../../shared/ooxml-annotations'
 
@@ -77,8 +84,20 @@ export interface WordCatalogReceipt {
   /** Created comments with their allocated source identities and anchors. */
   createdComments: Array<{ id: string; sourceId: string; anchors: WordAnnotationAnchor[] }>
   removedComments: Array<{ id: string; sourceId: string }>
-  /** Range moves with the comment's new single anchor. */
+  /** Range moves with the comment's new (single- or multi-block) anchors. */
   movedComments: Array<{ id: string; sourceId: string; anchors: WordAnnotationAnchor[] }>
+  /**
+   * Modern-comment resolve/reopen transitions applied through
+   * `commentsExtended.xml` (`w15:done`). Definition-part-only edits: the
+   * canonical body model stays authoritative exactly as-is.
+   */
+  resolvedComments: Array<{ id: string; sourceId: string; status: WordCommentStatus }>
+  /**
+   * Tracked changes authored through the typed revision operations with
+   * their allocated source identities and canonical anchors. Authored
+   * revisions stay `pending` for explicit accept/reject later.
+   */
+  createdRevisions: Array<{ id: string; sourceId: string; anchors: WordAnnotationAnchor[] }>
   resolvedRevisions: Array<{ id: string; sourceId: string; action: 'accept' | 'reject' }>
   refreshedFields: Array<{ scope: WordFieldScope; id: string }>
   /** Package parts whose bytes changed (e.g. `word/document.xml`). */
@@ -149,6 +168,8 @@ function assertAnnotationsCurrent(before: WordAnnotations, current: WordAnnotati
     if (!sameAnchors(comment.anchors, actual.anchors) ||
         comment.author !== actual.author || comment.date !== actual.date ||
         comment.initials !== actual.initials || comment.editableBody !== actual.editableBody ||
+        comment.status !== actual.status ||
+        stableStringify(comment.thread ?? null) !== stableStringify(actual.thread ?? null) ||
         (comment.editableBody && comment.text !== actual.text)) {
       throw new Error('Stale Word annotation catalog: comment metadata changed')
     }
@@ -196,12 +217,13 @@ interface PlannedEdits {
   commentText: Array<{ id: string; sourceId: string; text: string }>
   commentCreate: Array<{ id: string; comment: WordComment }>
   commentRemove: Array<{ id: string; sourceId: string }>
-  commentMove: Array<{ id: string; sourceId: string; anchor: WordAnnotationAnchor; previous: WordAnnotationAnchor[] }>
+  commentMove: Array<{ id: string; sourceId: string; anchors: WordAnnotationAnchor[]; previous: WordAnnotationAnchor[] }>
+  commentStatus: Array<{ id: string; sourceId: string; status: WordCommentStatus }>
   revisionResolve: Array<{ id: string; sourceId: string; action: 'accept' | 'reject' }>
 }
 
 function planAnnotationEdits(before: WordAnnotations, after: WordAnnotations): PlannedEdits {
-  const plan: PlannedEdits = { commentText: [], commentCreate: [], commentRemove: [], commentMove: [], revisionResolve: [] }
+  const plan: PlannedEdits = { commentText: [], commentCreate: [], commentRemove: [], commentMove: [], commentStatus: [], revisionResolve: [] }
   const beforeComments = new Map(before.comments.map(comment => [comment.id, comment]))
   const afterComments = new Map(after.comments.map(comment => [comment.id, comment]))
   if (beforeComments.size !== before.comments.length || afterComments.size !== after.comments.length) {
@@ -210,13 +232,12 @@ function planAnnotationEdits(before: WordAnnotations, after: WordAnnotations): P
   for (const [id, next] of Array.from(afterComments)) {
     const previous = beforeComments.get(id)
     if (!previous) {
-      // Creation: unbound draft, open, single plain anchor, editable text body.
-      if (next.sourceId !== null || next.status !== 'open' || !next.editableBody || next.bodyChecksum !== null) {
+      // Creation: unbound draft, open, editable text body, at least one anchor.
+      if (next.sourceId !== null || next.status !== 'open' || !next.editableBody || next.bodyChecksum !== null ||
+          next.thread != null) {
         throw new Error('Word comment creation requires an unbound editable draft')
       }
-      if (next.anchors.length !== 1 || next.anchors[0].start > next.anchors[0].end) {
-        throw new Error('Word comment creation requires exactly one anchor')
-      }
+      if (!next.anchors.length) throw new Error('Word comment creation requires at least one anchor')
       plan.commentCreate.push({ id, comment: next })
       continue
     }
@@ -227,14 +248,31 @@ function planAnnotationEdits(before: WordAnnotations, after: WordAnnotations): P
       throw new Error('Word comment metadata edits are not implemented')
     }
     if (!sameAnchors(previous.anchors, next.anchors)) {
-      // Native range move: exactly one anchor on each side. Widening a
-      // multi-block range, reordering or duplicating anchors stays refused.
-      if (previous.anchors.length !== 1 || next.anchors.length !== 1) {
-        throw new Error('Word comment range moves require exactly one anchor on each side')
-      }
-      plan.commentMove.push({ id, sourceId: previous.sourceId, anchor: next.anchors[0], previous: previous.anchors })
+      // Native range move: the new anchors must form one canonical source-bound
+      // range (single block, or a distinct ordered multi-block span). Reordered,
+      // duplicated, cross-story or unbound anchors are refused by the range
+      // validator against the trusted block list before any byte is written.
+      if (!next.anchors.length) throw new Error('Word comment range move requires at least one anchor')
+      plan.commentMove.push({ id, sourceId: previous.sourceId, anchors: next.anchors, previous: previous.anchors })
     }
-    if (previous.status !== next.status) throw new Error('Word comment status changes are not implemented')
+    if (previous.status !== next.status) {
+      // Modern-comment resolve/reopen: only through a captured unambiguous
+      // commentsExtended thread, and the only thread change allowed alongside
+      // is the mirrored `done` flag. Classic comments, replies and ambiguous
+      // linkages stay preserved read-only.
+      if (!previous.thread || !next.thread) {
+        throw new Error('Word comment status requires a captured modern-comment thread')
+      }
+      const { done: _before, ...threadRest } = previous.thread
+      const { done: nextDone, ...nextRest } = next.thread
+      if (stableStringify(threadRest) !== stableStringify(nextRest) ||
+          nextDone !== (next.status === 'resolved')) {
+        throw new Error('Word comment thread metadata edits are not implemented')
+      }
+      plan.commentStatus.push({ id, sourceId: previous.sourceId, status: next.status })
+    } else if (stableStringify(previous.thread ?? null) !== stableStringify(next.thread ?? null)) {
+      throw new Error('Word comment thread metadata edits are not implemented')
+    }
     if (previous.editableBody !== next.editableBody) throw new Error('Word comment body kind cannot change')
     if (previous.text !== next.text) {
       if (!previous.editableBody) throw new Error('Word comment body is preserved read-only')
@@ -321,6 +359,8 @@ export function applyWordCatalogEdits(input: WordCatalogEditInput): WordCatalogE
   const documentXml = partBytes(parts, 'word/document.xml').toString('utf8')
   const commentsPartName = resolveCommentsPartName(parts)
   const commentsXml = commentsPartName ? partBytes(parts, commentsPartName).toString('utf8') : null
+  const extendedPartName = resolveCommentsExtendedPartName(parts)
+  const extendedXml = extendedPartName ? partBytes(parts, extendedPartName).toString('utf8') : null
 
   // Verify baselines against the actual current XML before planning anything.
   const hasAnnotationEdits = input.beforeAnnotations !== undefined || input.afterAnnotations !== undefined
@@ -332,20 +372,22 @@ export function applyWordCatalogEdits(input: WordCatalogEditInput): WordCatalogE
     throw new Error('Word field catalog edits require both before and after models')
   }
   const receipt: WordCatalogReceipt = {
-    commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [], resolvedRevisions: [], refreshedFields: [],
+    commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [], resolvedComments: [],
+    createdRevisions: [], resolvedRevisions: [], refreshedFields: [],
     changedParts: [], bodyChanged: false, bodyModelPreserved: true,
     requiresModelReprojection: false, rebindOnly: false, touchedBlockIds: []
   }
 
   let nextDocument = documentXml
   let nextComments = commentsXml
+  let nextExtended = extendedXml
   const touched = new Set<string>()
 
   if (hasAnnotationEdits) {
     const before = input.beforeAnnotations!
     const after = input.afterAnnotations!
     if (!isWordAnnotations(before) || !isWordAnnotations(after)) throw new Error('Invalid Word annotation catalog')
-    const current = importWordAnnotations(documentXml, commentsXml, blockIds)
+    const current = importWordAnnotations(documentXml, commentsXml, blockIds, extendedXml)
     assertAnnotationsCurrent(before, current)
     if (stableStringify(before) === stableStringify(after)) {
       // exact no-op; fall through with no edits
@@ -357,21 +399,27 @@ export function applyWordCatalogEdits(input: WordCatalogEditInput): WordCatalogE
         receipt.commentTextEdits.push(edit.id)
       }
       for (const creation of plan.commentCreate) {
-        const anchor = creation.comment.anchors[0]
-        const blockIndex = blockIds.indexOf(anchor.blockId)
-        if (blockIndex === -1) throw new Error('Word comment anchor block is not in the trusted block list')
-        const result = addWordComment(nextDocument, nextComments,
-          { blockIndex, start: anchor.start, end: anchor.end },
+        const anchors = creation.comment.anchors
+        const target = commentRangeTargetFromAnchors(nextDocument, blockIds, anchors)
+        const result = addWordCommentRange(nextDocument, nextComments, target,
           { author: creation.comment.author, initials: creation.comment.initials,
             date: creation.comment.date, text: creation.comment.text })
         nextDocument = result.documentXml
         nextComments = result.commentsXml
-        receipt.createdComments.push({ id: creation.id, sourceId: result.sourceId, anchors: [anchor] })
-        touched.add(anchor.blockId)
+        receipt.createdComments.push({ id: creation.id, sourceId: result.sourceId, anchors })
+        touched.add(anchors[0].blockId)
+        touched.add(anchors[anchors.length - 1].blockId)
       }
       for (const removal of plan.commentRemove) {
         if (nextComments === null) throw new Error('Word comments part is missing')
         const before_comment = before.comments.find(comment => comment.id === removal.id)!
+        // The reference run is removed wherever it lives: report its owner
+        // block(s) too, or canonical reprojection would see an unreported
+        // node change.
+        for (const ownerIndex of commentReferenceOwnerBlockIndexes(nextDocument, removal.sourceId)) {
+          const ownerId = blockIds[ownerIndex]
+          if (ownerId) touched.add(ownerId)
+        }
         const result = removeWordComment(nextDocument, nextComments, removal.sourceId)
         nextDocument = result.documentXml
         nextComments = result.commentsXml
@@ -379,13 +427,29 @@ export function applyWordCatalogEdits(input: WordCatalogEditInput): WordCatalogE
         before_comment.anchors.forEach(anchor => touched.add(anchor.blockId))
       }
       for (const move of plan.commentMove) {
-        const blockIndex = blockIds.indexOf(move.anchor.blockId)
-        if (blockIndex === -1) throw new Error('Word comment anchor block is not in the trusted block list')
-        nextDocument = moveWordCommentRange(nextDocument, move.sourceId,
-          { blockIndex, start: move.anchor.start, end: move.anchor.end })
-        receipt.movedComments.push({ id: move.id, sourceId: move.sourceId, anchors: [move.anchor] })
-        touched.add(move.anchor.blockId)
+        const target = commentRangeTargetFromAnchors(nextDocument, blockIds, move.anchors)
+        const moved = moveWordCommentRangeBlocks(nextDocument, move.sourceId, target)
+        nextDocument = moved.documentXml
+        receipt.movedComments.push({ id: move.id, sourceId: move.sourceId, anchors: move.anchors })
+        // Both boundary sets plus the relocated reference owner are rewritten:
+        // every one of them must be reported as touched.
+        move.anchors.forEach(anchor => touched.add(anchor.blockId))
         move.previous.forEach(anchor => touched.add(anchor.blockId))
+        if (moved.referenceOwnerBlockIndex !== null) {
+          const ownerId = blockIds[moved.referenceOwnerBlockIndex]
+          if (ownerId) touched.add(ownerId)
+        }
+      }
+      for (const statusEdit of plan.commentStatus) {
+        // Byte-precise w15:done toggle in the existing extension part; the
+        // body and comments definition are untouched, so no blocks are
+        // touched and the body model stays authoritative.
+        if (nextExtended === null || extendedPartName === null) {
+          throw new Error('Word commentsExtended part is missing')
+        }
+        const comment = before.comments.find(entry => entry.id === statusEdit.id)!
+        nextExtended = setWordCommentThreadDone(nextExtended, comment.thread!.paraId, statusEdit.status === 'resolved')
+        receipt.resolvedComments.push(statusEdit)
       }
       for (const resolution of plan.revisionResolve) {
         nextDocument = resolveWordRevision(nextDocument, resolution.sourceId, resolution.action)
@@ -446,6 +510,10 @@ export function applyWordCatalogEdits(input: WordCatalogEditInput): WordCatalogE
       receipt.changedParts.push(created, 'word/_rels/document.xml.rels', '[Content_Types].xml')
     }
   }
+  if (nextExtended !== extendedXml && nextExtended !== null && extendedPartName !== null) {
+    nextParts = replacePart(nextParts, extendedPartName, Buffer.from(nextExtended))
+    receipt.changedParts.push(extendedPartName)
+  }
   for (const story of storyResults) {
     nextParts = replacePart(nextParts, story.name, story.data)
     receipt.changedParts.push(story.name)
@@ -457,7 +525,7 @@ export function applyWordCatalogEdits(input: WordCatalogEditInput): WordCatalogE
   // rebinds preserved-block checksums/package hash instead of reprojecting.
   receipt.rebindOnly = receipt.refreshedFields.length > 0 &&
     !receipt.createdComments.length && !receipt.removedComments.length && !receipt.movedComments.length &&
-    !receipt.resolvedRevisions.length
+    !receipt.resolvedComments.length && !receipt.createdRevisions.length && !receipt.resolvedRevisions.length
   receipt.requiresModelReprojection = receipt.bodyChanged && !receipt.rebindOnly
   receipt.touchedBlockIds = Array.from(touched)
   return { parts: nextParts, receipt }

@@ -1,6 +1,7 @@
 import { Node, mergeAttributes, type Editor } from '@tiptap/core'
 import { ReactNodeViewRenderer, NodeViewWrapper } from '@tiptap/react'
 import React, { useState, type FC } from 'react'
+import { createDeltaNodeTracker } from '../utils/incremental-node-tracker'
 
 // Footnote reference node (inline, superscript number)
 const FootnoteReference = Node.create({
@@ -116,33 +117,53 @@ const FootnoteContent = Node.create({
 
 export { FootnoteReference, FootnoteContent }
 
-// Footnotes section renderer — shows all footnote content at bottom of doc
-export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
+// Footnotes section renderer — shows all footnote content at bottom of doc.
+// Memo boundary: props are a stable editor reference; footnote changes arrive
+// through the component's own delta-tracked transaction subscription.
+const FootnotesSectionImpl: FC<{ editor: Editor | null }> = ({ editor }) => {
   const [footnotes, setFootnotes] = useState<Array<{ id: string; number: number; content: string; hasBody: boolean }>>([])
 
-  // Extract footnotes from editor content
+  // Extract footnotes from editor content.
+  // Delta-tracked: a keystroke in body text only maps the cached spans through
+  // the transaction (O(footnotes)); a full authoritative rescan happens only
+  // when a step could actually touch a footnote reference or note body. The
+  // derived list is identical to the previous per-update full descendants scan.
   React.useEffect(() => {
     if (!editor) return
+    type RefData = { kind: 'ref'; id: string; number: number; content: string }
+    type BodyData = { kind: 'body'; id: string | null }
+    const tracker = createDeltaNodeTracker<RefData | BodyData>({
+      isTarget: (node) => node.type.name === 'footnoteReference' ||
+        node.type.name === 'footnoteContent' || node.type.name === 'wordNoteBody',
+      project: (node) => node.type.name === 'footnoteReference'
+        ? { kind: 'ref', id: node.attrs.id, number: node.attrs.number, content: node.attrs.content || '' }
+        : { kind: 'body', id: node.attrs.wordNoteBody?.id ?? node.attrs.id ?? null }
+    })
     const updateFootnotes = () => {
       const bodies = new Set<string>()
       const fns: Array<{ id: string; number: number; content: string; hasBody: boolean }> = []
-      editor.state.doc.descendants((node: any) => {
-        if (node.type.name === 'footnoteContent' || node.type.name === 'wordNoteBody') {
-          const id = node.attrs.wordNoteBody?.id ?? node.attrs.id
-          if (typeof id === 'string') bodies.add(id)
+      for (const record of tracker.records(editor.state.doc)) {
+        if (record.data.kind === 'body') {
+          if (typeof record.data.id === 'string') bodies.add(record.data.id)
+        } else {
+          fns.push({ id: record.data.id, number: record.data.number, content: record.data.content, hasBody: false })
         }
-        if (node.type.name === 'footnoteReference') {
-          fns.push({ id: node.attrs.id, number: node.attrs.number, content: node.attrs.content || '', hasBody: false })
-        }
-      })
+      }
       fns.forEach(note => { note.hasBody = bodies.has(note.id) })
       setFootnotes(previous => previous.length === fns.length && previous.every((note, index) =>
         note.id === fns[index].id && note.number === fns[index].number &&
         note.content === fns[index].content && note.hasBody === fns[index].hasBody) ? previous : fns)
     }
     updateFootnotes()
-    editor.on('update', updateFootnotes)
-    return () => { editor.off('update', updateFootnotes) }
+    // 'transaction' (not 'update') so the tracker sees the step map needed to
+    // decide between a cheap position map and an authoritative rescan.
+    const handleTransaction = ({ transaction }: { transaction: import('@tiptap/pm/state').Transaction }) => {
+      if (!transaction.docChanged) return
+      tracker.applyTransaction(transaction)
+      updateFootnotes()
+    }
+    editor.on('transaction', handleTransaction)
+    return () => { editor.off('transaction', handleTransaction) }
   }, [editor])
 
   if (footnotes.length === 0) return null
@@ -194,3 +215,6 @@ export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
     </div>
   )
 }
+
+export const FootnotesSection = React.memo(FootnotesSectionImpl)
+FootnotesSection.displayName = 'FootnotesSection'

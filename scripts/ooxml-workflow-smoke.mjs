@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'no
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import AdmZip from 'adm-zip'
 
 const root = mkdtempSync(join(tmpdir(), 'lexicon-ooxml-workflow-'))
@@ -65,6 +66,42 @@ wordZip.addFile('word/document.xml', Buffer.from(
   '<w:p><w:r><w:t>Note carrier</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p>' +
   `<w:sectPr><w:pgSz w:w="12240" w:h="15840"/></w:sectPr></w:body></w:document>`))
 const wordPath = join(root, 'workflow-source.docx')
+wordZip.addFile('word/comments.xml', Buffer.from(wordZip.readAsText('word/comments.xml')
+  .replace('<w:comments ', '<w:comments xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" ')
+  .replace('<w:p>', '<w:p w14:paraId="AABBCCDD">')))
+wordZip.addFile('word/commentsExtended.xml', Buffer.from(
+  '<w15:commentsEx xmlns:w15="http://schemas.microsoft.com/office/word/2012/wordml">' +
+  '<w15:commentEx w15:paraId="AABBCCDD" w15:done="0"/></w15:commentsEx>'))
+wordZip.addFile('word/_rels/document.xml.rels', Buffer.from(wordZip.readAsText('word/_rels/document.xml.rels').replace('</Relationships>',
+  '<Relationship Id="modern-comments" Type="http://schemas.microsoft.com/office/2011/relationships/commentsExtended" Target="commentsExtended.xml"/></Relationships>')))
+wordZip.addFile('[Content_Types].xml', Buffer.from(wordZip.readAsText('[Content_Types].xml').replace('</Types>',
+  '<Override PartName="/word/commentsExtended.xml" ContentType="application/vnd.ms-word.commentsExtended+xml"/></Types>')))
+// A real Word-authored theme is a test input, never a shipping runtime dependency.
+const referenceTheme = new AdmZip(readFileSync(resolve('node_modules/mammoth/test/test-data/tables.docx')))
+  .readFile('word/theme/theme1.xml')
+assert(referenceTheme, 'Installed Word-authored theme fixture is required')
+wordZip.addFile('word/theme/theme1.xml', referenceTheme)
+wordZip.addFile('word/numbering.xml', Buffer.from(
+  `<w:numbering xmlns:w="${W}"><w:abstractNum w:abstractNumId="0"><w:multiLevelType w:val="multilevel"/>` +
+  '<w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>' +
+  '</w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>'))
+wordZip.addFile('[Content_Types].xml', Buffer.from(wordZip.readAsText('[Content_Types].xml').replace('</Types>',
+  '<Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>' +
+  '<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>')))
+wordZip.addFile('word/_rels/document.xml.rels', Buffer.from(wordZip.readAsText('word/_rels/document.xml.rels').replace('</Relationships>',
+  '<Relationship Id="theme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/>' +
+  '<Relationship Id="numbering" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/></Relationships>')))
+wordZip.addFile('word/document.xml', Buffer.from(wordZip.readAsText('word/document.xml').replace(
+  '<w:p><w:r><w:t>Body alpha text', '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>Body alpha text')))
+wordZip.addFile('word/footer1.xml', Buffer.from(`<w:ftr xmlns:w="${W}"><w:p><w:r><w:t>Footer </w:t></w:r>` +
+  '<w:fldSimple w:instr=" PAGE "><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p></w:ftr>'))
+wordZip.addFile('[Content_Types].xml', Buffer.from(wordZip.readAsText('[Content_Types].xml').replace('</Types>',
+  '<Override PartName="/word/footer1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>')))
+wordZip.addFile('word/_rels/document.xml.rels', Buffer.from(wordZip.readAsText('word/_rels/document.xml.rels').replace('</Relationships>',
+  '<Relationship Id="footer" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer1.xml"/></Relationships>')))
+wordZip.addFile('word/document.xml', Buffer.from(wordZip.readAsText('word/document.xml')
+  .replace('<w:document ', '<w:document xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" ')
+  .replace('<w:sectPr>', '<w:sectPr><w:footerReference w:type="default" r:id="footer"/>')))
 const originalWord = wordZip.toBuffer()
 writeFileSync(wordPath, originalWord)
 
@@ -78,13 +115,13 @@ async function stopOwnedProcess(application) {
   } else child.kill()
   await stopped
 }
-async function launch() {
+async function launch(profile = 'profile') {
   const binary = process.platform === 'win32' ? 'electron.exe'
     : process.platform === 'darwin' ? 'Electron.app/Contents/MacOS/Electron' : 'electron'
   const app = await _electron.launch({
     executablePath: resolve('node_modules/electron/dist', binary),
     args: [resolve('out/main/index.js')],
-    env: { ...process.env, ...inheritedGitEnvironment, LEXICON_USER_DATA_DIR: join(root, 'profile'), APPDATA: root, LOCALAPPDATA: root, HOME: root, XDG_CONFIG_HOME: root },
+    env: { ...process.env, ...inheritedGitEnvironment, LEXICON_USER_DATA_DIR: join(root, profile), APPDATA: root, LOCALAPPDATA: root, HOME: root, XDG_CONFIG_HOME: root },
     timeout: 60000
   })
   const page = await app.firstWindow()
@@ -164,15 +201,117 @@ async function openWord(page, app, path) {
     })
     window.__openedModel = opened.model
     window.__documentId = opened.documentId
+    window.__currentFilePath = filePath
     return opened.documentId
   }, path)
 }
 
 let app, page
 try {
-  ;({ app, page } = await launch())
+  ;({ app, page } = await launch('measurement-profile'))
   const profilePath = await app.evaluate(({ app: electron }) => electron.getPath('userData'))
-  if (profilePath !== join(root, 'profile')) throw new Error('Profile isolation failed')
+  if (profilePath !== join(root, 'measurement-profile')) throw new Error('Profile isolation failed')
+  // Actual packaged hidden renderer, not workspace-supplied page counts.
+  const measuredZip = new AdmZip()
+  measuredZip.addFile('[Content_Types].xml', Buffer.from(
+    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">' +
+    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>' +
+    '<Default Extension="xml" ContentType="application/xml"/>' +
+    '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+    '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
+    '<Override PartName="/word/footer.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footer+xml"/></Types>'))
+  measuredZip.addFile('_rels/.rels', wordZip.getEntry('_rels/.rels').getData())
+  measuredZip.addFile('word/_rels/document.xml.rels', Buffer.from(
+    `<Relationships xmlns="${PKG}"><Relationship Id="footer" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footer" Target="footer.xml"/>` +
+    '<Relationship Id="styles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'))
+  measuredZip.addFile('word/styles.xml', Buffer.from(`<w:styles xmlns:w="${W}">` +
+    '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="Heading 1"/></w:style>' +
+    '<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="Heading 2"/></w:style></w:styles>'))
+  measuredZip.addFile('word/document.xml', Buffer.from(
+    `<w:document xmlns:w="${W}" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>` +
+    '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Measured first page</w:t></w:r></w:p>' +
+    '<w:p><w:pPr><w:pStyle w:val="Heading2"/><w:pageBreakBefore/></w:pPr><w:r><w:t>Measured second page</w:t></w:r></w:p>' +
+    '<w:sectPr><w:footerReference w:type="default" r:id="footer"/><w:pgSz w:w="12240" w:h="15840"/>' +
+    '<w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720"/></w:sectPr></w:body></w:document>'))
+  measuredZip.addFile('word/footer.xml', Buffer.from(
+    `<w:ftr xmlns:w="${W}"><w:p><w:fldSimple w:instr=" NUMPAGES "><w:r><w:t>0</w:t></w:r></w:fldSimple></w:p>` +
+    '<w:p><w:fldSimple w:instr=" TOC \\o &quot;1-2&quot; "><w:r><w:t>Unverified</w:t></w:r></w:fldSimple></w:p></w:ftr>'))
+  const measuredPath = join(root, 'measured-field-source.docx')
+  const measuredOriginal = measuredZip.toBuffer()
+  writeFileSync(measuredPath, measuredOriginal)
+  await openWord(page, app, measuredPath)
+  const measuredFooter = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStoryFields.stories[0])
+  const measuredField = measuredFooter.fields.fields.find(field => field.kind === 'numPages')
+  const measuredRevision = createHash('sha256').update(await page.evaluate(() =>
+    JSON.stringify(document.querySelector('.tiptap').editor.getJSON()))).digest('hex')
+  const measuredResult = await runTool(page, 'native_document_edit', { version: 1, domain: 'storyField', operation: {
+    op: 'story-field-cache', scope: measuredFooter.scope, id: measuredField.id, cached: '2',
+    binding: { revision: measuredRevision, derivation: 'layout' }
+  } }, { review: 'accept-all' })
+  assert(measuredResult.success === true, JSON.stringify(measuredResult))
+  const measuredCache = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStoryFields.stories[0].fields.fields[0].cached)
+  assert.equal(measuredCache, '2')
+  assert(readFileSync(measuredPath).equals(measuredOriginal))
+  record('trusted-measured-num-pages', 'story-fields', 'pass', 'Packaged isolated renderer measured two explicit pages; native Approve/Accept All cached 2; physical source remained unchanged')
+  const tocFooter = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStoryFields.stories[0])
+  const tocField = tocFooter.fields.fields.find(field => field.kind === 'toc')
+  const tocRevision = createHash('sha256').update(await page.evaluate(() =>
+    JSON.stringify(document.querySelector('.tiptap').editor.getJSON()))).digest('hex')
+  // Bounded field cache contract is the captured labels' flat run projection.
+  const tocCached = 'Measured first page\t1Measured second page\t2'
+  const tocResult = await runTool(page, 'native_document_edit', { version: 1, domain: 'storyField', operation: {
+    op: 'story-field-cache', scope: tocFooter.scope, id: tocField.id, cached: tocCached,
+    binding: { revision: tocRevision, derivation: 'recalculation' }
+  } }, { review: 'accept-all' })
+  assert(tocResult.success === true, JSON.stringify(tocResult))
+  const actualTocCache = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStoryFields.stories[0].fields.fields.find(field => field.kind === 'toc').cached)
+  assert.equal(actualTocCache, tocCached)
+  assert(readFileSync(measuredPath).equals(measuredOriginal))
+  record('trusted-measured-toc', 'story-fields', 'pass', 'Native reviewed TOC cache uses measured source heading ordinals and page columns, with source bytes unchanged')
+  const richStoryModel = text => ({ type: 'doc', content: [
+    { type: 'paragraph', attrs: { styleId: 'Heading1' }, content: [{ type: 'text', text }] },
+    { type: 'wordStoryTable', content: [{ type: 'wordStoryTableRow', content: [
+      { type: 'wordStoryTableCell', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Native rich cell' }] }] }
+    ] }] }
+  ] })
+  for (const [op, text] of [['create', 'Native rich header'], ['update', 'Updated native rich header']]) {
+    const result = await runTool(page, 'native_document_edit', { version: 1, domain: 'storyRich', operation: {
+      op, kind: 'header', variant: 'default', model: richStoryModel(text)
+    } }, { review: 'accept-all' })
+    assert(result.success === true, JSON.stringify(result))
+    const rootStories = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStories)
+    assert(JSON.stringify(rootStories).includes(text))
+    assert(JSON.stringify(rootStories).includes('wordStoryTable'))
+    assert(readFileSync(measuredPath).equals(measuredOriginal))
+    record(`native-rich-story-${op}`, 'rich-stories', 'pass', 'Native reviewed source-bound styled/table story target accepted; original package unchanged')
+  }
+  const measuredOut = join(root, 'measured-rich-approved.docx')
+  await app.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath })
+  }, measuredOut)
+  await page.evaluate(() => window.wordapp.file.saveDialog())
+  if (!existsSync(measuredOut)) {
+    const applied = await page.evaluate(path => window.wordapp.ooxmlMutation.apply(path)
+      .then(result => ({ ok: true, result })).catch(error => ({ ok: false, error: String(error) })), measuredOut)
+    assert(applied.ok, JSON.stringify(applied))
+  }
+  assert(existsSync(measuredOut), 'Reviewed measured/rich candidate did not save')
+  const measuredSaved = new AdmZip(readFileSync(measuredOut))
+  const richPart = measuredSaved.getEntries().find(entry => /^word\/lexicon-header-default-\d+\.xml$/.test(entry.entryName))
+  assert(richPart && richPart.getData().toString().includes('Updated native rich header'))
+  assert(richPart.getData().toString().includes('<w:tbl>'))
+  assert(readFileSync(measuredPath).equals(measuredOriginal))
+  await openWord(page, app, measuredOut)
+  const reopenedRich = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStories)
+  assert(JSON.stringify(reopenedRich).includes('Updated native rich header'))
+  assert(JSON.stringify(reopenedRich).includes('wordStoryTable'))
+  record('native-rich-story-save-reopen', 'rich-stories', 'pass', 'Reviewed rich header and measured caches save to a new package and reimport with styled/table model; original remains exact')
+  // This disposable profile has an intentionally unsaved accepted cache.
+  // Do not wait indefinitely on the normal unsaved-document close guard.
+  const measuredProcess = app.process()
+  await Promise.race([app.close(), new Promise(resolve => setTimeout(resolve, 3000))])
+  if (measuredProcess.exitCode === null && measuredProcess.signalCode === null) measuredProcess.kill()
+  ;({ app, page } = await launch())
   await openWord(page, app, wordPath)
   await page.evaluate((path) => { window.__currentFilePath = path }, wordPath)
   await page.waitForTimeout(500)
@@ -219,8 +358,20 @@ try {
   const nativeRows = [
     ['styles/numbering', { version: 1, domain: 'style',
       ops: [{ op: 'setStyleProperty', styleId: 'Heading1', section: 'rPr', tag: 'w:color', attributes: { val: '00AA00' } }] }],
+    ['theme authoring', { version: 1, domain: 'styleAuthoring',
+      ops: [{ op: 'setThemeColor', slot: 'accent1', color: 'AABBCC' }, { op: 'setThemeFont', scheme: 'minor', script: 'latin', typeface: 'Arial' }] }],
+    ['theme script fonts', { version: 1, domain: 'styleAuthoring',
+      ops: [{ op: 'setThemeSupplementalFont', scheme: 'minor', script: 'Jpan', typeface: 'Yu Mincho' }] }],
+    ['theme transforms', { version: 1, domain: 'styleAuthoring',
+      ops: [{ op: 'setThemeColorTransforms', slot: 'accent2', transforms: [
+        { kind: 'lumMod', value: 50000 }, { kind: 'lumOff', value: 10000 }
+      ] }] }],
+    ['list restart zero', { version: 1, domain: 'styleAuthoring',
+      ops: [{ op: 'setNumberingContinuation', numId: 1, ilvl: 0, mode: 'restart', restartAt: 0 }] }],
     ['comments', { version: 1, domain: 'annotation',
       operation: { op: 'comment-text', id: 'comment-7', text: 'Updated comment body' } }],
+    ['modern comment resolution', { version: 1, domain: 'annotation',
+      operation: { op: 'comment-status', id: 'comment-7', status: 'resolved' } }],
     ['revisions', { version: 1, domain: 'annotation',
       operation: { op: 'revision-resolve', id: 'revision-9', action: 'accept' } }],
     ['fields', { version: 1, domain: 'annotation',
@@ -243,6 +394,25 @@ try {
   }
 
   // ── Native review rejection: Reject All stages nothing ──
+  let footer = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStoryFields.stories.find(story => story.scope.kind === 'footer'))
+  assert(footer, 'Captured footer catalog must be reachable')
+  const fieldAuthor = await runTool(page, 'native_document_edit', { version: 1, domain: 'storyField', operation: {
+    op: 'story-field-author', scope: footer.scope, blockId: footer.blockIds[0],
+    params: { kind: 'numPages' }, cached: '2', form: 'simple'
+  } }, { review: 'accept-all' })
+  record('typed story field approve→review→prepared', 'story fields',
+    fieldAuthor.success === true && fieldAuthor.result?.status === 'prepared' ? 'pass' : 'fail',
+    JSON.stringify(fieldAuthor.result ?? fieldAuthor))
+  footer = await page.evaluate(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordStoryFields.stories.find(story => story.scope.kind === 'footer'))
+  const authoredField = footer.fields.fields.find(field => field.kind === 'numPages')
+  assert(authoredField, 'Authored NUMPAGES must be catalogued before review of its cache')
+  const fieldManual = await runTool(page, 'native_document_edit', { version: 1, domain: 'storyField', operation: {
+    op: 'story-field-cache-manual', scope: footer.scope, id: authoredField.id,
+    cached: '3', reason: 'Native workflow operator explicitly supplies an unverified test cache'
+  } }, { review: 'accept-all' })
+  record('manual story cache approve→review→prepared', 'story fields',
+    fieldManual.success === true && fieldManual.result?.status === 'prepared' ? 'pass' : 'fail',
+    JSON.stringify(fieldManual.result ?? fieldManual))
   const nativeReject = await runTool(page, 'native_document_edit', { version: 1, domain: 'annotation',
     operation: { op: 'comment-text', id: 'comment-7', text: 'Rejected body' } }, { review: 'reject-all' })
   const htmlAfterNativeReject = await page.evaluate(() => document.querySelector('.tiptap').editor.getHTML())
@@ -293,10 +463,17 @@ try {
       saved: true,
       styleColor: stylesXml.includes('00AA00'),
       commentUpdated: commentsXml.includes('Updated comment body'),
+      modernCommentResolved: (zip.readAsText('word/commentsExtended.xml') ?? '').includes('w15:done="1"'),
       revisionAccepted: docXml.includes('Inserted text') && !/<w:ins[ >]/.test(docXml),
       fieldCached: docXml.includes('>42<'),
       citationAuthored: allText.includes('Smith2020'),
       notePreserved: (zip.readAsText('word/footnotes.xml') ?? '').includes('Original note'),
+      themeAuthored: (zip.readAsText('word/theme/theme1.xml') ?? '').includes('AABBCC'),
+      themeScriptFont: (zip.readAsText('word/theme/theme1.xml') ?? '').includes('Yu Mincho'),
+      themeTransforms: (zip.readAsText('word/theme/theme1.xml') ?? '').includes('lumMod val="50000"'),
+      listRestartZero: (zip.readAsText('word/numbering.xml') ?? '').includes('w:startOverride w:val="0"'),
+      storyFieldAuthored: (zip.readAsText('word/footer1.xml') ?? '').includes('NUMPAGES') &&
+        (zip.readAsText('word/footer1.xml') ?? '').includes('>3<'),
       sourceIntact: readFileSync(wordPath).equals(originalWord)
     }
   }
@@ -578,6 +755,61 @@ try {
   const restartOk = savedModelJson !== null && rebound === savedModelJson
   record('restart rebind restores the byte-exact approved model', 'restore', restartOk ? 'pass' : 'fail',
     `model bytes identical after relaunch: ${restartOk}`)
+
+  // Expanded annotations: real permission/review, moved reference, new-file
+  // publication and reopen. Keep this separate from the historical 38 checks.
+  await openWord(page, app, wordPath)
+  const rangeEndpoints = await page.evaluate(() => {
+    const model = document.querySelector('.tiptap').editor.getJSON()
+    return { startBlockId: model.content[0].attrs.blockId, endBlockId: model.content[1].attrs.blockId }
+  })
+  for (const operation of [
+    { op: 'comment-create-range', id: 'native-span', ...rangeEndpoints,
+      startOffset: 0, endOffset: 4, author: 'Native test', initials: 'NT', date: null, text: 'Native spanning comment' },
+    { op: 'comment-move-range', id: 'native-span', ...rangeEndpoints, startOffset: 3, endOffset: 8 }
+  ]) {
+    const result = await runTool(page, 'native_document_edit', {
+      version: 1, domain: 'annotation', operation
+    }, { review: 'accept-all' })
+    record(`${operation.op} approved and exact target accepted`, 'expanded comments',
+      result.success === true && result.result?.status === 'prepared' ? 'pass' : 'fail',
+      JSON.stringify(result.result ?? result).slice(0, 300))
+  }
+  const rangeOut = join(root, 'workflow-native-range.docx')
+  await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }) }, rangeOut)
+  await page.evaluate(() => window.wordapp.file.saveDialog())
+  if (existsSync(rangeOut)) rmSync(rangeOut) // only this run's generated permission-probe file
+  const rangeApply = await page.evaluate(path => window.wordapp.ooxmlMutation.apply(path)
+    .then(() => true).catch(() => false), rangeOut)
+  let rangePackageOk = false
+  if (rangeApply && existsSync(rangeOut)) {
+    const rangeZip = new AdmZip(readFileSync(rangeOut))
+    const xml = rangeZip.readAsText('word/document.xml')
+    const comments = rangeZip.readAsText('word/comments.xml')
+    const spanComment = (comments.match(/<w:comment\b[\s\S]*?<\/w:comment>/g) || [])
+      .find(comment => comment.includes('Native spanning comment'))
+    const spanId = spanComment ? /\bw:id="([^"]+)"/.exec(spanComment)?.[1] : undefined
+    // The native range has a start in the heading and the end/reference in
+    // the following paragraph; the pre-existing comment 7 stays untouched.
+    const paragraphs = xml.match(/<w:p(?:\s[^>]*)?>[\s\S]*?<\/w:p>/g) || []
+    rangePackageOk = !!spanId && paragraphs[0].includes(`<w:commentRangeStart w:id="${spanId}"`) &&
+      paragraphs[1].includes(`<w:commentRangeEnd w:id="${spanId}"`) &&
+      paragraphs[1].indexOf(`<w:commentRangeEnd w:id="${spanId}"`) <
+        paragraphs[1].indexOf(`<w:commentReference w:id="${spanId}"`) &&
+      comments.includes('Original comment') && readFileSync(wordPath).equals(originalWord)
+  }
+  record('spanning comment publishes native markers/reference; original stays exact', 'expanded comments',
+    rangePackageOk ? 'pass' : 'fail', `source-preserving native range publication: ${rangePackageOk}`)
+  if (rangePackageOk) {
+    await openWord(page, app, rangeOut)
+    const reopenedSpan = await page.evaluate(() => {
+      const annotations = document.querySelector('.tiptap').editor.getJSON().attrs.wordAnnotations
+      return annotations?.comments?.find(comment => comment.text === 'Native spanning comment')?.anchors || []
+    })
+    record('spanning comment reopens with exact moved endpoint offsets', 'expanded comments',
+      reopenedSpan.length === 2 && reopenedSpan[0].start === 3 && reopenedSpan[1].end === 8 ? 'pass' : 'fail',
+      JSON.stringify(reopenedSpan))
+  }
 } catch (error) {
   record('harness', 'harness', 'fail', error?.message ?? String(error))
   console.error(error)

@@ -10,6 +10,12 @@ export interface DocumentPagination {
    * content exactly once, in order.
    */
   pages?: string[]
+  /**
+   * Column-slot-packed flows only: per page, one ready fragment per column
+   * (slot order left to right). Fragments partition the flow content exactly
+   * once; render each column at its measured width/offset.
+   */
+  columnPages?: string[][]
 }
 export async function paginateDocumentHtml(html: string, width: number, height: number, css: string,
   signal?: AbortSignal): Promise<DocumentPagination> {

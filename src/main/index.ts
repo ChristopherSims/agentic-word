@@ -32,6 +32,9 @@ import { readFile, writeFile, mkdir, readdir, unlink } from 'fs/promises'
 import { createHash } from 'crypto'
 import { PreparedMutationStore } from './ooxml/prepared-mutation-store'
 import { prepareOoxmlMutation, cancelOoxmlMutation } from './ooxml/prepared-mutation-pipeline'
+import { createMeasuredStoryFieldProvider } from './ooxml/measured-story-field-provider'
+import { readRichStoryCatalogs } from './ooxml/rich-story-integration'
+import { readZipParts } from './ooxml-zip'
 import { existsSync, readFileSync } from 'fs'
 import { registerCloudIpcHandlers, cleanupCloudHandlers } from './cloud-ipc-handlers'
 import { isRustAvailable, ping as rustPing, analyzeDocument, searchDocuments, checkLanguage, formatDocument, processDocumentParallel } from './rust-bridge'
@@ -92,10 +95,10 @@ agentBridge.registerTool({
   description: 'Reviewed native OOXML domain mutation (annotations: comments/revisions/field caches/citation authoring; sections/stories; style catalog). The full prepared target goes through the canonical review queue (Approve then accept in the review list); the reviewed candidate is staged internally and only ever saves to a NEW .docx filename — the original source is never overwritten. Requires explicit approval and a scoped non-protected Word document run.',
   parameters: { type: 'object', properties: {
     version: { type: 'number', description: 'Mutation request version (1).' },
-    domain: { type: 'string', enum: ['annotation', 'section', 'style'], description: 'Mutation domain.' },
-    operation: { type: 'object', description: 'annotation domain: comment-create/delete/text/move, revision-resolve, field-cache, citation-author.' },
+    domain: { type: 'string', enum: ['annotation', 'section', 'style', 'styleAuthoring', 'storyField', 'storyRich'], description: 'Mutation domain.' },
+    operation: { type: 'object', description: 'annotation: comments/ranges/thread status/tracked insertion/deletion/cache/citations. storyRich: create/update kind/variant with bounded rich model, captured styles/lists/checksum media and rectangular tables. storyField: typed author/cache/manual. Verified page counts require main-owned isolated measurements; manual caches are not verified.' },
     intents: { type: 'object', description: 'section domain: structural intents (sections, dropCarrierBlockIds, newStories, activateEvenStories).' },
-    ops: { type: 'array', description: 'style domain: style catalog edit ops (defineStyle, setStyleMetadata, setStyleProperty, removeStyleProperty, setDocDefaultProperty, removeDocDefaultProperty, setStyleDefault).' }
+    ops: { type: 'array', description: 'style: validated style properties/defaults. styleAuthoring: reciprocal linkStyles, setThemeColor/setThemeFont/setThemeSupplementalFont/setThemeColorTransforms, setNumberingLevelOverride/setNumberingOverrideLevel/setNumberingContinuation/linkNumberingStyle. Full normalized target is reviewed before staging.' }
   }, required: ['version', 'domain'] }
 }, async args => {
   const documentId = backendToolDocument()
@@ -121,7 +124,11 @@ agentBridge.registerTool({
   const result = await prepareOoxmlMutation({
     prepared: preparedMutations, coordinator: structuredEditor,
     readSnapshot: id => editorDocumentTransport.readSnapshot(id),
-    capturedBaseline: path => docStore.capturedWordBaseline(path)
+    capturedBaseline: path => docStore.capturedWordBaseline(path),
+    measureStoryLayout: createMeasuredStoryFieldProvider({
+      entryFile: join(__dirname, '../renderer/measurement.html'), physicalPath: currentResolved,
+      readSnapshot: id => editorDocumentTransport.readSnapshot(id)
+    })
   }, { documentId, physicalPath: current, request: args, signal })
   return { success: result.status === 'prepared', result }
 })
@@ -1801,6 +1808,19 @@ ipcMain.handle('backend-structured-edit', wrapIpcHandler(async (_event, request:
 // internal candidate staging), apply (save staged candidate to a NEW file),
 // cancel (drop pending/staged state). Plain JSON only — bytes and paths never
 // cross the boundary as authority.
+ipcMain.handle('ooxml-story-catalogs', wrapIpcHandler(async event => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('Rich story catalogs require explicit document scope')
+  const current = docStore.getCurrentFilePath()
+  if (!current || !/\.docx$/i.test(current)) throw new Error('Rich story catalogs require a selected Word source')
+  await fileCapabilities.assert(event.sender.id, current, 'read')
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  if (!snapshot?.model) throw new Error('Rich story catalogs require the selected document snapshot')
+  await preparedMutationsReady
+  const staged = preparedMutations.accepted(documentId)
+  const bytes = staged && staged.sourcePath === current ? staged.candidateBytes : await readFile(current)
+  return readRichStoryCatalogs(readZipParts(bytes))
+}))
 ipcMain.handle('ooxml-mutation-prepare', wrapIpcHandler(async (event, request: unknown) => {
   const documentId = vcsScope.getStore()
   if (!documentId) throw new Error('OOXML mutation requires explicit document scope')
@@ -1813,7 +1833,11 @@ ipcMain.handle('ooxml-mutation-prepare', wrapIpcHandler(async (event, request: u
   return prepareOoxmlMutation({
     prepared: preparedMutations, coordinator: structuredEditor,
     readSnapshot: id => editorDocumentTransport.readSnapshot(id),
-    capturedBaseline: path => docStore.capturedWordBaseline(path)
+    capturedBaseline: path => docStore.capturedWordBaseline(path),
+    measureStoryLayout: createMeasuredStoryFieldProvider({
+      entryFile: join(__dirname, '../renderer/measurement.html'), physicalPath: current,
+      readSnapshot: id => editorDocumentTransport.readSnapshot(id)
+    })
   }, { documentId, physicalPath: current, request })
 }))
 ipcMain.handle('ooxml-mutation-apply', wrapIpcHandler(async (event, targetPath: unknown) => {

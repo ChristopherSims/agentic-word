@@ -33,6 +33,7 @@ import {
   noteStory, allocateNoteId, createNoteStory, noteRendererId,
   type NoteAdapters, type NotesPackageContext, type NoteStory, type ImportedNotes, type PublishedNotes
 } from './notes'
+import { renderAuthoredTable, renderAuthoredNoteBody } from './expanded-complex-content'
 import type { ModelNode } from './complex-tables'
 
 const BODY_BLOCK_TYPES = ['footnoteContent', 'wordNoteBody']
@@ -46,6 +47,13 @@ export interface RichNoteTableAdapters {
   importTable(block: XmlNode, index: number): ModelNode | null
   compileTable(node: ModelNode, previous: ModelNode, block: XmlNode,
     ctx: { xml: string; wordNamespace: string }): string
+  /**
+   * Opt-in structural table authoring: inserting a brand-new table into a
+   * captured note body and rendering brand-new table-bearing notes. Absent
+   * (the default) preserves the historical refusal, because the canonical
+   * schema attributes for authored note tables must be wired first.
+   */
+  structuralTables?: boolean
 }
 
 const MAX_NOTE_PARAGRAPHS = 32
@@ -207,14 +215,17 @@ function bodiesFor(blocks: ModelNode[], id: string): ModelNode[] {
  * Compile a rich `wordNoteBody` block against its captured note element.
  * Paragraphs edit in place (renderParagraph with the source block), tables
  * edit in place through the injected complex-table compiler, paragraphs may
- * be inserted or deleted (the note must keep at least one paragraph); table
- * insertion/removal refuses. The source child order is preserved; the
- * baseline (previous content) must map 1:1 onto the captured source
- * children, which guards drift.
+ * be inserted or deleted (the note must keep at least one paragraph). Table
+ * insertion/removal requires the opt-in `structuralTables` capability, in
+ * which case a new table is authored through `renderAuthoredTable` (still
+ * bounded to the modeled subset; anything else refuses). The source child
+ * order is preserved; the baseline (previous content) must map 1:1 onto the
+ * captured source children, which guards drift.
  */
 function compileNoteBody(story: NoteStory, element: XmlNode, previous: ModelNode, next: ModelNode,
   adapters: NoteAdapters, tables: RichNoteTableAdapters | undefined, wordNamespace: string): string {
   if (!tables) throw new Error('Word note table edits require the table adapters')
+  const structural = tables.structuralTables === true
   const ref = next.attrs?.wordNoteBody
   if (!isWordNoteBodyRef(ref) || ref.id !== next.attrs?.id ||
     JSON.stringify(previous.attrs?.wordNoteBody) !== JSON.stringify(ref)) {
@@ -228,7 +239,7 @@ function compileNoteBody(story: NoteStory, element: XmlNode, previous: ModelNode
     throw new Error('Word note body baseline changed; reimport required')
   }
   const sourceTables = sourceChildren.filter(child => name(child) === 'w:tbl').length
-  if (nextContent.filter(block => block.type === 'table').length !== sourceTables) {
+  if (!structural && nextContent.filter(block => block.type === 'table').length !== sourceTables) {
     throw new Error('Word note table structure changes require an adapter')
   }
   // Baseline mapping: prevContent index i corresponds to sourceChildren[i].
@@ -240,30 +251,44 @@ function compileNoteBody(story: NoteStory, element: XmlNode, previous: ModelNode
   })
   const previousById = new Map(prevContent.map((block, index) => [block.attrs!.blockId, { block, index }]))
   const replacements: Array<{ start: number; end: number; value: string }> = []
-  // Deletions: paragraphs only; the note must keep at least one paragraph.
+  // Deletions: paragraphs always; tables only with the opt-in capability.
   const survivingIds = new Set(nextContent.map(block => block.attrs?.blockId))
   let paragraphCount = sourceChildren.filter(child => name(child) === 'w:p').length
   prevContent.forEach((block, index) => {
     if (survivingIds.has(block.attrs!.blockId)) return
-    if (block.type !== 'paragraph') throw new Error('Word note tables cannot be removed through body edits')
-    paragraphCount--
+    if (block.type !== 'paragraph' && !(structural && block.type === 'table')) {
+      throw new Error('Word note tables cannot be removed through body edits')
+    }
+    if (block.type === 'paragraph') paragraphCount--
     replacements.push({ start: sourceChildren[index].startIndex!, end: sourceChildren[index].endIndex! + 1, value: '' })
   })
+  const authorTable = (block: ModelNode): string => renderAuthoredTable(block, {
+    wordNamespace,
+    renderParagraph: (node) => adapters.renderParagraph(node, undefined, undefined)
+  })
   let lastSource = -1
+  let seenParagraph = false
   for (const block of nextContent) {
     const known = previousById.get(block.attrs?.blockId)
     if (!known) {
-      if (block.type !== 'paragraph') throw new Error('Word note tables cannot be inserted through body edits')
-      paragraphCount++
-      const value = adapters.renderParagraph(block, undefined, undefined)
       const at = lastSource === -1
         ? element.startIndex! + raw(story.xml, element).match(/^<[^>]+>/)![0].length
         : sourceChildren[lastSource].endIndex! + 1
-      replacements.push({ start: at, end: at, value })
+      if (block.type === 'table') {
+        if (!structural) throw new Error('Word note tables cannot be inserted through body edits')
+        if (!seenParagraph) throw new Error('Word notes must begin with a paragraph')
+        replacements.push({ start: at, end: at, value: authorTable(block) })
+        continue
+      }
+      if (block.type !== 'paragraph') throw new Error('Unsupported Word note body content')
+      paragraphCount++
+      seenParagraph = true
+      replacements.push({ start: at, end: at, value: adapters.renderParagraph(block, undefined, undefined) })
       continue
     }
     if (known.index <= lastSource) throw new Error('Word note body blocks cannot be reordered')
     lastSource = known.index
+    if (block.type === 'paragraph') seenParagraph = true
     const source = sourceChildren[known.index]
     if (JSON.stringify(block) === JSON.stringify(known.block)) continue
     if (block.type === 'paragraph') {
@@ -446,17 +471,28 @@ export function compileRichNotes(previous: WordNotes | null, next: WordNotes | n
       const changed = noteBodySignature(bodies) !== noteBodySignature(previousBodies)
       const richNext = bodies.some(block => block.type === 'wordNoteBody')
       const richPrev = previousBodies.some(block => block.type === 'wordNoteBody')
-      if (richNext !== richPrev) throw new Error('Word note body representation changes require a reimport')
+      // A brand-new note may pick its representation; an existing note may not
+      // switch between preview paragraphs and a rich `wordNoteBody`.
+      const isNewNote = binding.noteId === undefined && !previousBodies.length
+      if (richNext !== richPrev && !isNewNote) {
+        throw new Error('Word note body representation changes require a reimport')
+      }
       if (beforeBindings.get(binding.id)?.readOnly || binding.readOnly) {
         if (changed) throw new Error('Read-only Word notes cannot be edited')
         continue
       }
       if (binding.noteId === undefined) {
         if (!bodies.length) throw new Error('Word notes require a body')
-        if (richNext) throw new Error('New Word notes with table bodies require an adapter')
+        if (richNext && tables?.structuralTables !== true) {
+          throw new Error('New Word notes with table bodies require an adapter')
+        }
         const noteId = allocateNoteId(story)
+        const rendered = richNext
+          ? renderAuthoredNoteBody(kind, bodies[0].content || [], { wordNamespace: ctx.wordNamespace,
+              renderParagraph: (node) => adapters.renderParagraph(node, undefined, undefined) })
+          : renderRichNoteBody(kind, bodies, [], adapters)
         story.xml = appendXmlChildren(story.xml, `<${elementName(kind)} w:id="${noteId}">` +
-          renderRichNoteBody(kind, bodies, [], adapters) + `</${elementName(kind)}>`)
+          rendered + `</${elementName(kind)}>`)
         refresh()
         binding.noteId = noteId
         allocated.set(binding.id, { kind, noteId })

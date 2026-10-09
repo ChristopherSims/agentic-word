@@ -297,7 +297,7 @@ export class DocumentStore {
       if (existsSync(filePath)) {
         throw new Error('DOCX conversion cannot safely overwrite an existing Word document. Save to a new filename or use HTML to preserve editable content.')
       }
-      const buffer = Buffer.from(snapshot?.model ? await exportCanonicalDocx(snapshot.model) : await exportDocx(htmlContent))
+      const buffer = Buffer.from(snapshot?.model ? await exportCanonicalDocx(snapshot.model, { nativeComplexContent: true }) : await exportDocx(htmlContent))
       const publishedBaseline = importWordFidelity(buffer)
       this.assertWordCapacity(filePath, publishedBaseline)
       const receipt = await this.publishWord(filePath, buffer, htmlContent, snapshot, createHash('sha256').update(buffer).digest('hex'))

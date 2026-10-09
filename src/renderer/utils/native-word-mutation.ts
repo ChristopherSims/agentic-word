@@ -234,6 +234,7 @@ export async function submitNativeMutation(request: OoxmlMutationDomainRequest, 
   prepare?: (request: OoxmlMutationDomainRequest) => Promise<OoxmlMutationPrepareResult>
 }): Promise<NativeMutationOutcome> {
   if (!isOoxmlMutationDomainRequest(request)) throw new Error('Invalid native Word operation request')
+  if (deps.activeDocumentId() !== guard.documentId) return { status: 'discarded' }
   const prepare = deps.prepare ?? window.wordapp?.ooxmlMutation?.prepare?.bind(window.wordapp.ooxmlMutation)
   if (!prepare) return { status: 'unavailable' }
   const result = await prepare(request)

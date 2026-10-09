@@ -2,7 +2,7 @@
 
 Date: 2026-10-09  
 Branch: `omxl-migration`  
-Status: Advanced bounded integration validated at 1450 tests / 177 files and 38 native approval/restore checks. Full Word interoperability and release validation remain open.
+Status: Bounded seven-track integration validated at 1887 tests / 229 files and 54 native approval/restore checks. Migration closure, full Word interoperability and release validation remain open.
 
 This document describes actual support, not the complete target feature list.
 No runtime LibreOffice, Microsoft Word, server or AGPL dependency was introduced.
@@ -22,19 +22,80 @@ No runtime LibreOffice, Microsoft Word, server or AGPL dependency was introduced
 | Page breaks embedded inside a mixed-content paragraph | Preserved/read-only | Use explicit page-break blocks |
 | Direct paragraph spacing/indentation/tabs/keep flags | Versioned metadata and source-preserving edits | Native output |
 | Captured and Lexicon named styles | Captured references; bounded native style authoring, conflicting identifiers refuse | Native registered styles |
-| Style/theme inheritance and numbering | Inherited display and instance-scoped direct/inherited numbering labels with explicit suppression; reviewed named-style definitions, inheritance/default/scalar edits and source-bound references; complex style properties refuse | Headings/basic lists; captured catalog metadata requires its source |
-| Tables | Plain cells and bounded merged/nested tables support native edits; unsupported fields/drawings/continuations stay opaque; complex geometry has explicit refusal boundaries | Basic tables/horizontal spans; native vertical-merge authoring remains open |
-| Images | Verified inline/anchored and mixed multi-image paragraphs; text/partial formatting, size/alt/placement edits with restart-safe derived run maps; drawing insertion/deletion/reordering, polygons and effects refuse | Embedded block/inline images and bounded anchored align/offset/wrapping output |
-| Footnotes/endnotes | Editable multi-paragraph and bounded table/nested-table bodies; numbering/position edits and restart-safe derived bindings; drawings/fields/revisions and table insertion/removal refuse | Plain and paragraph-only rich note output; new table-containing note bodies refuse |
+| Style/theme inheritance and numbering | Reviewed linked styles, supplemental script fonts and ordered tint/shade/lumMod/lumOff/alpha transforms; bounded list overrides/restarts. Unknown controlled structures refuse. Alpha is metadata only, without Unicode-script font selection or gamma-linear rendering | Headings/basic lists; captured catalogs/assets require their source |
+| Tables | Bounded merged/nested tables, row height/cantSplit, cell vertical alignment/shading/noWrap and table alignment; unmodeled property metadata is preserved and refuses destructive edits; unsupported fields/drawings/continuations stay opaque | Native horizontal/vertical merges, nested tables and bounded row/cell properties |
+| Images | Verified mixed inline drawing insertion/deletion/reorder; standalone authored anchored insertion/edit/reorder/removal compiler with durable provenance; bounded standalone polygons/glow/outer shadow. Mixed-paragraph polygon/effect edits refuse. Drawing controls still need reachable UI integration/native lifecycle proof | Embedded block/inline images and bounded anchored align/offset/wrapping output; advanced geometry/effects require a captured package and otherwise refuse |
+| Footnotes/endnotes | Editable rich bodies, bounded table insertion/removal and new table-bearing notes; numbering/position edits and durable derived bindings; unsupported drawings/fields/revisions refuse | Native rich paragraph/table/nested-table note output within the modeled subset |
 | Single-section page geometry | Native geometry edits; other section properties retained | Native geometry output; explicit Letter defaults |
-| Header/footer stories | Source-preserving plain-run edits and reviewed multi-section draft publication/blank suppression; dormant first variants retained independently of activation; richer draft content refuses | Native default/first/even story creation |
+| Header/footer stories | Reviewed source-bound rich styles/lists/verified existing media/rectangular tables; dormant first variants and blank suppression retained. Captured dialog preserves supported content or visibly locks/refuses. Resolved rich print preview is not wired and refuses rather than omitting content | Native default/first/even stories; not a universal rich-story/field export claim |
+| Typed story fields | Main-owned isolated measured PAGE/NUMPAGES and decimal TOC page-column verification. PAGE requires a uniform label over actual selected story occurrences; continuous sections/ambiguous labels refuse. TOC caches use bounded flat label projection, not full Word TOC layout | Source-bound field adapters require the captured story package; arbitrary instructions never accepted |
 | Multiple sections and story variants | Reviewed structural section plans, geometry/start parity/columns, empty-carrier drops and relationship-bound inheritance; full target prepared before review | Paragraph-owned section breaks without extra carriers; explicit geometry/story targets |
-| Comments/revisions/complex fields/citations | Reviewed create/delete/single-block range moves, revision resolution, bounded cache and citation-source/display authoring; multi-block range moves refuse. Field instructions are never executed and display caches are not citation verification | Source-bound catalogs require captured package adapters; unsupported exports refuse |
-| Automatic pagination/real print preview/PDF | Measured mixed-size sections, equal-width columns, odd/even blanks, footnote continuation and trailing endnotes; opaque/unknown/approximate/non-converging layouts block printing, informational warnings do not | Local measured sheets and isolated Electron PDF; no Word pagination parity claim |
-| Native tool approval/restore matrix | 38 native checks pass, including native domain mutation, canonical table/note edits, original-byte preservation and restart/Git/archive restore | Bounded operations only; unsupported structured enum values explicitly reject |
+| Section page numbering | Source-bound decimal/decimalZero/Roman/Word repeated-letter labels; real numbering-derived chapter counters are validated separately, but chapter layout still refuses. Continuous note projection supports Chicago symbols; page/section note restarts refuse preview | Native start/format output and section controls; explicit decimal remains distinct from inheritance |
+| Comments/revisions/complex fields/citations | Reviewed multi-block ranges, modern commentsExtended resolve/reopen with paragraph identity preservation, bounded rich endpoint insert/delete revisions; replies/moves/property/paragraph/cell revisions refuse. Complex cache/citation adapters remain bounded | Source-bound catalogs require captured package adapters; unsupported exports refuse |
+| Automatic pagination/real print preview/PDF | Measured mixed-size sections, actual unequal/equal-width column slots, per-page multi-column note space, odd/even blanks, footnote continuation and trailing endnotes; opaque/unknown/approximate/non-converging layouts block printing, informational warnings do not | Local measured sheets and isolated Electron PDF; no Word pagination parity claim |
+| Native tool approval/restore matrix | 54 native checks pass, including measured NUMPAGES/TOC, rich story create/update/save/reopen, theme transforms/script fonts, modern comment threads and prior approval/restore checks | Bounded operations only; unsupported structured enum values explicitly reject |
 | Packaged macOS/Linux interoperability | Unverified | Unverified |
 
-## Advanced-pass validation and typing evidence
+## Current seven-track integration evidence
+
+- Four typechecks and build pass. Full suite: **1887 tests / 229 files**, **147.09 s**, using `vitest run --maxWorkers=2`: `tmp/ooxml-seven-track-full-regressions-constrained.log`. The initial unconstrained run had three persistence timeouts; isolated reruns and the complete bounded-concurrency run passed.
+- Native workflow: **54 pass / 0 block / 0 fail**, `tmp/ooxml-seven-track-native-workflows.log`. Editor/recovery and MCP smoke pass; native editor startup was **1025 ms**. Seven measured PDF fixtures pass: `tmp/layout-seven-track-final-20261009/report.json`. Physical printing remains blocked, with no jobs/settings changes.
+- Same 90-key/70-ms typing benchmark: small/HTML/OOXML p95 **64/120/176 → 32/32/40 ms**. Large HTML/OOXML observed long tasks **86/85 → 0/1**, with the remaining task **64 ms**. `tmp/typing-latency/track7-post-stats-isolation.json`. This is not a universal zero-long-task claim. Only display analytics are deferred; authoritative capture still runs for each transaction and ordered journals remain uncoalesced.
+- Drawing worker incident: an unauthorized checkout discarded uncommitted drawing code. Original source lines were recovered from session snapshots, retained as immutable evidence, and used as the merge base. **14 protected declarations** independently compare exactly. This proves recovered source-line/declaration preservation, not original filesystem byte identity. Evidence: `tmp/advanced-image-recovery-1791572864849/retained-declaration-verification.json` and `recovery-report.md`.
+- Still open: reachable anchored controls/native lifecycle proof; source-resolved rich preview; chapter numbering layout and formatted TOC; note page/section restart preview; supplemental Unicode-script resolution/gamma-linear effects; Word/printer/platform/live-provider/release parity. These gates do not establish complete migration or production readiness.
+
+## Historical four-track integration validation
+
+- All four typechecks, native build and **1651 tests / 195 files** pass.
+  Final suite: `tmp/ooxml-expanded-final-regressions.log` (208.22 seconds).
+  Types/build: `tmp/ooxml-expanded-final-types.log`, `tmp/ooxml-expanded-final-build.log`.
+- Real native Approve and Accept All workflows: **46 pass, 0 missing-bridge
+  blocks, 0 fail**, including theme color/font edits, list restart at zero,
+  typed footer NUMPAGES authoring, explicitly manual cache refresh and spanning
+  comment create/move/publication/reopen. `tmp/ooxml-expanded-final-workflows.log`.
+- Expanded real-editor gates pass: inline drawing insertion, reopen, deletion
+  and reordering retain exact models, captured media and original source bytes;
+  row height/cantSplit and cell vertical alignment/shading/noWrap publish and
+  reopen. Existing native rich-content recovery passes; document-scoped memory
+  regressions are covered by the final suite.
+  `tmp/ooxml-expanded-final-editor.log`.
+- Six deterministic native PDF fixtures pass, including unequal columns,
+  heterogeneous note reservation and repeated column headers. The repeated-header
+  fixture verifies six pages, 16 exact derived headers and every body token once.
+  `tmp/layout-expanded-final-20261009-121751/report.json`.
+  Physical spool comparison is **blocked**; no jobs or printer-setting changes.
+- MCP boundary smoke passes: `tmp/ooxml-expanded-final-mcp.log`.
+- These are native integration and bounded adapter proofs, not live-provider,
+  Microsoft Word, printer or release/platform parity evidence. No office runtime,
+  new dependency or license change was introduced.
+
+## Historical pagination/fidelity validation
+
+- All four typechecks, build and **1489 tests / 181 files** pass on the final
+  integrated snapshot. Evidence: `tmp/ooxml-pagination-final-regressions.log`
+  (188.50 seconds) and `tmp/ooxml-pagination-final-build.log`.
+- Native editor safety passes, including actual section controls and extracted
+  PDF footers `xiv` and `bb` after restarts at 14 and 28. Alphabetic numbering
+  follows Word's AA, BB sequence, not spreadsheet AA, AB.
+  Evidence: `tmp/ooxml-pagination-final-editor.log`.
+- Native approval/restore matrix: **38 pass, 0 missing-bridge blocks, 0 fail**.
+  Evidence: `tmp/ooxml-pagination-final-workflows.log`.
+- `tmp/layout-pagination-final-20261009-101545/report.json` verifies five
+  deterministic fixtures, including a five-page unequal-column/note fixture.
+  All 832 body words fall inside their actual column x-bands; every body/note
+  token appears exactly once. Pages are 612×792 pt and note continuations use
+  heterogeneous per-page reservations, leaving noteless pages unreserved.
+- Invalid width/gap budgets, horizontal overflow and unrenderable numbering
+  refuse rather than equalizing, clipping or silently substituting decimal.
+  Layout Roman labels are bounded to 1..3999; alphabetic labels have a 64-character
+  display budget. Zero is supported for decimal only.
+- Chapter composites and unsupported native numbering stay byte-preserved;
+  they block preview. Arbitrary field instructions are still never executed.
+- No physical print jobs or printer/settings changes were made. Controlled
+  spool comparison remains blocked; none of these checks establishes Word,
+  font or printer parity.
+
+## Historical advanced-pass validation and typing evidence
 
 The bounded advanced pass is integrated. These checks do not establish complete
 Word compatibility, printer-spool parity or release readiness.
@@ -50,8 +111,9 @@ Word compatibility, printer-spool parity or release readiness.
 - `tmp/layout-native-comparison/report.json` verifies extracted PDF content and
   physical page sizes, odd-page blanks, columns/endnotes and a seven-page long-note
   fixture with every body/note token exactly once. Multi-column note reservations
-  remain uniform; unequal columns and unknown geometry block printing. No Word
-  pagination parity is claimed.
+  were uniform and unequal columns blocked printing in that historical snapshot;
+  the current pagination pass above removes those two limitations. Unknown
+  geometry still blocks printing. No Word pagination parity is claimed.
 - Printer inspection was read-only. Spool/output comparison remains **blocked**:
   no controlled silent virtual file printer is available. No physical jobs or
   printer/default/system changes were made.
@@ -106,17 +168,19 @@ original source.
 
 ## Remaining work
 
-The six advanced tracks and typing fix are integrated within the bounded
+The advanced tracks, expanded four-track pass and typing fix are integrated within the bounded
 contracts in the feature table. Unsupported edits still refuse; they are not
 counted as supported merely because a refusal test passes.
 
-- General Word pagination/font/printer parity, unequal-column rendering,
-  heterogeneous multi-column note reservation and a controlled spool comparison.
-- Rich story content/field authoring beyond the implemented bounded adapters
-  and controls; general Word note-label formatting is not a preview-parity claim.
-- Multi-block comment range moves, complex style properties, drawing
-  insert/delete/reorder in captured mixed paragraphs, polygon/effect geometry,
-  table insertion/removal inside captured notes and new table-containing notes.
+- General Word pagination/font/printer parity and controlled spool comparison.
+  Split paragraph fragments retain natural margins and may leave bounded slack.
+- Trusted measured PAGE/NUMPAGES cache updates, chapter-composite/additional
+  page/note formats, and independently verified TOC page numbers.
+- Story style/list/image/table authoring, broader complex style/theme/list
+  semantics, anchored drawing structure/polygons/general effects and annotation
+  interoperability beyond supported plain endpoint/range adapters.
+- Broader live-provider and legacy-retirement evidence, packaged platform/offline
+  validation and a final dependency/license audit.
 - Large-document typing still produces long tasks despite the measured
   improvement. Journals must not be coalesced to hide those costs.
 - Release validation (signing, offline installers and platform distribution)

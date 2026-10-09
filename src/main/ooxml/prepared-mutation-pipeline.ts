@@ -22,7 +22,10 @@ import {
 } from './annotation-preparation'
 import type { WordCanonicalCatalogPlan } from '../../shared/ooxml-annotations'
 import { prepareCanonicalStructuralSectionChange } from './canonical-structural-preparation'
-import { prepareStyleCatalogMutation, type PreparedStyleCatalogMutation } from './style-publication'
+import { prepareStyleAuthoringMutation, prepareStyleCatalogMutation, type PreparedStyleCatalogMutation } from './style-publication'
+import { readWordStyleAssets } from './style-assets'
+import { capturedStoryFieldBaselines } from './story-field-baselines'
+import { prepareWordStoryFieldRequest } from './story-field-preparation'
 import { resolveEffectiveParagraphProperties, resolveEffectiveRunProperties } from './style-resolution'
 import { readTheme } from './theme'
 import { isWordStyleSummary, type WordStyleDisplay } from '../../shared/ooxml-style-metadata'
@@ -32,7 +35,10 @@ import type {
   OoxmlMutationDomainRequest, OoxmlMutationPrepareResult
 } from '../../shared/ooxml-mutation'
 import { isOoxmlMutationDomainRequest } from '../../shared/ooxml-mutation'
+import { isWordMeasuredLayout, type WordMeasuredLayout } from '../../shared/word-measured-layout'
+import type { WordStoryFieldOperation } from '../../shared/word-story-fields'
 import { PreparedMutationStore } from './prepared-mutation-store'
+import { prepareRichStoryMutation } from './rich-story-integration'
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 const modelHashOf = (model: Record<string, unknown>): string => sha256(JSON.stringify(model))
@@ -49,6 +55,14 @@ export interface OoxmlMutationPipelineDeps {
    */
   capturedBaseline?: (physicalPath: string) =>
     { hash: string; baseline: Record<string, unknown>; derived?: WordDerivedPublication } | undefined
+  /** Main-owned isolated measurement only. Never populated from request/IPC counts. */
+  measureStoryLayout?: (input: {
+    documentId: string
+    revision: string
+    sourceBytes: Buffer
+    model: Record<string, unknown>
+    operation: WordStoryFieldOperation
+  }, signal?: AbortSignal) => Promise<WordMeasuredLayout>
 }
 
 // ─── Style target assembly (full immutable baseline wrap) ───────────────────
@@ -88,6 +102,9 @@ function assembleStyleTargetModel(baseline: Record<string, unknown>, candidatePa
   const attrs = { ...((model.attrs ?? {}) as Record<string, unknown>) }
   if (target.wordStyles) attrs.wordStyles = target.wordStyles
   else delete attrs.wordStyles
+  const assets = readWordStyleAssets(candidateParts)
+  if (assets) attrs.wordStyleAssets = assets
+  else delete attrs.wordStyleAssets
   model.attrs = attrs
   const labels = target.numberingLabels
   let labelIndex = 0
@@ -137,7 +154,7 @@ const stableStringify = (value: unknown): string => {
   return `{${entries.join(',')}}`
 }
 
-const ROOT_DERIVED = ['wordPageLayout', 'wordStories', 'wordSections', 'wordStyles', 'wordNotes', 'wordAnnotations', 'wordFields']
+const ROOT_DERIVED = ['wordPageLayout', 'wordStories', 'wordSections', 'wordStyles', 'wordNotes', 'wordAnnotations', 'wordFields', 'wordStyleAssets', 'wordStoryFields']
 const NODE_DERIVED = ['wordStyleDisplay', 'wordNumberingLabel']
 
 /** Identity- and derived-metadata-free comparison shape (nulls ≡ absent). */
@@ -267,9 +284,12 @@ function rebindLogicalSourceModel(fresh: Record<string, unknown>, current: Recor
   // blockIds, which a canonical re-import re-keys); any other divergence
   // (styles/stories/annotations content) fails closed for a dedicated
   // catalog adapter instead of silently dropping metadata.
+  const legacyAssets = ((current.attrs ?? {}) as Record<string, unknown>).wordStyleAssets == null
+  const legacyStoryFields = ((current.attrs ?? {}) as Record<string, unknown>).wordStoryFields == null
   const normAttrs = (model: Record<string, unknown>): string =>
     stableStringify(Object.fromEntries(Object.entries((model.attrs ?? {}) as Record<string, unknown>)
-      .filter(([, value]) => value !== null && value !== undefined)))
+      .filter(([key, value]) => value !== null && value !== undefined &&
+        !(legacyAssets && key === 'wordStyleAssets') && !(legacyStoryFields && key === 'wordStoryFields'))))
       .replace(/"blockId":"[^"]*"/g, '"blockId":""')
       .replace(/"id":"[^"]*"/g, '"id":""')
   if (normAttrs(fresh) !== normAttrs(current)) {
@@ -428,15 +448,55 @@ export async function prepareOoxmlMutation(deps: OoxmlMutationPipelineDeps, args
       })
       targetModel = prepared.model
       candidateBytes = prepared.bytes
+    } else if (domain === 'storyRich') {
+      const prepared = prepareRichStoryMutation({
+        bytes: logical.bytes, baseline: baselineModel, operation: request.operation,
+        draftId: `rich-story-${slot.nonce}`
+      })
+      targetModel = prepared.model
+      candidateBytes = prepared.bytes
+    } else if (domain === 'storyField') {
+      const operation = request.operation
+      const needsMeasurement = operation.op === 'story-field-cache' &&
+        ['layout', 'recalculation'].includes(operation.binding.derivation)
+      const measuredLayout = needsMeasurement && deps.measureStoryLayout
+        ? await deps.measureStoryLayout({
+          documentId, revision: liveModelHash, sourceBytes: Buffer.from(logical.bytes),
+          model: structuredClone(liveModel), operation: structuredClone(operation)
+        }, signal)
+        : undefined
+      signal?.throwIfAborted()
+      if (measuredLayout !== undefined && !isWordMeasuredLayout(measuredLayout)) {
+        throw new Error('Invalid main-owned story layout measurement')
+      }
+      const prepared = prepareWordStoryFieldRequest(request, {
+        documentId, sequence: slot.sequence, nonce: slot.nonce,
+        sourceBytes: logical.bytes, baselineModel,
+        expectedPackageHash: sourcePackageHash, expectedModelHash: baselineModelHash,
+        stories: capturedStoryFieldBaselines(readZipParts(logical.bytes),
+          (baselineModel.attrs as Record<string, unknown> | undefined)?.wordStories),
+        currentRevision: liveModelHash,
+        ...(measuredLayout ? { measuredLayout } : {})
+      })
+      targetModel = prepared.model
+      candidateBytes = prepared.bytes
     } else {
       const parts = readZipParts(logical.bytes)
       const styles = (baselineModel.attrs as Record<string, unknown> | undefined)?.wordStyles ?? null
       if (styles !== null && !isWordStyleSummary(styles)) throw new Error('Invalid wordStyles summary in the accepted model')
-      const prepared = prepareStyleCatalogMutation(parts, {
+      const styleBaseline = {
         modelHash: 'sha256:' + baselineModelHash,
         styles: styles as import('../../shared/ooxml-style-metadata').WordStyleSummary | null,
         paragraphs: styleBaselineParagraphs(baselineModel)
-      }, request.ops)
+      }
+      const assets = readWordStyleAssets(parts)
+      const prepared = domain === 'styleAuthoring'
+        ? prepareStyleAuthoringMutation(parts, {
+          ...styleBaseline,
+          numberingChecksum: assets?.numbering ? String(assets.numbering.checksum).replace(/^sha256:/, '') : null,
+          themeChecksum: assets?.theme?.checksum ?? null
+        }, request.ops)
+        : prepareStyleCatalogMutation(parts, styleBaseline, request.ops)
       candidateBytes = writeZipParts(prepared.candidateParts)
       targetModel = assembleStyleTargetModel(baselineModel, prepared.candidateParts, prepared.target)
       // Round-trip equivalence: the assembled target must differ from the
@@ -447,6 +507,10 @@ export async function prepareOoxmlMutation(deps: OoxmlMutationPipelineDeps, args
       }
       if (equivalenceShape(targetModel) !== equivalenceShape(reimport)) {
         throw new Error('Word style target model does not match the candidate package')
+      }
+      if (stableStringify((targetModel.attrs as Record<string, unknown>).wordStyleAssets ?? null) !==
+        stableStringify((reimport.attrs as Record<string, unknown>).wordStyleAssets ?? null)) {
+        throw new Error('Word style asset target does not match the candidate package')
       }
     }
 

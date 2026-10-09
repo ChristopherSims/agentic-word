@@ -27,6 +27,14 @@ export default defineConfig({
         '@shared': resolve('src/shared')
       }
     },
-    plugins: [react()]
+    plugins: [react()],
+    build: {
+      rollupOptions: {
+        input: {
+          index: resolve(__dirname, 'src/renderer/index.html'),
+          measurement: resolve(__dirname, 'src/renderer/measurement.html')
+        }
+      }
+    }
   }
 })

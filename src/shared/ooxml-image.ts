@@ -75,6 +75,18 @@ export const CanonicalAnchoredInlineImage = CanonicalInlineImage.extend({
     return {
       ...this.parent?.(),
       wrap: { ...modelOnly },
+      wrapText: { ...modelOnly },
+      distance: { ...modelOnly },
+      effectExtent: { ...modelOnly },
+      wordAnchorGeometry: { ...modelOnly },
+      /**
+       * Authored polygon wrap (`WordAuthoredPolygonWrap` | null) and bounded
+       * visual effects (`WordDrawingEffects` | null). Authored model data,
+       * validated by the anchored structural edit contract; never captured
+       * provenance (that stays on read-only `wordAnchorGeometry`).
+       */
+      wordWrapPolygon: { ...modelOnly },
+      wordEffects: { ...modelOnly },
       behindDoc: { ...modelOnly },
       positionH: { ...modelOnly },
       positionV: { ...modelOnly }

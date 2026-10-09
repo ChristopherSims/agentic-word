@@ -56,7 +56,11 @@ const TTip = ({ title, children }: { title: string; children: React.ReactElement
   <Tooltip title={title} arrow placement="bottom">{children}</Tooltip>
 )
 
-export const Toolbar: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
+// Memo boundary: the toolbar is MUI/Emotion-heavy (measured as the largest
+// React subtree cost during typing) and its props (editor + stable callbacks)
+// do not change per keystroke, so parent-driven re-renders must bail out here.
+// Its own useEditorState subscription keeps displayed formatting fresh.
+const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
   const { toggleChatSidebar, setVcsPanelOpen, setVcsPanelView,
     pendingCount, setFindBarOpen, findBarOpen } = useAppStore(useShallow(state => ({
       toggleChatSidebar: state.toggleChatSidebar, setVcsPanelOpen: state.setVcsPanelOpen,
@@ -270,3 +274,6 @@ export const Toolbar: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => 
     </Box>
   )
 }
+
+export const Toolbar = React.memo(ToolbarImpl)
+Toolbar.displayName = 'Toolbar'

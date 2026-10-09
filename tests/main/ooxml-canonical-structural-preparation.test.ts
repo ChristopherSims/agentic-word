@@ -86,6 +86,29 @@ function planArgs(bytes: Buffer, baseline: Record<string, unknown>, intents: Can
 }
 
 describe('canonical structural section + story preparation plans', () => {
+  it('prepares rich footer properties and typed fields before review without blank suppression', () => {
+    const bytes = fixture(), baseline = baselineModel(bytes, ['b0', 'b1', 'b2'])
+    const plan = prepareCanonicalStructuralSectionChange(planArgs(bytes, baseline, {
+      newStories: [{
+        draftId: 'rich-footer', story: {
+          kind: 'footer', variant: 'default', model: { type: 'doc', content: [{
+            type: 'paragraph', attrs: { blockId: 'rich-p', textAlign: 'center' },
+            content: [
+              { type: 'text', text: 'Page ', marks: [{ type: 'textStyle', attrs: { color: '#AABBCC', fontFamily: 'Arial' } }] },
+              { type: 'wordField', attrs: { kind: 'page', cached: '1', form: 'complex' } }
+            ]
+          }] }
+        }, placements: [{ section: 1, kind: 'footer', variant: 'default' }]
+      }]
+    }))
+    expect(plan.published[0].blank).toBe(false)
+    const xml = partText(plan.bytes, plan.published[0].partName)!
+    expect(xml).toContain('w:val="center"')
+    expect(xml).toContain('w:val="AABBCC"')
+    expect(xml).toContain('PAGE')
+    expect(xml).toContain('fldChar')
+    expect(partText(bytes, 'word/header1.xml')).toBe(HEADER_XML)
+  })
   it('publishes a new story into a multi-section package with cloned parts and full proof', () => {
     const bytes = fixture(), baseline = baselineModel(bytes, ['b0', 'b1', 'b2'])
     const sourceCopy = Buffer.from(bytes), baselineCopy = structuredClone(baseline)

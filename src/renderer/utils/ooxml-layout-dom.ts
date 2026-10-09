@@ -269,13 +269,30 @@ export function wordOffsetOfElement(root: ParentNode, marker: Element): number {
  * the wrapper and `colgroup` with the remaining body rows (the header is NOT
  * repeated — packed flows keep token coverage exact by construction).
  */
-export function splitTableAtRow(html: string, rowIndex: number): [string, string] {
+/** Physical rows only: a nested table must remain inside its owning cell. */
+export function directTableRows(table: Element): HTMLElement[] {
+  return Array.from(table.querySelectorAll(':scope > tr, :scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr')) as HTMLElement[]
+}
+
+export function splitTableAtRow(html: string, rowIndex: number, options?: { repeatHeader?: boolean }): [string, string] {
   if (!Number.isInteger(rowIndex) || rowIndex < 0) throw new Error('Invalid table split row')
+  const source = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
+  const sourceTable = source.querySelector('table')
+  if (!sourceTable) throw new Error('Table split requires a table fragment')
+  const sourceRows = directTableRows(sourceTable)
+  for (let index = 0; index < rowIndex && index < sourceRows.length; index++) {
+    for (const cell of Array.from(sourceRows[index].children)) {
+      const span = Number(cell.getAttribute('rowspan') ?? '1')
+      if (span > 1 && index + span > rowIndex && rowIndex < sourceRows.length) {
+        throw new Error('Table split cannot cross a vertically merged cell')
+      }
+    }
+  }
   const build = (keep: (row: Element, index: number) => boolean): string => {
     const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
     const table = doc.querySelector('table')
     if (!table) throw new Error('Table split requires a table fragment')
-    const rows = Array.from(table.querySelectorAll('tr'))
+    const rows = directTableRows(table)
     rows.forEach((row, index) => { if (!keep(row, index)) row.remove() })
     // Drop a thead that ended up empty in the tail fragment.
     for (const thead of Array.from(table.querySelectorAll('thead'))) {
@@ -286,7 +303,21 @@ export function splitTableAtRow(html: string, rowIndex: number): [string, string
     }
     return doc.body.innerHTML
   }
-  return [build((_row, index) => index < rowIndex), build((_row, index) => index >= rowIndex)]
+  const head = build((_row, index) => index < rowIndex)
+  let tail = build((_row, index) => index >= rowIndex)
+  if (options?.repeatHeader) {
+    const header = sourceTable.querySelector(':scope > thead')
+    const tailDoc = new DOMParser().parseFromString(`<body>${tail}</body>`, 'text/html')
+    const tailTable = tailDoc.querySelector('table')
+    if (header && tailTable && !tailTable.querySelector(':scope > thead') && directTableRows(tailTable).length) {
+      if (header.querySelector('[data-ooxml-note-ref]')) throw new Error('Repeated table headers containing note references are not supported')
+      const copy = header.cloneNode(true) as Element
+      copy.setAttribute('data-ooxml-repeat-header', 'true')
+      tailTable.insertBefore(copy, tailTable.firstChild)
+      tail = tailDoc.body.innerHTML
+    }
+  }
+  return [head, tail]
 }
 
 /** Whitespace-separated word count of an HTML fragment's text content. */
@@ -302,9 +333,12 @@ const COVERAGE_EXCLUDED = '[data-revision-history],[data-page-break],[data-secti
  * markers, note bodies, note markers and revision history. Used by the
  * print-coverage validators to prove no content is duplicated or missing.
  */
-export function extractTextTokens(html: string): string[] {
+export function extractTextTokens(html: string, options?: { includeRepeatedHeaders?: boolean }): string[] {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
   for (const element of Array.from(doc.querySelectorAll(COVERAGE_EXCLUDED))) element.remove()
+  if (!options?.includeRepeatedHeaders) {
+    for (const element of Array.from(doc.querySelectorAll('[data-ooxml-repeat-header]'))) element.remove()
+  }
   // Walk text nodes so adjacent elements (table cells, paragraphs) stay
   // separate tokens instead of concatenating like raw textContent would.
   const walker = doc.createTreeWalker(doc.body, 4 /* NodeFilter.SHOW_TEXT */)

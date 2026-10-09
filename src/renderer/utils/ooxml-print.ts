@@ -24,7 +24,8 @@
  */
 import { DOCUMENT_PRINT_CSS, type DocumentPagination } from './document-pagination'
 import {
-  assignOoxmlEndnotes, assignOoxmlNotes, columnGeometryPx, contentBoxPx, geometryToPx,
+  assignOoxmlEndnotes, assignOoxmlNotes, columnGeometryPx, columnOffsetsPx, columnWidthsPx,
+  contentBoxPx, geometryToPx,
   planImplicitBlanks, planOoxmlFlows, planOoxmlPages, placeNoteSegments,
   validateLayoutSections, OOXML_LAYOUT_MAX_PAGES,
   type OoxmlColumnGeometryPx, type OoxmlFlowPlan, type OoxmlLayoutSection, type OoxmlLayoutStories,
@@ -32,7 +33,7 @@ import {
   type OoxmlStoryKind, type OoxmlStoryVariant
 } from './ooxml-layout'
 import {
-  extractNotes, promoteTableHeaderRows, splitHtmlAtWord, splitTableAtRow,
+  directTableRows, extractNotes, promoteTableHeaderRows, splitHtmlAtWord, splitTableAtRow,
   stripRemoteLayoutContent, wordOffsetOfElement
 } from './ooxml-layout-dom'
 import { assertPrintDocumentBudget } from './ooxml-print-validation'
@@ -122,6 +123,8 @@ interface MeasuredFlow {
   content: string
   /** Packed flows: one ready fragment per page. */
   packedPages?: string[]
+  /** Column-slot-packed flows: per page, one fragment per column slot. */
+  packedColumns?: string[][]
 }
 
 interface MeasuredPass {
@@ -243,7 +246,8 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
   const flowBoxes = flows.map(flow => contentBoxPx(flow.geometry))
   const flowColumnGeometries: Array<OoxmlColumnGeometryPx | null> = flows.map((flow, flowIndex) => {
     const geometry = columnGeometryPx(flow.geometry, allSections[flow.sectionIndexes[0]].columns)
-    if (geometry && geometry.columnWidth < MIN_COLUMN_WIDTH_PX) {
+    const minWidth = geometry ? (geometry.widths ? Math.min(...geometry.widths) : geometry.columnWidth) : 0
+    if (geometry && minWidth < MIN_COLUMN_WIDTH_PX) {
       warnings.push({
         code: 'columns-too-narrow', sectionIndex: flow.sectionIndexes[0],
         message: `Section ${flow.sectionIndexes[0] + 1} columns are narrower than ${MIN_COLUMN_WIDTH_PX}px; measured as a single column`
@@ -252,12 +256,31 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
     }
     return geometry
   })
-  // Block-packed path: single-column flows that contain footnote references
-  // get per-page heterogeneous note reservations. All other flows keep CSS
-  // multi-column fragmentation (uniform reservation when they have notes).
-  const flowIsPacked = flows.map((flow, flowIndex) =>
-    !flow.synthetic && !flowColumnGeometries[flowIndex] &&
-    flow.sectionIndexes.some(sectionIndex => footnoteRefSections.has(sectionIndex)))
+  // Packed paths, all browser-measured block packers:
+  //  - single-column flows with footnote references (per-page heterogeneous
+  //    note reservations; legacy path),
+  //  - unequal-width column flows (CSS columns cannot express unequal
+  //    widths, so each column slot is packed at its ACTUAL width),
+  //  - multi-column flows with footnote references (per-page heterogeneous
+  //    note reservations applied to every column slot of that page, never a
+  //    uniform maximum, and no reservation on noteless pages).
+  // Equal-width multi-column flows WITHOUT footnotes keep native CSS
+  // column fragmentation (no reservation is ever needed there).
+  const flowIsPacked = flows.map((flow, flowIndex) => {
+    if (flow.synthetic) return false
+    const hasRefs = flow.sectionIndexes.some(sectionIndex => footnoteRefSections.has(sectionIndex))
+    const columns = flowColumnGeometries[flowIndex]
+    if (!columns) return hasRefs
+    return hasRefs || !!columns.widths
+  })
+  // Slot spec per packed flow: null = single full-width slot per page
+  // (legacy path); otherwise per-column slot widths (actual widths for
+  // unequal sets, the equal share for equal sets).
+  const flowSlotSpecs: Array<{ widths: number[]; perPage: number } | null> = flows.map((flow, flowIndex) => {
+    if (!flowIsPacked[flowIndex]) return null
+    const columns = flowColumnGeometries[flowIndex]
+    return columns ? { widths: columnWidthsPx(columns), perPage: columns.perPage } : null
+  })
   const frameWidth = Math.max(...flowBoxes.map(box => box.width))
   const frameHeight = Math.max(...flowBoxes.map(box => box.height))
   const css = options.css ?? DOCUMENT_PRINT_CSS
@@ -442,6 +465,18 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
         if (flowIsPacked[flowIndex]) {
           const flowElement = doc.querySelector<HTMLElement>(`.ooxml-flow-packed[data-flow="${flowIndex}"]`)
           if (!flowElement) throw new Error('Page layout flow measurement failed')
+          const slotSpec = flowSlotSpecs[flowIndex]
+          if (slotSpec) {
+            const packed = await packColumnSlots(doc, flowElement, flowIndex, slotSpec, state[flowIndex].perPage, pageOffset)
+            pageOffset += packed.pageCount
+            result.flows.push({
+              pageCount: packed.pageCount, sectionStarts: flow.sectionIndexes.map(s => packed.sectionStartPages.get(s) ?? 0),
+              refs: [...packed.refPages.entries()].map(([id, pageInFlow]) => ({ id, kind: 'footnote' as const, pageInFlow })),
+              content: packed.pagesColumns.map(columns => columns.join('')).join(''),
+              packedColumns: packed.pagesColumns
+            })
+            continue
+          }
           const packed = await packPackedFlow(doc, flowElement, flowIndex, state[flowIndex].perPage, pageOffset)
           pageOffset += packed.pageCount
           result.flows.push({
@@ -563,7 +598,7 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
       const heightPx = Math.max(0, next ? next.offsetTop - child.offsetTop : flowElement.scrollHeight - child.offsetTop)
       let table: PackPiece['table']
       if (child.tagName === 'TABLE') {
-        const rows = Array.from(child.querySelectorAll('tr')) as HTMLElement[]
+        const rows = directTableRows(child)
         const rowHeights = rows.map((row, rowIndex) => {
           const after = rows[rowIndex + 1]
           return Math.max(1, after ? after.offsetTop - row.offsetTop : row.offsetHeight)
@@ -580,9 +615,8 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
         refs: (Array.from(child.querySelectorAll('sup[data-ooxml-note-ref]')) as HTMLElement[])
           .filter(el => el.getAttribute('data-ooxml-note-kind') !== 'endnote')
           .map(el => {
-            const row = el.closest('tr')
-            const rowIndex = row && child.tagName === 'TABLE'
-              ? Array.from(child.querySelectorAll('tr')).indexOf(row) : undefined
+            const index = child.tagName === 'TABLE' ? directTableRows(child).findIndex(row => row.contains(el)) : -1
+            const rowIndex = index >= 0 ? index : undefined
             return { id: el.getAttribute('data-ooxml-note-ref')!, wordOffset: wordOffsetOfElement(child, el), rowIndex }
           }),
         markerSection: child.hasAttribute('data-ooxml-section-marker') ? Number(child.getAttribute('data-ooxml-section-marker')) : null
@@ -707,6 +741,283 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
     return { pagesHtml, pageCount: pagesHtml.length, sectionStartPages, refPages }
   }
 
+  /**
+   * Measured column-slot packer: lay the flow's top-level blocks into a
+   * sequence of column slots (page 0 col 0..n, page 1 col 0..n, ...), each
+   * slot measured at its ACTUAL width (unequal sets included — CSS columns
+   * only do equal widths). Slot height is the flow content-box height minus
+   * that page's reserved note area, so a page's reservation applies to ALL
+   * its columns and noteless pages keep full-height slots. Paragraphs split
+   * between words and tables at row boundaries (browser-measured binary
+   * search / row fitting at the slot width); over-tall unsplittable blocks
+   * report `block-exceeds-page` (fatal) and are never clipped silently.
+   * Every token lands in exactly one slot fragment, in order.
+   */
+  const packColumnSlots = async (
+    doc: Document, flowElement: HTMLElement, flowIndex: number,
+    slots: { widths: number[]; perPage: number },
+    perPageReservation: readonly number[], globalPageOffset: number
+  ): Promise<{
+    pagesColumns: string[][]; pageCount: number
+    sectionStartPages: Map<number, number>; refPages: Map<string, number>
+  }> => {
+    const box = flowBoxes[flowIndex]
+    const probe = doc.createElement('div')
+    probe.style.cssText = 'display:flow-root;position:absolute;left:-100000px;top:0;visibility:hidden'
+    doc.body.appendChild(probe)
+    interface BlockMeasure { height: number; marginTop: number; marginBottom: number }
+    const measureCache = new Map<string, BlockMeasure>()
+    const widthOverflowReported = new Set<string>()
+    const measureBlock = (html: string, width: number): BlockMeasure => {
+      const key = `${width}|${html}`
+      const cached = measureCache.get(key)
+      if (cached) return cached
+      probe.style.width = `${width}px`
+      probe.innerHTML = html
+      const child = probe.firstElementChild as HTMLElement | null
+      let measured: BlockMeasure = { height: 0, marginTop: 0, marginBottom: 0 }
+      if (child) {
+        const style = doc.defaultView ? doc.defaultView.getComputedStyle(child) : null
+        measured = {
+          height: child.offsetHeight,
+          marginTop: style ? parseFloat(style.marginTop) || 0 : 0,
+          marginBottom: style ? parseFloat(style.marginBottom) || 0 : 0
+        }
+        // Horizontal overflow at the slot width would be CLIPPED by the
+        // content box — refuse loudly (fatal class) instead of printing
+        // truncated text.
+        if (probe.scrollWidth > width + 1 && widthOverflowReported.size < MAX_WARNABLE_ROWS) {
+          const signature = `${Math.round(width)}|${html.slice(0, 48)}`
+          if (!widthOverflowReported.has(signature)) {
+            widthOverflowReported.add(signature)
+            warnings.push({
+              code: 'block-exceeds-column-width', sectionIndex: flows[flowIndex].sectionIndexes[0],
+              message: `A block in section ${flows[flowIndex].sectionIndexes[0] + 1} is wider than its ${Math.round(width)}px column and would clip; output is not verified`
+            })
+          }
+        }
+      }
+      probe.innerHTML = ''
+      if (measureCache.size > 8192) measureCache.clear()
+      measureCache.set(key, measured)
+      return measured
+    }
+    const measureTableRows = (html: string, width: number): number[] => {
+      probe.style.width = `${width}px`
+      probe.innerHTML = html
+      const table = probe.firstElementChild
+      const rows = table ? directTableRows(table) : []
+      const heights = rows.map((row, index) => {
+        const after = rows[index + 1]
+        return Math.max(1, after ? after.offsetTop - row.offsetTop : row.offsetHeight)
+      })
+      probe.innerHTML = ''
+      return heights
+    }
+    interface ColumnPiece {
+      html: string
+      wordCount: number
+      breakBefore: boolean
+      keepWithNext: boolean
+      isTable: boolean
+      refs: Array<{ id: string; wordOffset: number; rowIndex?: number }>
+      markerSection: number | null
+    }
+    // Enumerate top-level blocks (margins from computed styles; heights are
+    // re-measured per slot width on demand — a block can straddle columns
+    // of different widths and its height changes with the slot).
+    const children = Array.from(flowElement.children) as HTMLElement[]
+    let pendingBreak = false
+    const blocks: ColumnPiece[] = []
+    children.forEach(child => {
+      if (child.hasAttribute('data-page-break')) { pendingBreak = true; return }
+      blocks.push({
+        html: child.outerHTML,
+        // Heights/margins are measured lazily at the CURRENT slot width:
+        // a block can straddle columns of different widths.
+        wordCount: ((child.textContent || '').match(/\S+/g) || []).length,
+        breakBefore: pendingBreak || child.getAttribute('data-page-break-before') === 'true',
+        keepWithNext: child.getAttribute('data-keep-with-next') === 'true',
+        isTable: child.tagName === 'TABLE',
+        refs: (Array.from(child.querySelectorAll('sup[data-ooxml-note-ref]')) as HTMLElement[])
+          .filter(el => el.getAttribute('data-ooxml-note-kind') !== 'endnote')
+          .map(el => {
+            const index = child.tagName === 'TABLE' ? directTableRows(child).findIndex(row => row.contains(el)) : -1
+            const rowIndex = index >= 0 ? index : undefined
+            return { id: el.getAttribute('data-ooxml-note-ref')!, wordOffset: wordOffsetOfElement(child, el), rowIndex }
+          }),
+        markerSection: child.hasAttribute('data-ooxml-section-marker') ? Number(child.getAttribute('data-ooxml-section-marker')) : null
+      })
+      pendingBreak = false
+    })
+
+    let page = 0
+    let column = 0
+    let slotHtml = ''
+    let slotUsed = 0 // excluding the trailing margin of the last placed piece
+    let slotLastMarginBottom = 0
+    const pagesColumns: string[][] = []
+    const sectionStartPages = new Map<number, number>()
+    const refPages = new Map<string, number>()
+    let overflowWarnings = 0
+    const slotWidth = () => slots.widths[column]
+    const slotCapacity = () => Math.max(MIN_BODY_PX, box.height - (perPageReservation[page] || 0))
+    const currentColumns = (): string[] => {
+      while (pagesColumns.length <= page) pagesColumns.push([])
+      return pagesColumns[page]
+    }
+    const advanceSlot = () => {
+      currentColumns().push(slotHtml)
+      slotHtml = ''
+      slotUsed = 0
+      slotLastMarginBottom = 0
+      column++
+      if (column >= slots.perPage) {
+        column = 0
+        page++
+        if (globalPageOffset + page >= maxPages) throw new Error(`Document exceeds the ${maxPages}-page layout budget`)
+      }
+    }
+    const metrics = (piece: ColumnPiece): BlockMeasure => measureBlock(piece.html, slotWidth())
+    /** Space the piece would consume in the current slot (margin collapse). */
+    const consumed = (piece: ColumnPiece, measured: BlockMeasure): number => {
+      const gap = slotUsed === 0 && slotLastMarginBottom === 0
+        ? measured.marginTop
+        : Math.max(slotLastMarginBottom, measured.marginTop)
+      return gap + measured.height + measured.marginBottom
+    }
+    const place = (piece: ColumnPiece, measured: BlockMeasure) => {
+      const gap = slotUsed === 0 && slotLastMarginBottom === 0
+        ? measured.marginTop
+        : Math.max(slotLastMarginBottom, measured.marginTop)
+      slotHtml += piece.html
+      slotUsed += gap + measured.height
+      slotLastMarginBottom = measured.marginBottom
+      if (piece.markerSection !== null && !sectionStartPages.has(piece.markerSection)) sectionStartPages.set(piece.markerSection, page)
+      for (const reference of piece.refs) if (!refPages.has(reference.id)) refPages.set(reference.id, page)
+    }
+    const slotEmpty = () => slotHtml === ''
+
+    const queue = [...blocks]
+    try {
+      while (queue.length) {
+        controller.signal.throwIfAborted()
+        const piece = queue.shift()!
+        if (piece.breakBefore && !slotEmpty()) advanceSlot()
+        // Advance until the piece (measured at that slot's width) fits.
+        for (;;) {
+          const measured = metrics(piece)
+          const need = consumed(piece, measured)
+          if (need <= slotCapacity() - slotUsed + 0.5 || slotEmpty()) break
+          advanceSlot()
+        }
+        let measured = metrics(piece)
+        if (piece.keepWithNext && queue[0] && !queue[0].breakBefore) {
+          const nextMeasured = measureBlock(queue[0].html, slotWidth())
+          const pair = consumed(piece, measured) + Math.max(measured.marginBottom, nextMeasured.marginTop) +
+            nextMeasured.height + nextMeasured.marginBottom
+          if (pair > slotCapacity() - slotUsed + 0.5 && !slotEmpty()) {
+            advanceSlot()
+            measured = metrics(piece)
+          }
+        }
+        const full = slotCapacity()
+        const remaining = full - slotUsed
+        if (consumed(piece, measured) <= remaining + 0.5) { place(piece, measured); continue }
+        // Piece taller than the slot left: only possible on an empty slot
+        // (the fit loop above advances otherwise) → must split it.
+        if (piece.isTable) {
+          const rowHeights = measureTableRows(piece.html, slotWidth())
+          if (rowHeights.length > 1) {
+            let fitRows = 0
+            let accumulated = measured.marginTop
+            for (let local = 0; local < rowHeights.length; local++) {
+              if (accumulated + rowHeights[local] > remaining + 0.5) break
+              accumulated += rowHeights[local]
+              fitRows++
+            }
+            if (fitRows === 0) {
+              if (overflowWarnings++ < MAX_WARNABLE_ROWS) {
+                warnings.push({
+                  code: 'table-row-exceeds-page', sectionIndex: flows[flowIndex].sectionIndexes[0],
+                  message: `A table row in section ${flows[flowIndex].sectionIndexes[0] + 1} is taller than one column slot and cannot split`
+                })
+              }
+              place(piece, measured)
+              continue
+            }
+            const parsed = new DOMParser().parseFromString(`<body>${piece.html}</body>`, 'text/html')
+            const headerRows = parsed.querySelector('table')?.querySelector(':scope > thead')?.children.length ?? 0
+            if (headerRows > 0 && fitRows <= headerRows) {
+              throw new Error('Repeated table header leaves no room for a body row in this column')
+            }
+            const [headHtml, tailHtml] = splitTableAtRow(piece.html, fitRows, { repeatHeader: true })
+            const tailDoc = new DOMParser().parseFromString(`<body>${tailHtml}</body>`, 'text/html')
+            const repeatedRows = tailDoc.querySelector('[data-ooxml-repeat-header]')?.children.length ?? 0
+            const headMeasure = measureBlock(headHtml, slotWidth())
+            place({ ...piece, html: headHtml,
+              refs: piece.refs.filter(ref => ref.rowIndex === undefined || ref.rowIndex < fitRows) },
+              { height: headMeasure.height, marginTop: measured.marginTop, marginBottom: 0 })
+            const tailTable = tailDoc.querySelector('table')
+            if (tailTable && directTableRows(tailTable).length) {
+              queue.unshift({ ...piece, html: tailHtml, breakBefore: false, keepWithNext: false,
+                refs: piece.refs.filter(ref => ref.rowIndex !== undefined && ref.rowIndex >= fitRows)
+                  .map(ref => ({ ...ref, rowIndex: ref.rowIndex! - fitRows + repeatedRows })) })
+            }
+            advanceSlot()
+            continue
+          }
+        }
+        if (piece.wordCount > 1) {
+          let lo = 1
+          let hi = piece.wordCount - 1
+          let best = 0
+          while (lo <= hi) {
+            const mid = (lo + hi) >> 1
+            const head = splitHtmlAtWord(piece.html, mid)[0]
+            if (measured.marginTop + measureBlock(head, slotWidth()).height <= remaining + 0.5) { best = mid; lo = mid + 1 } else hi = mid - 1
+          }
+          if (best === 0) {
+            if (overflowWarnings++ < MAX_WARNABLE_ROWS) {
+              warnings.push({
+                code: 'block-exceeds-page', sectionIndex: flows[flowIndex].sectionIndexes[0],
+                message: `A block in section ${flows[flowIndex].sectionIndexes[0] + 1} is taller than one column slot and cannot split further`
+              })
+            }
+            place(piece, measured)
+            continue
+          }
+          const [headHtml, tailHtml] = splitHtmlAtWord(piece.html, best)
+          const headMeasure = measureBlock(headHtml, slotWidth())
+          place({ ...piece, html: headHtml,
+            refs: piece.refs.filter(ref => ref.wordOffset < best) },
+            { height: headMeasure.height, marginTop: measured.marginTop, marginBottom: 0 })
+          queue.unshift({ ...piece, html: tailHtml, wordCount: piece.wordCount - best,
+            breakBefore: false, keepWithNext: false,
+            refs: piece.refs.filter(ref => ref.wordOffset >= best)
+              .map(ref => ({ ...ref, wordOffset: ref.wordOffset - best })) })
+          advanceSlot()
+          continue
+        }
+        // Atomic block (image, rule, single word) taller than a full slot.
+        if (measured.height > full + 0.5 && overflowWarnings++ < MAX_WARNABLE_ROWS) {
+          warnings.push({
+            code: 'block-exceeds-page', sectionIndex: flows[flowIndex].sectionIndexes[0],
+            message: `A block in section ${flows[flowIndex].sectionIndexes[0] + 1} is taller than one column slot and cannot split further`
+          })
+        }
+        place(piece, measured)
+      }
+    } finally {
+      probe.remove()
+    }
+    // Flush the trailing slot (even when empty: the last column of a page).
+    currentColumns().push(slotHtml)
+    // Pad the final page's column row so every page has perPage fragments.
+    while (pagesColumns[page].length < slots.perPage) pagesColumns[page].push('')
+    return { pagesColumns, pageCount: pagesColumns.length, sectionStartPages, refPages }
+  }
+
   try {
     // Iterative fixed point: measure → segment notes → place segments with
     // per-page reservations → re-measure, until reservations, reference
@@ -743,7 +1054,11 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
         )
         pinnedStartsByFlow[flowIndex] = placement.starts
         const nextUniform = flowIsPacked[flowIndex] ? 0 : Math.max(0, ...placement.reservationsPx)
-        const nextPerPage = flowIsPacked[flowIndex] ? placement.reservationsPx : []
+        // Pad to the flow's full page count so noteless trailing pages carry
+        // an explicit ZERO reservation (never a uniform maximum).
+        const nextPerPage = flowIsPacked[flowIndex]
+          ? Array.from({ length: placement.pageCount }, (_, page) => placement.reservationsPx[page] || 0)
+          : []
         const signature = JSON.stringify({
           uniform: Math.round(nextUniform), perPage: nextPerPage.map(Math.round),
           pages: placement.pageCount, starts: placement.starts,
@@ -846,6 +1161,11 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
       const packedPages = measuredFlow.packedPages
         ? Array.from({ length: flowPageCounts[flowIndex] }, (_, page) => measuredFlow.packedPages![page] ?? '')
         : undefined
+      const slotSpec = flowSlotSpecs[flowIndex]
+      const columnPages = measuredFlow.packedColumns
+        ? Array.from({ length: flowPageCounts[flowIndex] }, (_, page) =>
+          Array.from({ length: slotSpec!.perPage }, (_, column) => measuredFlow.packedColumns![page]?.[column] ?? ''))
+        : undefined
       return {
         sectionIndexes: [...flow.sectionIndexes],
         geometryPx: geometryToPx(flow.geometry),
@@ -856,7 +1176,7 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
         synthetic: flow.synthetic,
         pagination: {
           content: measuredFlow.content, pageCount: flowPageCounts[flowIndex],
-          width: box.width, height: box.height, pages: packedPages
+          width: box.width, height: box.height, pages: packedPages, columnPages
         }
       }
     })
@@ -901,6 +1221,39 @@ export function ooxmlNamedPageRules(result: OoxmlPaginationResult): Map<string, 
 }
 
 /**
+ * Shared packed page-body fragment: IDENTICAL geometry for the preview
+ * (`presentOoxmlPage`) and the print document (`buildOoxmlPrintDocument`).
+ * Column-slot-packed pages render each column at its actual width/offset
+ * with separator rules between columns; single-column packed pages render
+ * their one fragment. Never call for CSS-fragmented (non-packed) flows.
+ */
+export function ooxmlPackedPageFragment(flow: OoxmlFlowResult, columnIndex: number): { html: string; style: string } {
+  if (!flow.packed) throw new Error('Packed page fragment requires a packed flow')
+  const columnPages = flow.pagination.columnPages
+  if (columnPages && flow.columns) {
+    const columns = flow.columns
+    const offsets = columnOffsetsPx(columns)
+    const widths = columnWidthsPx(columns)
+    const fragments = columnPages[columnIndex] || []
+    const parts: string[] = []
+    fragments.forEach((html, column) => {
+      parts.push(`<div class="ooxml-column" data-column="${column}" style="position:absolute;left:${offsets[column]}px;top:0;width:${widths[column]}px">${html}</div>`)
+    })
+    if (columns.separator) {
+      for (let column = 0; column < columns.perPage - 1; column++) {
+        const gap = columns.gaps ? columns.gaps[column] : columns.gap
+        parts.push(`<div class="ooxml-column-separator" data-column="${column}" style="position:absolute;left:${offsets[column] + widths[column] + gap / 2}px;top:0;bottom:0;border-left:1px solid #999"></div>`)
+      }
+    }
+    return {
+      html: `<div class="lexicon-page-packed" style="position:relative;width:${flow.pagination.width}px;height:${flow.pagination.height}px">${parts.join('')}</div>`,
+      style: ''
+    }
+  }
+  return { html: `<div class="lexicon-page-packed">${flow.pagination.pages?.[columnIndex] ?? ''}</div>`, style: '' }
+}
+
+/**
  * Per-page presentation spec for the preview UI (PrintPreview / performance
  * worker): everything needed to render one physical sheet without touching
  * `paginationFragment` or raw column indexes.
@@ -918,6 +1271,8 @@ export function ooxmlNamedPageRules(result: OoxmlPaginationResult): Map<string, 
 export interface OoxmlPagePresentation {
   index: number
   pageNumber: number
+  /** Formatted page label when the governing section defines a format ('iv', 'C'). */
+  displayNumber?: string
   blank: boolean
   geometryPx: OoxmlPageGeometryPx
   /** Named @page rule matching the assembled print document. */
@@ -966,9 +1321,10 @@ export function presentOoxmlPage(
   let contentHtml = ''
   let contentStyle = ''
   if (!page.blank) {
-    if (flow.packed && flow.pagination.pages) {
-      contentHtml = flow.pagination.pages[page.columnIndex] ?? ''
-      contentStyle = ''
+    if (flow.packed) {
+      const fragment = ooxmlPackedPageFragment(flow, page.columnIndex)
+      contentHtml = fragment.html
+      contentStyle = fragment.style
     } else {
       const columnStyle = flow.columns
         ? `column-width:${flow.columns.columnWidth}px;column-gap:${flow.columns.gap}px;${flow.columns.separator ? 'column-rule:1px solid #999;' : ''}`
@@ -978,7 +1334,7 @@ export function presentOoxmlPage(
     }
   }
   return {
-    index: page.index, pageNumber: page.pageNumber, blank: page.blank === true,
+    index: page.index, pageNumber: page.pageNumber, displayNumber: page.displayNumber, blank: page.blank === true,
     geometryPx: g, namedPage, contentBox, contentHtml, contentStyle,
     columns: page.blank ? undefined : flow.columns,
     header: { variant: page.blank ? null : page.headerVariant, html: storyHtml('header', page.headerVariant) },
@@ -999,7 +1355,7 @@ export interface OoxmlRenderRequirements {
   /** Physical page indexes that are explicit blank sheets (odd/even starts). */
   blankPages: number[]
   /** Per-page story variants; null means an intentionally blank story (never substitute the default variant). */
-  stories: Array<{ pageIndex: number; pageNumber: number; header: OoxmlStoryVariant | null; footer: OoxmlStoryVariant | null }>
+  stories: Array<{ pageIndex: number; pageNumber: number; displayNumber?: string; header: OoxmlStoryVariant | null; footer: OoxmlStoryVariant | null }>
   /** Bottom footnote areas per page (note ids; a continued note appears on each page its segments occupy). */
   footnoteAreas: Array<{ pageIndex: number; noteIds: string[] }>
   /** Pages receiving note continuation segments (segmentIndex > 0). */
@@ -1018,7 +1374,7 @@ export function describeOoxmlRenderRequirements(result: OoxmlPaginationResult): 
     totalPages: result.pages.length,
     blankPages: result.pages.filter(page => page.blank).map(page => page.index),
     stories: result.pages.map(page => ({
-      pageIndex: page.index, pageNumber: page.pageNumber,
+      pageIndex: page.index, pageNumber: page.pageNumber, displayNumber: page.displayNumber,
       header: page.blank ? null : page.headerVariant, footer: page.blank ? null : page.footerVariant
     })),
     footnoteAreas: result.pages
@@ -1097,8 +1453,8 @@ export function buildOoxmlPrintDocument(
       .map(placement => `<div class="ooxml-note${placement.continuation ? ' ooxml-note-continued' : ''}">${placement.html}</div>`)
       .join('')
     let fragment: string
-    if (flow.packed && flow.pagination.pages) {
-      fragment = `<div class="lexicon-page-packed">${flow.pagination.pages[page.columnIndex] ?? ''}</div>`
+    if (flow.packed) {
+      fragment = ooxmlPackedPageFragment(flow, page.columnIndex).html
     } else {
       const columnStyle = flow.columns
         ? `column-width:${flow.columns.columnWidth}px;column-gap:${flow.columns.gap}px;${flow.columns.separator ? 'column-rule:1px solid #999;' : ''}`

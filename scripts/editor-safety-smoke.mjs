@@ -417,11 +417,19 @@ try {
   await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
   await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
   const mixedPdfPath = join(root, 'mixed-sections.pdf')
+  await page.getByRole('button', { name: 'Section settings', exact: true }).click()
+  await page.getByLabel('Page-number restart', { exact: true }).fill('14')
+  await page.getByRole('combobox', { name: 'Page-number format', exact: true }).click()
+  await page.getByRole('option', { name: 'i, ii, iii', exact: true }).click()
+  await page.getByRole('button', { name: 'Apply section settings', exact: true }).click()
   // Closed preview unmounts its expensive layout. Reopening starts on page 1,
   // so explicitly select the landscape section instead of relying on stale UI.
   await page.getByRole('button', { name: 'Next page', exact: true }).click()
   await page.getByRole('button', { name: 'Section settings', exact: true }).click()
   await page.getByLabel('Width (twips)', { exact: true }).fill('16200')
+  await page.getByLabel('Page-number restart', { exact: true }).fill('28')
+  await page.getByRole('combobox', { name: 'Page-number format', exact: true }).click()
+  await page.getByRole('option', { name: 'a, b, c', exact: true }).click()
   await page.getByRole('button', { name: 'Apply section settings', exact: true }).click()
   await page.waitForFunction(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordSections.sections[1].layout.width === 16200)
   await page.getByRole('button', { name: 'Export PDF', exact: true }).waitFor({ state: 'visible' })
@@ -436,6 +444,8 @@ try {
   assert.equal(mixedPages.length, 2)
   assert.match(mixedPages[0], /Mixed portrait section/)
   assert.match(mixedPages[1], /Mixed landscape section/)
+  assert.match(mixedPages[0], /xiv/, 'First section footer must use its Roman counter, not physical page 1')
+  assert.match(mixedPages[1], /bb/, 'Second section restart must use Word repeated-letter numbering, not physical page 2 or Excel ab')
   const mixedInfo = spawnSync('pdfinfo', ['-f', '1', '-l', '2', mixedPdfPath], { encoding: 'utf8' })
   assert.equal(mixedInfo.status, 0, mixedInfo.stderr)
   assert.match(mixedInfo.stdout, /Page\s+1 size:\s+612 x 792 pts/)
@@ -580,6 +590,71 @@ try {
   assert.deepEqual(new AdmZip(readFileSync(inlineImageCopy)).readFile('word/media/owned.png'), imageBytes)
   assert.deepEqual(readFileSync(inlineImagePath), originalInlineImage)
   console.log('PASS: real editor retains imported image dimensions and publishes alt/resize edits without changing verified media or original bytes')
+  const mixedDrawingSource = join(root, 'native-mixed-drawings.docx')
+  const mixedDrawingCopy = join(root, 'edited-mixed-drawings.docx')
+  const mixedDrawingSecond = join(root, 'edited-mixed-drawings-second.docx')
+  const mixedDrawingZip = new AdmZip(originalInlineImage)
+  mixedDrawingZip.addFile('word/document.xml', Buffer.from(mixedDrawingZip.readAsText('word/document.xml')
+    .replace('<w:p><w:r><w:drawing>', '<w:p><w:r><w:t>Before </w:t></w:r><w:r><w:drawing>')
+    .replace('</w:drawing></w:r></w:p>', '</w:drawing></w:r><w:r><w:t> After</w:t></w:r></w:p>')))
+  const mixedDrawingOriginal = mixedDrawingZip.toBuffer()
+  writeFileSync(mixedDrawingSource, mixedDrawingOriginal)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.source] })
+    const targets = [paths.first, paths.second]
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: targets.shift() })
+  }, { source: mixedDrawingSource, first: mixedDrawingCopy, second: mixedDrawingSecond })
+  const mixedDrawingResult = await page.evaluate(async ({ source, first, second }) => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const install = model => editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    const opened = await window.wordapp.file.importDocx(source)
+    const model = structuredClone(opened.model)
+    const paragraph = model.content.find(block => block.content?.some(node => node.type === 'inlineImage'))
+    if (!paragraph) throw new Error('Expected a source-bound mixed inline drawing paragraph')
+    const original = paragraph.content.find(node => node.type === 'inlineImage')
+    paragraph.content.push({ type: 'inlineImage', attrs: {
+      runOrdinal: paragraph.content.length, src: original.attrs.src,
+      width: original.attrs.width, height: original.attrs.height, alt: 'Inserted inline drawing'
+    } })
+    install(model)
+    const firstModel = editor.getJSON()
+    await window.wordapp.file.saveDialog()
+    const saved = await window.wordapp.file.saveFile(first, editor.getHTML(), {
+      documentId: opened.documentId, sourceFilePath: source, model: firstModel
+    })
+    if (!saved.success) return { saved }
+    const reopened = await window.wordapp.file.importDocx(first)
+    const next = structuredClone(reopened.model)
+    const nextParagraph = next.content.find(block => block.content?.some(node => node.type === 'inlineImage'))
+    // Delete the original drawing and move the inserted drawing before the text.
+    const inserted = nextParagraph.content.find(node => node.type === 'inlineImage' && node.attrs.alt === 'Inserted inline drawing')
+    nextParagraph.content = [inserted, ...nextParagraph.content.filter(node => node.type !== 'inlineImage')]
+    install(next)
+    await window.wordapp.file.saveDialog()
+    const secondSaved = await window.wordapp.file.saveFile(second, editor.getHTML(), {
+      documentId: reopened.documentId, sourceFilePath: first, model: editor.getJSON()
+    })
+    const twice = secondSaved.success ? await window.wordapp.file.importDocx(second) : null
+    install(previous)
+    return { saved, secondSaved, firstModel, reopened: reopened.model, twice: twice?.model }
+  }, { source: mixedDrawingSource, first: mixedDrawingCopy, second: mixedDrawingSecond })
+  assert.equal(mixedDrawingResult.saved.success, true, JSON.stringify(mixedDrawingResult.saved))
+  assert.equal(mixedDrawingResult.secondSaved.success, true, JSON.stringify(mixedDrawingResult.secondSaved))
+  assert.deepEqual(mixedDrawingResult.reopened, mixedDrawingResult.firstModel, 'Inserted drawing must retain the exact accepted model on reopen')
+  const firstDrawings = new AdmZip(readFileSync(mixedDrawingCopy)).readAsText('word/document.xml')
+  const secondDrawings = new AdmZip(readFileSync(mixedDrawingSecond)).readAsText('word/document.xml')
+  assert.equal((firstDrawings.match(/<wp:inline\b/g) ?? []).length, 2)
+  assert.equal((secondDrawings.match(/<wp:inline\b/g) ?? []).length, 1)
+  assert(secondDrawings.indexOf('<w:drawing>') < secondDrawings.indexOf('Before'), 'Inserted drawing must move ahead of text')
+  assert.deepEqual(new AdmZip(readFileSync(mixedDrawingSecond)).readFile('word/media/owned.png'), imageBytes)
+  assert.deepEqual(readFileSync(mixedDrawingSource), mixedDrawingOriginal)
+  console.log('PASS: real editor inserts, reopens, deletes and reorders inline drawings with exact models and unchanged captured media/source')
   const mergedTablePath = join(root, 'native-merged-table.docx'), mergedTableCopy = join(root, 'edited-native-merged-table.docx')
   const mergedZip = new AdmZip(originalWord)
   const cell = (text, span = '') => `<w:tc><w:tcPr>${span}</w:tcPr><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`
@@ -605,6 +680,19 @@ try {
     let firstTextPosition
     editor.state.doc.descendants((node, pos) => { if (firstTextPosition === undefined && node.type.name === 'paragraph') firstTextPosition = pos + 1 })
     editor.commands.insertContentAt(firstTextPosition, 'Edited ')
+    editor.commands.command(({ tr }) => {
+      let rowPosition, cellPosition
+      tr.doc.descendants((node, pos) => {
+        if (rowPosition === undefined && node.type.name === 'tableRow') rowPosition = pos
+        if (cellPosition === undefined && node.type.name === 'tableCell') cellPosition = pos
+      })
+      const row = tr.doc.nodeAt(rowPosition), cell = tr.doc.nodeAt(cellPosition)
+      tr.setNodeMarkup(rowPosition, undefined, { ...row.attrs,
+        wordRowProperties: { version: 1, height: { twips: 480, rule: 'exact' }, cantSplit: true } })
+      tr.setNodeMarkup(cellPosition, undefined, { ...cell.attrs,
+        wordCellProperties: { version: 1, verticalAlign: 'center', shading: '#b4c6e7', noWrap: true } })
+      return true
+    })
     await window.wordapp.file.saveDialog()
     const saved = await window.wordapp.file.saveFile(target, editor.getHTML(), { documentId: opened.documentId, sourceFilePath: source, model: editor.getJSON() })
     const reopened = saved.success ? await window.wordapp.file.importDocx(target) : null
@@ -620,6 +708,10 @@ try {
   assert.equal(mergedResult.reopened.model.content[0].content[0].content[0].attrs.colspan, 2)
   assert.equal(mergedResult.reopened.model.content[0].content[0].content[0].content[0].content[0].text, 'Edited Merged before')
   assert.match(new AdmZip(readFileSync(mergedTableCopy)).readAsText('word/document.xml'), /w:gridSpan w:val="2"/)
+  assert.deepEqual(mergedResult.reopened.model.content[0].content[0].attrs.wordRowProperties,
+    { version: 1, height: { twips: 480, rule: 'exact' }, cantSplit: true })
+  assert.deepEqual(mergedResult.reopened.model.content[0].content[0].content[0].attrs.wordCellProperties,
+    { version: 1, verticalAlign: 'center', shading: '#b4c6e7', noWrap: true })
   assert.deepEqual(readFileSync(mergedTablePath), originalMergedTable)
   console.log('PASS: real editor merged-cell text edits save/reopen with the native span and original source intact')
   const notePath = join(root, 'native-footnote.docx'), noteCopy = join(root, 'edited-native-footnote.docx')

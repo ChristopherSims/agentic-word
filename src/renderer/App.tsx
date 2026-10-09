@@ -54,7 +54,7 @@ const AccessControlPanel = lazy(() => import('./components/AccessControlPanel').
 const AuditLogViewer = lazy(() => import('./components/AuditLogViewer').then(m => ({ default: m.AuditLogViewer })))
 import { useAppStore, publishBackupSnapshots } from './store/app-store'
 import { restoreRecoverySnapshot } from './utils/document-recovery'
-import { calculateTextStats } from './utils/text-stats'
+import { subscribeDerivedTextStats } from './utils/derived-text-stats'
 import { throwIfIpcError } from './utils'
 import { captureVcsDocument, assertVcsDocument } from './utils/vcs-document-scope'
 import { saveDocumentFile } from './utils/document-persistence'
@@ -100,7 +100,6 @@ export const App: React.FC = () => {
     docTabs,
     activeTabId
   } = useAppStore()
-  const documentContent = useAppStore((state) => state.documentContent)
   const focusMode = useAppStore((s) => s.focusMode)
   const setFocusMode = useAppStore((s) => s.setFocusMode)
   const inspectorOpen = useAppStore((s) => s.inspectorOpen)
@@ -125,6 +124,7 @@ export const App: React.FC = () => {
   // P1-P2: Reactive selectors for panel-open flags (replaces useAppStore.getState().xxxOpen in render body)
   const findReplaceOpen = useAppStore(s => s.findReplaceOpen)
   const exportDialogOpen = useAppStore(s => s.exportDialogOpen)
+  const exportContentLength = useAppStore(s => exportDialogOpen ? s.documentContent.length : 0)
   const importDialogOpen = useAppStore(s => s.importDialogOpen)
   const accessibilityPanelOpen = useAppStore(s => s.accessibilityPanelOpen)
   const setAccessibilityPanelOpen = useAppStore(s => s.setAccessibilityPanelOpen)
@@ -213,30 +213,9 @@ export const App: React.FC = () => {
     return () => observer.disconnect()
   }, [])
 
-  useEffect(() => {
-    if (!documentContent) {
-      useAppStore.getState().setTextStats({
-        characters: 0,
-        charactersWithoutSpaces: 0,
-        words: 0,
-        sentences: 0,
-        paragraphs: 0,
-        readingTimeMinutes: 0,
-        readingTimeSeconds: 0,
-        readabilityScore: 0,
-        averageWordLength: 0,
-        characterFrequency: {}
-      })
-      return
-    }
-
-    try {
-      const stats = calculateTextStats(documentContent)
-      useAppStore.getState().setTextStats(stats)
-    } catch (err) {
-      console.error('Error calculating text stats:', err)
-    }
-  }, [documentContent])
+  useEffect(() => subscribeDerivedTextStats(useAppStore, {
+    onError: error => console.error('Error calculating text stats:', error)
+  }), [])
 
   // v0.4.0: Setup keyboard navigation if enabled
   useEffect(() => {
@@ -955,7 +934,7 @@ export const App: React.FC = () => {
             onClose={() => setExportDialogOpen(false)}
             onExport={handleExport}
             documentTitle={documentTitle}
-            contentLength={documentContent.length}
+            contentLength={exportContentLength}
           />
         </Suspense>
       )}

@@ -386,7 +386,7 @@ describe('OOXML numbering adapters', () => {
   it('formats supported counter styles and refuses unknown formats', () => {
     expect(formatNumberingValue('decimal', 12)).toBe('12')
     expect(formatNumberingValue('decimalZero', 3)).toBe('03')
-    expect(formatNumberingValue('upperLetter', 28)).toBe('AB')
+    expect(formatNumberingValue('upperLetter', 28)).toBe('BB')
     expect(formatNumberingValue('lowerRoman', 1994)).toBe('mcmxciv')
     expect(formatNumberingValue('upperRoman', 4)).toBe('IV')
     expect(formatNumberingValue('ordinal', 23)).toBe('23rd')

@@ -1,7 +1,8 @@
 import {
-  AlignmentType, Document, ExternalHyperlink, FootnoteReferenceRun, HeadingLevel, ImageRun,
+  AlignmentType, Document, ExternalHyperlink, FootnoteReferenceRun, HeadingLevel, HeightRule, ImageRun,
   LevelFormat, LineRuleType, Packer, PageBreak, Paragraph, Table, TableCell, TableRow, TextRun, Header, Footer,
-  TextWrappingType, HorizontalPositionRelativeFrom, VerticalPositionRelativeFrom,
+  TextWrappingType, TableLayoutType, VerticalAlignTable, VerticalMergeType, WidthType,
+  HorizontalPositionRelativeFrom, VerticalPositionRelativeFrom,
   HorizontalPositionAlign, VerticalPositionAlign
 } from 'docx'
 import type { IHorizontalPositionOptions, IVerticalPositionOptions } from 'docx'
@@ -14,8 +15,10 @@ import { normalizedLanguage } from './run-language'
 import { isWordHighlightToken } from '../../shared/ooxml-run-highlight'
 import { supportedNamedStyles } from '../../shared/canonical-schema'
 import { isWordParagraphFormat, isWordPageLayout, DEFAULT_WORD_PAGE_LAYOUT } from '../../shared/word-formatting'
+import { isWordTableLayout, isWordRowProperties, isWordCellProperties } from '../../shared/ooxml-complex-content'
 import type { WordStory } from '../../shared/word-stories'
 import { applyCanonicalSections } from './section-authoring'
+import { measureRows, placeRows } from './complex-tables'
 
 interface ModelNode {
   type: string; text?: string; attrs?: Record<string, any>; content?: ModelNode[]
@@ -23,6 +26,24 @@ interface ModelNode {
 }
 type Inline = TextRun | ExternalHyperlink | FootnoteReferenceRun | ImageRun
 type Block = Paragraph | Table
+/**
+ * Opt-in native authoring for complex content. Requires the canonical schema
+ * attributes and editor controls to be wired first; the default (absent)
+ * options keep every historical refusal exactly.
+ */
+export interface CanonicalExportOptions {
+  /** Extended row/cell/table properties and tables inside new note bodies. */
+  nativeComplexContent?: boolean
+}
+const TABLE_ALIGNMENTS: Record<string, (typeof AlignmentType)[keyof typeof AlignmentType]> = {
+  left: AlignmentType.LEFT, center: AlignmentType.CENTER, right: AlignmentType.RIGHT
+}
+const CELL_VERTICAL_ALIGNMENTS: Record<string, (typeof VerticalAlignTable)[keyof typeof VerticalAlignTable]> = {
+  top: VerticalAlignTable.TOP, center: VerticalAlignTable.CENTER, bottom: VerticalAlignTable.BOTTOM
+}
+const HEIGHT_RULES: Record<string, (typeof HeightRule)[keyof typeof HeightRule]> = {
+  auto: HeightRule.AUTO, atLeast: HeightRule.ATLEAST, exact: HeightRule.EXACT
+}
 const hexColor = (value: string): string => {
   if (/^#[a-f0-9]{6}$/i.test(value)) return value.slice(1)
   if (/^#[a-f0-9]{3}$/i.test(value)) return value.slice(1).split('').map(char => char + char).join('')
@@ -32,7 +53,9 @@ const hexColor = (value: string): string => {
 }
 
 /** Native canonical JSON export. Unsupported semantics never disappear through HTML. */
-export async function exportCanonicalDocx(model: Record<string, unknown>): Promise<Buffer> {
+export async function exportCanonicalDocx(model: Record<string, unknown>,
+  options?: CanonicalExportOptions): Promise<Buffer> {
+  const nativeComplexContent = options?.nativeComplexContent === true
   const root = canonicalModelJSON(model) as unknown as ModelNode
   if (root.attrs?.wordStories?.stories.some((story: WordStory) => story.partName)) throw new Error('Captured Word stories require their original package')
   if (root.attrs?.wordStyles) throw new Error('Captured Word style metadata requires the original package')
@@ -64,6 +87,10 @@ export async function exportCanonicalDocx(model: Record<string, unknown>): Promi
     const type = image[1].startsWith('jp') ? 'jpg' : image[1] as 'png' | 'gif'
     const transformation = { width: attrs.width || 400, height: attrs.height || 300 }
     if (node.type !== 'anchoredImage') return new ImageRun({ type, data, transformation })
+    if (['wordAnchorGeometry', 'wordWrapPolygon', 'wordEffects', 'wrapText', 'distance', 'effectExtent']
+      .some(key => attrs[key] != null)) {
+      throw new Error('Advanced anchored drawing properties require a captured native Word package')
+    }
     const wraps: Record<string, (typeof TextWrappingType)[keyof typeof TextWrappingType]> = {
       none: TextWrappingType.NONE, square: TextWrappingType.SQUARE, topAndBottom: TextWrappingType.TOP_AND_BOTTOM
     }
@@ -73,6 +100,9 @@ export async function exportCanonicalDocx(model: Record<string, unknown>): Promi
       const relative = horizontal ? HorizontalPositionRelativeFrom.COLUMN : VerticalPositionRelativeFrom.PARAGRAPH
       if (value == null) {
         return { relative, align: horizontal ? HorizontalPositionAlign.LEFT : VerticalPositionAlign.TOP } as never
+      }
+      if (value.relativeFrom != null && value.relativeFrom !== (horizontal ? 'column' : 'paragraph')) {
+        throw new Error('Nondefault OOXML anchor references require a captured native Word package')
       }
       if (value.align !== undefined) {
         const aligns: Record<string, unknown> = horizontal
@@ -101,14 +131,25 @@ export async function exportCanonicalDocx(model: Record<string, unknown>): Promi
         number = ids.size + 1; ids.set(id, number)
         const note = noteBodies.get(id)
         if (note?.type === 'wordNoteBody') {
-          // Newly authored rich note bodies: paragraphs only; tables in new
-          // notes are not supported by the native renderer (never flattened).
+          // Newly authored rich note bodies: paragraphs (and, with the
+          // native complex-content adapter, tables). Nothing is flattened.
           refuseSourceBound(note.attrs, ['wordNoteBody'])
-          const children = (note.content || []).map(block => {
-            if (block.type !== 'paragraph') throw new Error('OOXML tables inside new note bodies require the original package')
+          const children: Paragraph[] = []
+          for (const block of note.content || []) {
+            if (block.type === 'table') {
+              if (!nativeComplexContent) throw new Error('OOXML tables inside new note bodies require the original package')
+              // The docx footnote wrapper accepts block children as-is; the
+              // reference-mark run is added to the FIRST child (a paragraph).
+              blocks([block]).forEach(child => children.push(child as unknown as Paragraph))
+              continue
+            }
+            if (block.type !== 'paragraph') throw new Error('Unsupported OOXML block inside a new note body')
             refuseSourceBound(block.attrs, ['wordImageRuns', 'wordAnchorStandalone'])
-            return new Paragraph({ children: inline(block.content || []) })
-          })
+            children.push(new Paragraph({ children: inline(block.content || []) }))
+          }
+          if (children.length && children[0] instanceof Table) {
+            throw new Error('New OOXML notes must begin with a paragraph')
+          }
           footnotes[number] = { children: children.length ? children : [new Paragraph('')] }
         } else {
           footnotes[number] = { children: [new Paragraph({ children: note ? inline(note.content || []) : [new TextRun(String(node.attrs?.content || ''))] })] }
@@ -175,12 +216,60 @@ export async function exportCanonicalDocx(model: Record<string, unknown>): Promi
       }
       if (node.type === 'listItem') return blocks(node.content || [], list)
       if (node.type === 'blockquote') throw new Error('OOXML blockquote styling requires a style adapter')
-      if (node.type === 'table') return [new Table({ rows: (node.content || []).map(row =>
-        new TableRow({ tableHeader: row.content?.every(cell => cell.type === 'tableHeader'), children: (row.content || []).map(cell => {
-          if (cell.attrs?.rowspan > 1) throw new Error('OOXML vertical table merge requires a grid adapter')
-          const children = blocks(cell.content || [])
-          return new TableCell({ columnSpan: cell.attrs?.colspan || 1, children: children.length ? children : [new Paragraph('')] })
-        }) })) })]
+      if (node.type === 'table') {
+        const rows = node.content || []
+        if (!rows.length) throw new Error('OOXML tables require at least one row')
+        if (rows.some(row => row.type !== 'tableRow')) throw new Error('Unsupported OOXML table content')
+        // Native vertical merges: the model omits continuation cells, so the
+        // grid is placed here and continuations are emitted explicitly. Tables
+        // without merges keep the historical per-row mapping (irregular row
+        // widths stay tolerated exactly as before).
+        const merged = rows.some(row => (row.content || []).some(cell => Number(cell.attrs?.rowspan || 1) > 1))
+        const gridRows = rows as unknown as Parameters<typeof placeRows>[0]
+        const placed = merged ? placeRows(gridRows, measureRows(gridRows)) : null
+        const layout = node.attrs?.wordTableLayout
+        if (layout != null && !isWordTableLayout(layout)) throw new Error('Invalid OOXML table layout metadata')
+        if (layout?.styleId != null) throw new Error('OOXML table styles require a style adapter')
+        if (layout && !nativeComplexContent && (layout.alignment != null || layout.width != null || layout.layout != null)) {
+          throw new Error('OOXML table properties require the native complex-content adapter')
+        }
+        return [new Table({
+          ...(layout?.alignment != null ? { alignment: TABLE_ALIGNMENTS[layout.alignment] } : {}),
+          ...(layout?.width != null ? { width: { size: layout.width, type: WidthType.DXA } } : {}),
+          ...(layout?.layout != null ? { layout: layout.layout === 'fixed' ? TableLayoutType.FIXED : TableLayoutType.AUTOFIT } : {}),
+          rows: rows.map((row, rowIndex) => {
+            const rowProperties = row.attrs?.wordRowProperties
+            if (rowProperties != null && (!isWordRowProperties(rowProperties) || !nativeComplexContent)) {
+              throw new Error('OOXML table row properties require the native complex-content adapter')
+            }
+            const height = rowProperties?.height
+            return new TableRow({
+              tableHeader: row.content?.every(cell => cell.type === 'tableHeader'),
+              ...(rowProperties?.cantSplit === true ? { cantSplit: true } : {}),
+              ...(height ? { height: { value: height.twips, rule: HEIGHT_RULES[height.rule] } } : {}),
+              children: (placed ? placed[rowIndex] : (row.content || []).map((cell, column) =>
+                ({ node: cell, column, span: Number(cell.attrs?.colspan || 1), continuation: false }))).map(slot => {
+                if (slot.continuation) {
+                  return new TableCell({ verticalMerge: VerticalMergeType.CONTINUE, children: [new Paragraph('')] })
+                }
+                const cell = slot.node! as unknown as ModelNode
+                const cellProperties = cell.attrs?.wordCellProperties
+                if (cellProperties != null && (!isWordCellProperties(cellProperties) || !nativeComplexContent)) {
+                  throw new Error('OOXML table cell properties require the native complex-content adapter')
+                }
+                const children = blocks(cell.content || [])
+                return new TableCell({
+                  columnSpan: Number(cell.attrs?.colspan || 1),
+                  ...(Number(cell.attrs?.rowspan || 1) > 1 ? { verticalMerge: VerticalMergeType.RESTART } : {}),
+                  ...(cellProperties?.shading ? { shading: { fill: cellProperties.shading.slice(1) } } : {}),
+                  ...(cellProperties?.verticalAlign ? { verticalAlign: CELL_VERTICAL_ALIGNMENTS[cellProperties.verticalAlign] } : {}),
+                  children: children.length ? children : [new Paragraph('')]
+                })
+              })
+            })
+          })
+        })]
+      }
       if (node.type === 'image') {
         const image = String(attrs.src || '').match(/^data:image\/(png|jpe?g|gif);base64,([a-zA-Z0-9+/=]+)$/)
         if (!image) throw new Error('OOXML images must be verified embedded PNG/JPEG/GIF bytes')

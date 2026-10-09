@@ -14,8 +14,11 @@
  *   renderer-supplied offsets are never trusted.
  */
 import { randomUUID } from 'crypto'
-import { attribute, children, name, raw, escapeXml, parseXml, type XmlNode } from './xml'
-import { isWordTableLayout, type WordTableLayout } from '../../shared/ooxml-complex-content'
+import { attribute, children, name, namespace, WORD_NAMESPACES, raw, escapeXml, parseXml, type XmlNode } from './xml'
+import {
+  isWordTableLayout, isWordRowProperties, isWordCellProperties, wordTableAlignments,
+  type WordTableLayout, type WordRowProperties, type WordCellProperties
+} from '../../shared/ooxml-complex-content'
 
 export interface ModelNode {
   type: string; attrs?: Record<string, unknown>; text?: string
@@ -32,6 +35,17 @@ export interface ComplexTableAdapters {
   renderParagraph(node: ModelNode, previous: ModelNode | undefined, block: XmlNode | undefined): string
 }
 
+/**
+ * Opt-in adapter capabilities. The default (absent) options preserve the
+ * historical modeled subset exactly: broader row/cell properties and their
+ * model attributes are only captured/compiled when the caller explicitly
+ * enables them (after wiring the canonical schema attributes).
+ */
+export interface ComplexTableOptions {
+  /** Capture/compile `wordRowProperties`/`wordCellProperties`/alignment. */
+  extendedProperties?: boolean
+}
+
 const MAX_ROWS = 1000
 const MAX_COLUMNS = 64
 const MAX_CELLS = 10000
@@ -41,6 +55,60 @@ const elements = (node: XmlNode): XmlNode[] => children(node).filter(child => !i
 const tagName = (node: XmlNode) => 'name' in node ? node.name : ''
 const prefixOf = (node: XmlNode) => tagName(node).includes(':') ? tagName(node).split(':')[0] + ':' : ''
 const text = (node: XmlNode): string => node.type === 'text' ? node.data : children(node).map(text).join('')
+const falsy = (node: XmlNode) => ['0', 'false', 'off'].includes(attribute(node, 'val') || '')
+
+/** CT_TrPr modeled child order (only the elements this adapter authors). */
+const ROW_PROPERTY_ORDER = ['w:cantSplit', 'w:trHeight', 'w:tblHeader']
+/** CT_TcPr modeled child order (only the elements this adapter authors). */
+const CELL_PROPERTY_ORDER = ['w:tcW', 'w:gridSpan', 'w:vMerge', 'w:shd', 'w:noWrap', 'w:vAlign']
+/** CT_TblPrBase modeled child order (only the elements this adapter authors). */
+const TABLE_PROPERTY_ORDER = ['w:tblW', 'w:jc', 'w:tblLayout']
+
+const hexFill = (value: string | undefined): string | undefined =>
+  value && /^[0-9a-fA-F]{6}$/.test(value) && value.toLowerCase() !== 'auto'
+    ? `#${value.toLowerCase()}` : undefined
+
+/** Captured `w:trPr` row properties, or undefined when none are modeled. */
+function importRowProperties(trPr: XmlNode | undefined): WordRowProperties | undefined {
+  if (!trPr) return undefined
+  const properties: WordRowProperties = { version: 1 }
+  const height = elements(trPr).find(node => name(node) === 'w:trHeight')
+  if (height) {
+    const value = attribute(height, 'val'), rule = attribute(height, 'hRule')
+    if (value && /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= 31680 &&
+      (rule === undefined || ['auto', 'atLeast', 'exact'].includes(rule))) {
+      properties.height = { twips: Number(value), rule: (rule ?? 'auto') as 'auto' | 'atLeast' | 'exact' }
+    }
+  }
+  if (elements(trPr).some(node => name(node) === 'w:cantSplit' && !falsy(node))) properties.cantSplit = true
+  return isWordRowProperties(properties) && Object.keys(properties).length > 1 ? properties : undefined
+}
+
+/** Captured `w:tcPr` cell properties, or undefined when none are modeled. */
+function importCellProperties(tcPr: XmlNode | undefined): WordCellProperties | undefined {
+  if (!tcPr) return undefined
+  const properties: WordCellProperties = { version: 1 }
+  const align = elements(tcPr).find(node => name(node) === 'w:vAlign')
+  const alignValue = align && attribute(align, 'val')
+  if (alignValue && ['top', 'center', 'bottom'].includes(alignValue)) {
+    properties.verticalAlign = alignValue as 'top' | 'center' | 'bottom'
+  }
+  const shading = elements(tcPr).find(node => name(node) === 'w:shd')
+  if (shading && (attribute(shading, 'val') === undefined || attribute(shading, 'val') === 'clear')) {
+    const fill = hexFill(attribute(shading, 'fill'))
+    if (fill) properties.shading = fill
+  }
+  if (elements(tcPr).some(node => name(node) === 'w:noWrap' && !falsy(node))) properties.noWrap = true
+  return isWordCellProperties(properties) && Object.keys(properties).length > 1 ? properties : undefined
+}
+
+/** Captured `w:tblPr/w:jc` alignment, or undefined when unmodeled. */
+function importTableAlignment(tblPr: XmlNode | undefined): WordTableLayout['alignment'] {
+  const align = tblPr && elements(tblPr).find(node => name(node) === 'w:jc')
+  const value = align && attribute(align, 'val')
+  return value && (wordTableAlignments as readonly string[]).includes(value)
+    ? value as WordTableLayout['alignment'] : undefined
+}
 
 function mergeState(tc: XmlNode): { span: number; vertical: 'none' | 'restart' | 'continue' } | null {
   const tcPr = elements(tc).find(node => name(node) === 'w:tcPr')
@@ -75,7 +143,7 @@ function continuationSimple(tc: XmlNode): boolean {
       name(grand) === 'w:rPr' || (name(grand) === 'w:t' && !text(grand))))))
 }
 
-function importCellBlocks(tc: XmlNode, adapters: ComplexTableAdapters): ModelNode[] | null {
+function importCellBlocks(tc: XmlNode, adapters: ComplexTableAdapters, options?: ComplexTableOptions): ModelNode[] | null {
   const body = elements(tc).filter(node => name(node) !== 'w:tcPr')
   if (!body.length) return null
   const content: ModelNode[] = []
@@ -88,7 +156,7 @@ function importCellBlocks(tc: XmlNode, adapters: ComplexTableAdapters): ModelNod
       continue
     }
     if (name(child) === 'w:tbl') {
-      const nested = importComplexTable(child, -1, adapters)
+      const nested = importComplexTable(child, -1, adapters, options)
       if (!nested) return null
       delete nested.attrs!.wordBlock
       content.push(nested)
@@ -105,7 +173,8 @@ const twipsToPixels = (twips: number): number | null => {
 }
 
 /** Import a merged/nested table, or return null so the caller preserves it opaquely. */
-export function importComplexTable(block: XmlNode, index: number, adapters: ComplexTableAdapters): ModelNode | null {
+export function importComplexTable(block: XmlNode, index: number, adapters: ComplexTableAdapters,
+  options?: ComplexTableOptions): ModelNode | null {
   try {
     if (name(block) !== 'w:tbl') return null
     if (elements(block).some(node => !['w:tblPr', 'w:tblGrid', 'w:tr'].includes(name(node)))) return null
@@ -142,6 +211,10 @@ export function importComplexTable(block: XmlNode, index: number, adapters: Comp
       const style = props.find(node => name(node) === 'w:tblStyle')
       const styleId = style && attribute(style, 'val')
       if (styleId) layout.styleId = styleId
+      if (options?.extendedProperties) {
+        const alignment = importTableAlignment(tblPr)
+        if (alignment) layout.alignment = alignment
+      }
     }
     if (!isWordTableLayout(layout)) return null
     const rows = elements(block).filter(node => name(node) === 'w:tr')
@@ -173,10 +246,14 @@ export function importComplexTable(block: XmlNode, index: number, adapters: Comp
           continue
         }
         if (open.has(cursor)) return null // physical cell overlapping a merge column
-        const content = importCellBlocks(tc, adapters)
+        const content = importCellBlocks(tc, adapters, options)
         if (!content || ++cellTotal > MAX_CELLS) return null
         const attrs: Record<string, unknown> = { blockId: randomUUID() }
         if (state.span > 1) attrs.colspan = state.span
+        if (options?.extendedProperties) {
+          const cellProperties = importCellProperties(elements(tc).find(node => name(node) === 'w:tcPr'))
+          if (cellProperties) attrs.wordCellProperties = cellProperties
+        }
         const cell: ModelNode = { type: header ? 'tableHeader' : 'tableCell', attrs, content }
         modelCells.push(cell)
         if (state.vertical === 'restart') {
@@ -193,8 +270,10 @@ export function importComplexTable(block: XmlNode, index: number, adapters: Comp
         columnCount = cursor
       }
       open = carried
+      const rowProperties = options?.extendedProperties ? importRowProperties(trPr) : undefined
       modelRows.push({ type: 'tableRow',
-        attrs: { blockId: randomUUID(), ...(header ? { wordRepeatHeader: true } : {}) }, content: modelCells })
+        attrs: { blockId: randomUUID(), ...(header ? { wordRepeatHeader: true } : {}),
+          ...(rowProperties ? { wordRowProperties: rowProperties } : {}) }, content: modelCells })
     }
     // A merge still open after the last row simply ends there; rowspan counts
     // only actual continuations, so dangling restarts degrade gracefully.
@@ -216,7 +295,7 @@ export function importComplexTable(block: XmlNode, index: number, adapters: Comp
 }
 
 /** Column count derived from modeled rows (used when the source has no tblGrid). */
-function measureRows(rows: ModelNode[]): number {
+export function measureRows(rows: ModelNode[]): number {
   const open = new Map<number, { span: number; remaining: number }>()
   let count = 0
   for (const row of rows) {
@@ -248,7 +327,7 @@ function measureRows(rows: ModelNode[]): number {
   return count
 }
 
-interface PlacedCell {
+export interface PlacedCell {
   node: ModelNode | null // null marks a generated vMerge continuation slot
   column: number
   span: number
@@ -256,7 +335,7 @@ interface PlacedCell {
 }
 
 /** Grid placement of modeled cells, including generated vertical continuations. */
-function placeRows(rows: ModelNode[], columns: number): PlacedCell[][] {
+export function placeRows(rows: ModelNode[], columns: number): PlacedCell[][] {
   const open = new Map<number, { span: number; remaining: number }>()
   return rows.map(row => {
     const placed: PlacedCell[] = []
@@ -304,6 +383,23 @@ function editProperties(xml: string, container: XmlNode, edits: PropertyEdit[]):
     if (matches.length > 1) throw new Error('Duplicate Word table property')
     const generated = edit.xml ?? `<${prefix}${local} w:val="${escapeXml(edit.tag === 'w:tblHeader' ? '1' : '')}"/>`
     if (matches.length) {
+      const boundedAttributes: Record<string, string[]> = {
+        'w:trHeight': ['val', 'hRule'], 'w:cantSplit': ['val'],
+        'w:shd': ['val', 'color', 'fill'], 'w:noWrap': ['val'], 'w:vAlign': ['val']
+      }
+      const allowed = boundedAttributes[edit.tag]
+      if (allowed) {
+        const captured = elements(container).find(child => name(child) === edit.tag)!
+        const unsupportedAttribute = 'attribs' in captured && Object.keys(captured.attribs).some(key => {
+          if (key === 'xmlns' || key.startsWith('xmlns:')) return false
+          const [prefix, local] = key.split(':')
+          return !local || !WORD_NAMESPACES.has(namespace(captured, prefix) ?? '') || !allowed.includes(local)
+        })
+        if (unsupportedAttribute || children(captured).some(child => child.type !== 'text' || child.data.trim()) ||
+            (edit.tag === 'w:shd' && ![undefined, 'clear'].includes(attribute(captured, 'val')))) {
+          throw new Error('Unsupported captured Word table property metadata')
+        }
+      }
       const index = kids.indexOf(matches[0])
       if (edit.remove) kids.splice(index, 1)
       else kids[index] = { tag: edit.tag, xml: generated }
@@ -340,10 +436,18 @@ function modeledSourceCells(row: SourceRow): SourceCell[] {
 }
 
 function compileCell(cell: ModelNode, source: SourceCell | undefined, previousCell: ModelNode | undefined,
-  columns: number[], column: number, prefix: string, ctx: { xml: string; wordNamespace: string }, adapters: ComplexTableAdapters): string {
+  columns: number[], column: number, prefix: string, ctx: { xml: string; wordNamespace: string }, adapters: ComplexTableAdapters,
+  options?: ComplexTableOptions): string {
   const span = Number(cell.attrs?.colspan || 1)
   const rowspan = Number(cell.attrs?.rowspan || 1)
   if (!['tableCell', 'tableHeader'].includes(cell.type)) throw new Error('Unsupported Word table cell type')
+  const cellProperties = cell.attrs?.wordCellProperties ?? undefined
+  const beforeCellProperties = previousCell?.attrs?.wordCellProperties ?? undefined
+  if (cellProperties !== undefined && !isWordCellProperties(cellProperties)) throw new Error('Invalid Word table cell properties')
+  if (beforeCellProperties !== undefined && !isWordCellProperties(beforeCellProperties)) throw new Error('Invalid Word table cell properties')
+  if ((cellProperties !== undefined || beforeCellProperties !== undefined) && !options?.extendedProperties) {
+    throw new Error('Word table cell properties require the extended table adapter')
+  }
   let tcPrXml: string
   if (source?.tcPr) {
     const edits: PropertyEdit[] = [
@@ -359,11 +463,32 @@ function compileCell(cell: ModelNode, source: SourceCell | undefined, previousCe
         edits.push({ tag: 'w:tcW', xml: `<${prefix}tcW w:w="${width}" w:type="dxa"/>` })
       }
     }
-    tcPrXml = editProperties(ctx.xml, source.tcPr, edits)
+    if (JSON.stringify(cellProperties ?? null) !== JSON.stringify(beforeCellProperties ?? null)) {
+      const shading = cellProperties?.shading
+      if (shading !== beforeCellProperties?.shading) {
+        edits.push({ tag: 'w:shd', remove: shading === undefined,
+          xml: shading === undefined ? undefined : `<${prefix}shd w:val="clear" w:color="auto" w:fill="${shading.slice(1)}"/>` })
+      }
+      const noWrap = cellProperties?.noWrap === true
+      if (noWrap !== (beforeCellProperties?.noWrap === true)) {
+        edits.push({ tag: 'w:noWrap', remove: !noWrap, xml: noWrap ? `<${prefix}noWrap/>` : undefined })
+      }
+      const verticalAlign = cellProperties?.verticalAlign
+      if (verticalAlign !== beforeCellProperties?.verticalAlign) {
+        edits.push({ tag: 'w:vAlign', remove: verticalAlign === undefined,
+          xml: verticalAlign === undefined ? undefined : `<${prefix}vAlign w:val="${verticalAlign}"/>` })
+      }
+    }
+    tcPrXml = editProperties(ctx.xml, source.tcPr, orderEdits(CELL_PROPERTY_ORDER, edits, source.tcPr))
   } else {
     const width = columns.length
       ? `<${prefix}tcW w:w="${columns.slice(column, column + span).reduce((sum, value) => sum + value, 0)}" w:type="dxa"/>` : ''
-    tcPrXml = `<${prefix}tcPr>${width}${span > 1 ? `<${prefix}gridSpan w:val="${span}"/>` : ''}${rowspan > 1 ? `<${prefix}vMerge w:val="restart"/>` : ''}</${prefix}tcPr>`
+    const properties = `<${prefix}tcPr>${width}${span > 1 ? `<${prefix}gridSpan w:val="${span}"/>` : ''}` +
+      `${rowspan > 1 ? `<${prefix}vMerge w:val="restart"/>` : ''}` +
+      `${cellProperties?.shading ? `<${prefix}shd w:val="clear" w:color="auto" w:fill="${cellProperties.shading.slice(1)}"/>` : ''}` +
+      `${cellProperties?.noWrap === true ? `<${prefix}noWrap/>` : ''}` +
+      `${cellProperties?.verticalAlign ? `<${prefix}vAlign w:val="${cellProperties.verticalAlign}"/>` : ''}</${prefix}tcPr>`
+    tcPrXml = properties
   }
   const previousContent = previousCell?.content || []
   const used = new Set<ModelNode>()
@@ -376,7 +501,7 @@ function compileCell(cell: ModelNode, source: SourceCell | undefined, previousCe
       if (!previousChild || !sourceBlock || name(sourceBlock) !== 'w:tbl') {
         throw new Error('New nested Word tables require a structural adapter')
       }
-      return compileComplexTable(child, previousChild, sourceBlock, ctx, adapters)
+      return compileComplexTable(child, previousChild, sourceBlock, ctx, adapters, options)
     }
     if (child.type !== 'paragraph' && child.type !== 'pageBreak') throw new Error('Unsupported Word table cell content')
     if (previousChild && (!sourceBlock || name(sourceBlock) !== 'w:p')) throw new Error('Word table cell paragraph binding mismatch')
@@ -389,12 +514,34 @@ function compileCell(cell: ModelNode, source: SourceCell | undefined, previousCe
 }
 
 /**
+ * Assign insertion anchors so generated property elements land in the
+ * modeled schema order regardless of which elements already exist. Each
+ * edit anchors after the closest preceding modeled element that the source
+ * container already holds or that this edit set adds.
+ */
+function orderEdits(order: string[], edits: PropertyEdit[], container?: XmlNode): PropertyEdit[] {
+  const present = new Set(container ? elements(container).map(node => name(node)) : [])
+  const added = new Set(edits.filter(edit => !edit.remove).map(edit => edit.tag))
+  const ordered = order.flatMap(tag => edits.filter(edit => edit.tag === tag).map(edit => ({ ...edit, after: undefined })))
+  const rest = edits.filter(edit => !order.includes(edit.tag))
+  const result = [...ordered, ...rest]
+  for (let index = 0; index < result.length; index++) {
+    if (rest.includes(result[index])) continue
+    const position = order.indexOf(result[index].tag)
+    const anchor = order.slice(0, position).filter(item => present.has(item) || added.has(item)).pop()
+    result[index] = { ...result[index], after: anchor }
+  }
+  return result
+}
+
+/**
  * Compile an edited complex table against its captured source block.
  * Returns replacement XML for the source table's exact byte range.
  * Throws whenever a requested change is outside the modeled subset.
  */
 export function compileComplexTable(node: ModelNode, previous: ModelNode, block: XmlNode,
-  ctx: { xml: string; wordNamespace: string }, adapters: ComplexTableAdapters): string {
+  ctx: { xml: string; wordNamespace: string }, adapters: ComplexTableAdapters,
+  options?: ComplexTableOptions): string {
   if (node.type !== 'table' || previous.type !== 'table' || name(block) !== 'w:tbl') {
     throw new Error('Word table source binding mismatch')
   }
@@ -403,6 +550,9 @@ export function compileComplexTable(node: ModelNode, previous: ModelNode, block:
   const before = previous.attrs?.wordTableLayout
   if (!isWordTableLayout(layout) || !isWordTableLayout(before)) throw new Error('Invalid Word table layout metadata')
   if ((layout.styleId ?? null) !== (before.styleId ?? null)) throw new Error('Word table style changes require a style adapter')
+  if ((layout.alignment ?? null) !== (before.alignment ?? null) && !options?.extendedProperties) {
+    throw new Error('Word table alignment changes require the extended table adapter')
+  }
   if (layout.columns.length > MAX_COLUMNS) throw new Error('Word table column budget exceeded')
   const rows = node.content || []
   const previousRows = previous.content || []
@@ -453,14 +603,39 @@ export function compileComplexTable(node: ModelNode, previous: ModelNode, block:
     if (header !== row.content!.every(cell => cell.type === 'tableHeader')) {
       throw new Error('Word table header cells and the repeat-header flag must change together')
     }
-    let trPrXml = ''
+    const rowProperties = row.attrs?.wordRowProperties ?? undefined
+    const beforeRowProperties = previousRow?.attrs?.wordRowProperties ?? undefined
+    if (rowProperties !== undefined && !isWordRowProperties(rowProperties)) throw new Error('Invalid Word table row properties')
+    if (beforeRowProperties !== undefined && !isWordRowProperties(beforeRowProperties)) throw new Error('Invalid Word table row properties')
+    if ((rowProperties !== undefined || beforeRowProperties !== undefined) && !options?.extendedProperties) {
+      throw new Error('Word table row properties require the extended table adapter')
+    }
+    const rowEdits: PropertyEdit[] = []
     if (source?.trPr) {
       const hasFlag = elements(source.trPr).some(item => name(item) === 'w:tblHeader' &&
         !['0', 'false', 'off'].includes(attribute(item, 'val') || ''))
-      trPrXml = hasFlag === header ? raw(ctx.xml, source.trPr) : editProperties(ctx.xml, source.trPr,
-        [{ tag: 'w:tblHeader', remove: !header, xml: `<${prefix}tblHeader/>` }])
+      if (hasFlag !== header) rowEdits.push({ tag: 'w:tblHeader', remove: !header, xml: `<${prefix}tblHeader/>` })
     } else if (header) {
-      trPrXml = `<${prefix}trPr><${prefix}tblHeader/></${prefix}trPr>`
+      rowEdits.push({ tag: 'w:tblHeader', xml: `<${prefix}tblHeader/>` })
+    }
+    if (JSON.stringify(rowProperties ?? null) !== JSON.stringify(beforeRowProperties ?? null)) {
+      const height = rowProperties?.height
+      if (JSON.stringify(height ?? null) !== JSON.stringify(beforeRowProperties?.height ?? null)) {
+        rowEdits.push({ tag: 'w:trHeight', remove: height === undefined,
+          xml: height === undefined ? undefined : `<${prefix}trHeight w:val="${height.twips}" w:hRule="${height.rule}"/>` })
+      }
+      const cantSplit = rowProperties?.cantSplit === true
+      if (cantSplit !== (beforeRowProperties?.cantSplit === true)) {
+        rowEdits.push({ tag: 'w:cantSplit', remove: !cantSplit, xml: cantSplit ? `<${prefix}cantSplit/>` : undefined })
+      }
+    }
+    let trPrXml = ''
+    if (source?.trPr) {
+      trPrXml = rowEdits.length ? editProperties(ctx.xml, source.trPr, orderEdits(ROW_PROPERTY_ORDER, rowEdits, source.trPr))
+        : raw(ctx.xml, source.trPr)
+    } else if (rowEdits.length) {
+      const ordered = orderEdits(ROW_PROPERTY_ORDER, rowEdits)
+      trPrXml = `<${prefix}trPr>${ordered.map(edit => edit.xml || '').join('')}</${prefix}trPr>`
     }
     const previousCells = previousRow?.content || []
     // Same-shape rows must retain positional cell identities; merges/splits
@@ -485,7 +660,7 @@ export function compileComplexTable(node: ModelNode, previous: ModelNode, block:
       if (previousCell) used.add(previousCell)
       const sourceCell = previousCell && source ? sourceCells[previousCells.indexOf(previousCell)] : undefined
       if (previousCell && !sourceCell) throw new Error('Word table cell binding mismatch')
-      return compileCell(cell, sourceCell, previousCell, columns, slot.column, prefix, ctx, adapters)
+      return compileCell(cell, sourceCell, previousCell, columns, slot.column, prefix, ctx, adapters, options)
     }).join('')
     const opening = source ? raw(ctx.xml, source.node).match(/^<[^>]+>/)![0].replace(/\/>$/, '>') : `<${prefix}tr>`
     return `${opening}${trPrXml}${cellsXml}</${source ? tagName(source.node) : prefix + 'tr'}>`
@@ -506,8 +681,12 @@ export function compileComplexTable(node: ModelNode, previous: ModelNode, block:
     edits.push({ tag: 'w:tblW', remove: layout.width === undefined,
       xml: layout.width === undefined ? undefined : `<${prefix}tblW w:w="${layout.width}" w:type="dxa"/>` })
   }
+  if ((layout.alignment ?? null) !== (before.alignment ?? null)) {
+    edits.push({ tag: 'w:jc', remove: layout.alignment === undefined,
+      xml: layout.alignment === undefined ? undefined : `<${prefix}jc w:val="${layout.alignment}"/>`, after: 'w:tblW' })
+  }
   if (tblPr) {
-    tblPrXml = edits.length ? editProperties(ctx.xml, tblPr, edits) : raw(ctx.xml, tblPr)
+    tblPrXml = edits.length ? editProperties(ctx.xml, tblPr, orderEdits(TABLE_PROPERTY_ORDER, edits, tblPr)) : raw(ctx.xml, tblPr)
   } else if (edits.length) {
     throw new Error('Adding Word table properties requires an existing tblPr')
   }

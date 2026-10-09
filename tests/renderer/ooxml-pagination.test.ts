@@ -34,7 +34,9 @@ describe('layout input validation', () => {
     expect(() => validateLayoutSections([section({ contentHtml: 'x'.repeat(2 * 1024 * 1024 + 1) })])).toThrow(/budget/)
     expect(() => validateLayoutSections(Array.from({ length: 65 }, () => section()))).toThrow(/64-section/)
     expect(() => validateLayoutSections([section(), section({ startType: 'odd' as any })])).toThrow(/break type/)
-    expect(() => validateLayoutSections([section(), section({ pageNumberStart: 0 })])).toThrow(/page number/)
+    expect(() => validateLayoutSections([section(), section({ pageNumberStart: 40000 })])).toThrow(/page number/)
+    // Word's front-matter convention: an explicit restart at 0 is legal.
+    expect(() => validateLayoutSections([section(), section({ pageNumberStart: 0 })])).not.toThrow()
   })
   it('converts twips to CSS pixels at 96 DPI like the existing preview', () => {
     expect(twipsToPx(12240)).toBe(816)
@@ -268,7 +270,7 @@ describe('coverage validators', () => {
   it('passes an exact in-order partition of source tokens', () => {
     const source = '<p>Alpha beta gamma</p><p>Delta epsilon</p>'
     const pages = ['<p>Alpha beta</p>', '<p>gamma</p><p>Delta epsilon</p>']
-    const report = validateFragmentCoverage(extractTextTokens(source), pages.map(extractTextTokens))
+    const report = validateFragmentCoverage(extractTextTokens(source), pages.map(html => extractTextTokens(html)))
     expect(report).toEqual({ ok: true, missing: [], duplicated: [], unexpected: [] })
   })
   it('detects missing, duplicated and unexpected content', () => {
@@ -354,7 +356,7 @@ describe('print document assembly', () => {
   it('keeps coverage between measured flows and their source sections', () => {
     const sources = ['<p>Alpha page content</p>', '<p>Landscape content</p>']
     const report = validateFragmentCoverage(
-      sources.flatMap(extractTextTokens),
+      sources.flatMap(html => extractTextTokens(html)),
       result.flows.map(f => extractTextTokens(f.pagination.content))
     )
     expect(report.ok).toBe(true)

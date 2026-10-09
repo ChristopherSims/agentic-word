@@ -19,14 +19,19 @@ import { RevisionHistory } from '../renderer/extensions/revision-history'
 import { BlockIdentities, isBlockIdentity } from '../shared/block-identities'
 import { WordSourceReferences, WordPreservedBlock, WordNoteBody } from '../shared/word-fidelity'
 import { isWordStyleId, isWordParagraphFormat, isWordPageLayout } from '../shared/word-formatting'
-import { isWordStories } from '../shared/word-stories'
+import { isWordRichStories, isWordStoryRichModel } from '../shared/word-story-rich'
+import { isWordAuthoredPolygonWrap, isWordDrawingEffects } from '../shared/ooxml-anchored-drawings'
 import { isWordSections } from '../shared/ooxml-sections'
 import { isWordNumbering, isWordNumberingLabel } from '../shared/ooxml-numbering'
 import { isWordStyleDisplay, isWordStyleSummary } from '../shared/ooxml-style-metadata'
+import { isWordStyleAssets } from '../shared/ooxml-style-assets'
+import { WordFieldNode } from '../shared/story-field-node'
+import { isWordStoryFields } from '../shared/ooxml-story-fields'
 import {
   isWordTableLayout, isWordImageBinding, isWordNotes, isWordImageSize, isWordImageParagraph,
   isWordAnchoredImage, isWordImageRunBinding, isWordAnchoredRunImage, isWordNoteBodyRef,
-  wordAnchorSafeWraps, MAX_ANCHOR_OFFSET_EMU
+  wordAnchorSafeWraps, MAX_ANCHOR_OFFSET_EMU,
+  isWordRowProperties, isWordCellProperties, isWordAnchorGeometry, isWordAnchorEdit
 } from '../shared/ooxml-complex-content'
 import { isWordAnnotations, isWordFields } from '../shared/ooxml-annotations'
 import {
@@ -52,7 +57,7 @@ const schema = getSchema([
   StarterKit.configure({ heading: { levels: [1, 2, 3] } }), Underline,
   Link.configure({ openOnClick: false }), CanonicalImage.configure({ allowBase64: true }),
   CanonicalInlineImage.configure({ allowBase64: true }), CanonicalAnchoredInlineImage.configure({ allowBase64: true }),
-  WordRunMark, WordNoteBody,
+  WordRunMark, WordNoteBody, WordFieldNode,
   PortableTable, TableRow, TableCell, TableHeader, TextStyle, Color, FontFamily,
   FontSize, WordHighlight.configure({ multicolor: true }), WordRunLanguageMark, TextAlign.configure({ types: ['heading', 'paragraph'] }),
   FootnoteReference, FootnoteContent, PageBreak, CommentMark, RevisionHistory, BlockIdentities,
@@ -186,6 +191,15 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
       if (entry !== null && key === 'wordNumberingLabel' && !isWordNumberingLabel(entry)) throw new Error('Invalid Word numbering label')
       if (entry !== null && key === 'wordStyleDisplay' && !isWordStyleDisplay(entry)) throw new Error('Invalid Word style display metadata')
       if (entry !== null && key === 'wordStyles' && !isWordStyleSummary(entry)) throw new Error('Invalid Word style summary')
+      if (entry !== null && key === 'wordStyleAssets' && !isWordStyleAssets(entry)) throw new Error('Invalid Word style assets')
+      if (entry !== null && key === 'wordRowProperties' && !isWordRowProperties(entry)) throw new Error('Invalid Word row properties')
+      if (entry !== null && key === 'wordCellProperties' && !isWordCellProperties(entry)) throw new Error('Invalid Word cell properties')
+      if (entry !== null && key === 'wordAnchorGeometry' && !isWordAnchorGeometry(entry)) throw new Error('Invalid captured anchor geometry')
+      if (entry !== null && key === 'wordWrapPolygon' && !isWordAuthoredPolygonWrap(entry)) throw new Error('Invalid authored anchor polygon')
+      if (entry !== null && key === 'wordEffects' && !isWordDrawingEffects(entry)) throw new Error('Invalid authored drawing effects')
+      if (entry !== null && ['wrapText', 'distance', 'effectExtent'].includes(key) &&
+        !isWordAnchorEdit({ version: 1, [key]: entry })) throw new Error('Invalid Word anchor geometry edit')
+      if (entry !== null && key === 'wordStoryFields' && !isWordStoryFields(entry)) throw new Error('Invalid Word story field catalog')
       if (entry !== null && key === 'wordTableLayout' && !isWordTableLayout(entry)) throw new Error('Invalid Word table layout')
       if (entry !== null && key === 'wordImageRuns' && !isWordImageParagraph(entry)) throw new Error('Invalid Word image paragraph binding')
       if (entry !== null && key === 'wordAnchorStandalone' && !isWordAnchoredImage(entry)) throw new Error('Invalid Word anchored image binding')
@@ -216,8 +230,10 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
         throw new Error('Invalid canonical image size')
       }
       if (entry !== null && key === 'wordStories') {
-        if (!isWordStories(entry)) throw new Error('Invalid Word stories')
-        entry.stories.forEach(story => { if (story.model) canonicalModelJSON(story.model) })
+        if (!isWordRichStories(entry)) throw new Error('Invalid Word stories')
+        entry.stories.forEach(story => {
+          if (story.model && !isWordStoryRichModel(story.model)) canonicalModelJSON(story.model)
+        })
       }
       if (typeof entry === 'string' && key === 'label' && !isMetadataText(entry, 500)) throw new Error('Invalid canonical asset label')
     }

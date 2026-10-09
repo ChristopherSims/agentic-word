@@ -3,8 +3,10 @@ import type { OoxmlZipPart } from '../ooxml-zip'
 import { attribute, children, escapeXml, name, namespace, parseXml, raw, WORD_NAMESPACES, type XmlNode } from './xml'
 import { importPageLayout } from './page-layout'
 import {
-  isWordColumns, isWordSection, isWordSections,
-  type WordColumnWidth, type WordColumns, type WordSection, type WordSectionStorySlot, type WordSections
+  isWordChapterSeparator, isWordColumns, isWordPageNumberFormat, isWordSection, isWordSectionPageNumbering,
+  isWordSections, WORD_SECTION_PAGE_START_MAX,
+  type WordColumnWidth, type WordColumns, type WordSection, type WordSectionPageNumbering,
+  type WordSectionPageNumberingChapter, type WordSectionStorySlot, type WordSections
 } from '../../shared/ooxml-sections'
 
 const RELATIONSHIP_NAMESPACES = [
@@ -130,7 +132,74 @@ function importStoryReferences(section: XmlNode, relationships: StoryRelationshi
   return slots
 }
 
-function importSectionPr(node: XmlNode, anchor: number, relationships: StoryRelationship[], parts: OoxmlZipPart[]): WordSection {
+/**
+ * Import the managed `w:pgNumType` attributes plus the source-bound opaque
+ * marker. Unsupported formats, malformed starts, nonempty content or chapter
+ * composites (`w:chapStyle`/`w:chapSep` — these change the displayed label
+ * beyond the formatter, even with valid managed values) mark the section
+ * `pageNumberingOpaque` so layout fails closed instead of inventing decimal
+ * output; the raw bytes stay preserved and ordinary edits remain possible.
+ * A bounded `w:chapStyle` (1-9) additionally captures read-only chapter
+ * metadata (`pageNumberingChapter`) so the composite is explicit, proven and
+ * preserved rather than an anonymous opaque blob; an unmodeled separator token
+ * is reported as `null` and keeps its raw bytes. Foreign-namespace attributes
+ * are harmless and carry no marker. Absence is never invented as an explicit
+ * declaration.
+ */
+function importPageNumbering(pgNumType: XmlNode | undefined, xml: string):
+  { numbering: WordSectionPageNumbering | undefined; opaque: boolean;
+    chapter: WordSectionPageNumberingChapter | undefined } {
+  const none = { numbering: undefined, opaque: false, chapter: undefined }
+  if (!pgNumType) return none
+  // The parser collapses duplicate attributes; refuse them from the raw tag.
+  const opening = raw(xml, pgNumType).match(/^<[^>]+>/)![0]
+  for (const local of ['start', 'fmt']) {
+    if ((opening.match(new RegExp(`[a-zA-Z0-9_]+:${local}=`, 'g')) || []).length > 1) {
+      throw new Error('Duplicate Word page numbering attribute')
+    }
+  }
+  if (children(pgNumType).some(node => name(node) || (node.type === 'text' && node.data.trim()))) {
+    return { numbering: undefined, opaque: true, chapter: undefined }
+  }
+  if (!('attribs' in pgNumType)) return none
+  let opaque = false
+  let invalidManaged = false
+  let chapterStyle: number | null = null
+  let chapterSeparator: string | null = null
+  const result: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(pgNumType.attribs)) {
+    const [prefix, local] = key.split(':')
+    if (!local || !WORD_NAMESPACES.has(namespace(pgNumType, prefix) || '')) continue
+    if (local === 'chapStyle') {
+      opaque = true
+      if (/^[1-9]$/.test(value)) chapterStyle = Number(value)
+      continue
+    }
+    if (local === 'chapSep') { opaque = true; chapterSeparator = value; continue }
+    if (!['start', 'fmt'].includes(local)) continue
+    if (local === 'start') {
+      if (!/^\d{1,5}$/.test(value) || Number(value) > WORD_SECTION_PAGE_START_MAX) { opaque = true; invalidManaged = true; continue }
+      result.start = Number(value)
+    } else {
+      if (!isWordPageNumberFormat(value)) { opaque = true; invalidManaged = true; continue }
+      result.format = value
+    }
+  }
+  // Any invalid managed value keeps the whole element unmanaged so unrelated
+  // edits retain the raw bytes instead of tripping the fail-closed renderer.
+  const chapter: WordSectionPageNumberingChapter | undefined = chapterStyle === null ? undefined : {
+    style: chapterStyle,
+    separator: isWordChapterSeparator(chapterSeparator) ? chapterSeparator : null
+  }
+  return {
+    numbering: !invalidManaged && isWordSectionPageNumbering(result) && Object.keys(result).length
+      ? result as WordSectionPageNumbering : undefined,
+    opaque,
+    chapter
+  }
+}
+
+function importSectionPr(node: XmlNode, anchor: number, relationships: StoryRelationship[], parts: OoxmlZipPart[], xml: string): WordSection {
   const type = children(node).find(child => name(child) === 'w:type')
   if (type && children(type).some(child => !(child.type === 'text' && !child.data.trim()))) {
     throw new Error('Unsupported Word section break content')
@@ -145,6 +214,9 @@ function importSectionPr(node: XmlNode, anchor: number, relationships: StoryRela
   }
   const columns = importColumns(children(node).find(child => name(child) === 'w:cols'))
   const stories = importStoryReferences(node, relationships, parts)
+  const pgNumTypes = children(node).filter(child => name(child) === 'w:pgNumType')
+  if (pgNumTypes.length > 1) throw new Error('Duplicate Word page numbering element')
+  const { numbering, opaque, chapter } = importPageNumbering(pgNumTypes[0], xml)
   const section: WordSection = {
     version: 1,
     ...(breakValue ? { breakType: breakValue as WordSection['breakType'] } : {}),
@@ -152,6 +224,9 @@ function importSectionPr(node: XmlNode, anchor: number, relationships: StoryRela
     ...(columns ? { columns } : {}),
     ...(title && !OFF_VALUES.includes(attribute(title, 'val') || '') ? { titlePage: true } : {}),
     ...(stories ? { stories } : {}),
+    ...(numbering ? { pageNumbering: numbering } : {}),
+    ...(opaque ? { pageNumberingOpaque: true as const } : {}),
+    ...(chapter ? { pageNumberingChapter: chapter } : {}),
     anchor
   }
   if (!isWordSection(section)) throw new Error('Unsupported Word section semantics')
@@ -206,7 +281,7 @@ export function importSections(source: SectionSource): ImportedSections {
     children(node).some(child => ['w:headerReference', 'w:footerReference'].includes(name(child)))))
   const sections: WordSections = {
     version: 1,
-    sections: nodes.map((node, index) => importSectionPr(node, anchors[index], relationships, source.parts))
+    sections: nodes.map((node, index) => importSectionPr(node, anchors[index], relationships, source.parts, source.xml))
   }
   if (!isWordSections(sections)) throw new Error('Unsupported Word section collection')
   return { sections, nodes }
@@ -298,6 +373,46 @@ function renderColumns(columns: WordColumns, original: XmlNode | undefined): str
   return `${opening}/>`
 }
 
+/**
+ * Managed `w:pgNumType` rebuild. Unknown native attributes (chapter
+ * composites such as `w:chapStyle`/`w:chapSep`, foreign namespaces) are
+ * preserved byte-exactly; managed attributes with malformed or unsupported
+ * source values and duplicated managed attributes fail closed. An explicit
+ * empty declaration removes the managed attributes and — when nothing
+ * remains — the element itself: removal means inherit/sequential, never a
+ * forced restart at 1.
+ */
+function renderPageNumbering(pageNumbering: WordSectionPageNumbering, original: XmlNode | undefined, xml: string): string | undefined {
+  if (!isWordSectionPageNumbering(pageNumbering)) throw new Error('Invalid Word section page numbering')
+  if (original && children(original).some(node => name(node) || (node.type === 'text' && node.data.trim()))) {
+    throw new Error('Unsupported Word page numbering content')
+  }
+  const opening = original ? raw(xml, original).match(/^<[^>]+>/)![0] : ''
+  // The parser collapses duplicate attributes; refuse them from the raw tag.
+  for (const local of ['start', 'fmt']) {
+    if ((opening.match(new RegExp(`[a-zA-Z0-9_]+:${local}=`, 'g')) || []).length > 1) {
+      throw new Error('Duplicate Word page numbering attribute')
+    }
+  }
+  const attrs = original && 'attribs' in original ? { ...original.attribs } : {}
+  for (const [key, value] of Object.entries(attrs)) {
+    const [prefix, local] = key.split(':')
+    if (!['start', 'fmt'].includes(local) || !original || !WORD_NAMESPACES.has(namespace(original, prefix) || '')) continue
+    if (local === 'start' && (!/^\d{1,5}$/.test(value) || Number(value) > WORD_SECTION_PAGE_START_MAX)) {
+      throw new Error('Unsupported Word page numbering start in source')
+    }
+    if (local === 'fmt' && !isWordPageNumberFormat(value)) {
+      throw new Error('Unsupported Word page numbering format in source')
+    }
+    delete attrs[key]
+  }
+  if (pageNumbering.start !== undefined) attrs['w:start'] = String(pageNumbering.start)
+  if (pageNumbering.format !== undefined) attrs['w:fmt'] = pageNumbering.format
+  const entries = Object.entries(attrs)
+  if (!entries.length) return undefined
+  return `<w:pgNumType${entries.map(([key, value]) => ` ${key}="${escapeXml(value)}"`).join('')}/>`
+}
+
 function renderPageProperty(tag: 'w:pgSz' | 'w:pgMar', entries: Record<string, number | string | undefined>, original: XmlNode | undefined): string {
   if (original && children(original).length) throw new Error('Unsupported Word page property content')
   const attrs = original && 'attribs' in original ? { ...original.attribs } : {}
@@ -331,7 +446,32 @@ export function renderSectionPr(section: WordSection, original: XmlNode | undefi
   }
   const originals = original ? children(original) : []
   const byTag = (tag: string) => originals.find(node => name(node) === tag)
-  const managed = new Set(['w:headerReference', 'w:footerReference', 'w:type', 'w:pgSz', 'w:pgMar', 'w:cols', 'w:titlePg'])
+  // The opaque marker is source-bound import truth; an authored section
+  // without a captured source element can never declare it.
+  if (section.pageNumberingOpaque === true && !byTag('w:pgNumType')) {
+    throw new Error('Word section page numbering opaque marker requires captured source XML')
+  }
+  // Captured chapter-composite metadata is source-bound truth as well: the
+  // declared style (and modeled separator) must match the captured element, so
+  // it can never be forged, invented on an authored section or silently
+  // cleared while the raw attributes survive.
+  if (section.pageNumberingChapter) {
+    const element = byTag('w:pgNumType')
+    const style = element ? attribute(element, 'chapStyle') : undefined
+    const separator = element ? attribute(element, 'chapSep') : undefined
+    if (!element || style !== String(section.pageNumberingChapter.style) ||
+      (section.pageNumberingChapter.separator !== null && separator !== section.pageNumberingChapter.separator)) {
+      throw new Error('Word section page numbering chapter requires matching captured source XML')
+    }
+    // Anti-forge: a modeled `null` separator means "the captured token is
+    // outside the modeled set"; declaring it over a captured token that IS
+    // modeled would silently reinterpret the separator, so refuse.
+    if (section.pageNumberingChapter.separator === null && separator !== undefined &&
+      isWordChapterSeparator(separator)) {
+      throw new Error('Word section page numbering chapter requires matching captured source XML')
+    }
+  }
+  const managed = new Set(['w:headerReference', 'w:footerReference', 'w:type', 'w:pgSz', 'w:pgMar', 'w:cols', 'w:titlePg', 'w:pgNumType'])
   const items: Array<{ rank: number; order: number; xml: string }> = []
   originals.forEach((node, order) => {
     const tag = name(node)
@@ -343,6 +483,7 @@ export function renderSectionPr(section: WordSection, original: XmlNode | undefi
       tag === 'w:type' ? section.breakType !== undefined :
       tag === 'w:cols' ? section.columns !== undefined :
       tag === 'w:titlePg' ? section.titlePage !== undefined :
+      tag === 'w:pgNumType' ? section.pageNumbering !== undefined :
       ['w:pgSz', 'w:pgMar'].includes(tag) ? section.layout != null :
       true
     if (managed.has(tag) && regenerated) return
@@ -366,6 +507,10 @@ export function renderSectionPr(section: WordSection, original: XmlNode | undefi
       top: section.layout.top, right: section.layout.right, bottom: section.layout.bottom, left: section.layout.left,
       header: section.layout.header, footer: section.layout.footer, gutter: section.layout.gutter
     }, byTag('w:pgMar')) })
+  }
+  if (section.pageNumbering !== undefined) {
+    const numbering = renderPageNumbering(section.pageNumbering, byTag('w:pgNumType'), xml)
+    if (numbering !== undefined) items.push({ rank: SECTION_ORDER['w:pgNumType'], order: 0, xml: numbering })
   }
   if (section.columns !== undefined) items.push({ rank: SECTION_ORDER['w:cols'], order: 0, xml: renderColumns(section.columns, byTag('w:cols')) })
   const title = renderTitlePage(section.titlePage, byTag('w:titlePg'), xml)

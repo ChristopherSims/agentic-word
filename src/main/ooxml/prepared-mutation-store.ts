@@ -46,7 +46,7 @@ const MAX_RECORD_BYTES = 16 * 1024
 
 export interface PreparedWordCandidate {
   documentId: string
-  domain: 'annotation' | 'section' | 'style'
+  domain: 'annotation' | 'section' | 'style' | 'styleAuthoring' | 'storyField' | 'storyRich'
   /** Selected physical source path (renderer-visible); never rewritten by a candidate. */
   sourcePath: string
   /** sha256 of the physical source bytes the candidate is pinned to. */
@@ -106,7 +106,7 @@ const validateRecord = (value: unknown): PersistedRecord => {
   if (typeof record.documentId !== 'string' || !record.documentId || record.documentId.length > 512) {
     throw new Error('Prepared mutation record has an invalid document identity')
   }
-  if (!['annotation', 'section', 'style'].includes(String(record.domain))) throw new Error('Prepared mutation record has an invalid domain')
+  if (!['annotation', 'section', 'style', 'styleAuthoring', 'storyField', 'storyRich'].includes(String(record.domain))) throw new Error('Prepared mutation record has an invalid domain')
   if (typeof record.sourcePath !== 'string' || !record.sourcePath || record.sourcePath.length > 32768 ||
       !/\.docx$/i.test(record.sourcePath)) throw new Error('Prepared mutation record has an invalid source path')
   for (const field of ['physicalHash', 'candidateHash', 'targetModelHash'] as const) {

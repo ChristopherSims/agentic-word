@@ -5,7 +5,7 @@ import { attribute, children, name, namespace, parseXml, raw, type XmlNode } fro
 import { importSections, renderSectionPr, storyRelationshipNamespace } from './sections'
 import { isWordPageLayout } from '../../shared/word-formatting'
 import {
-  effectiveStorySlots, isWordSections,
+  effectiveStorySlots, isWordSections, normalizePageNumbering,
   type WordSection, type WordSectionStorySlot, type WordSections
 } from '../../shared/ooxml-sections'
 
@@ -201,6 +201,12 @@ export function applyCanonicalSections(bytes: Buffer, canonicalModel: Record<str
   if (sections.sections.some(section => !section.layout)) {
     throw new Error('Authored Word sections require explicit page size and margins')
   }
+  // The opaque page-numbering marker is source-bound import truth; freshly
+  // authored catalogs have no captured raw element to preserve, so they can
+  // never declare it.
+  if (sections.sections.some(section => section.pageNumberingOpaque === true)) {
+    throw new Error('Authored Word sections cannot declare opaque source page numbering')
+  }
   const context = documentContext(bytes)
   const boundaries = sectionBoundaries(sections, context, canonicalBlockCount(canonicalModel))
   const catalog = storyCatalog(context)
@@ -228,6 +234,14 @@ export function applyCanonicalSections(bytes: Buffer, canonicalModel: Record<str
   if (materialized.some(slots => slots.some(slot => slot.variant === 'even')) &&
     !(settingsXml(context.parts) || '').includes('evenAndOddHeaders')) {
     throw new Error('Even Word section stories require the generated evenAndOddHeaders setting')
+  }
+  // Packer sometimes generates a default empty `w:pgNumType` on the
+  // body-level element; the requested catalog is the sole authority for
+  // declared page counters, so undeclared numbering strips generated defaults
+  // rather than letting the base renderer's inference leak through.
+  if (context.bodyLevel && sections.sections[sections.sections.length - 1].pageNumbering === undefined) {
+    (context.bodyLevel as unknown as { children: unknown[] }).children =
+      children(context.bodyLevel).filter(node => name(node) !== 'w:pgNumType')
   }
   const edits: XmlEdit[] = boundaries.map(({ host }, index) => {
     const rendered = renderSectionPr(
@@ -259,7 +273,9 @@ function verify(output: Buffer, sections: WordSections, titlePages: boolean[], m
   sections.sections.forEach((requested, index) => {
     const actual = imported.sections!.sections[index]
     const comparable = (section: WordSection) => stable({
-      breakType: section.breakType ?? null, layout: section.layout, columns: section.columns ?? null
+      breakType: section.breakType ?? null, layout: section.layout, columns: section.columns ?? null,
+      pageNumbering: normalizePageNumbering(section.pageNumbering),
+      pageNumberingOpaque: section.pageNumberingOpaque === true
     })
     if (comparable(actual) !== comparable(requested)) {
       throw new Error('Word output section geometry does not match the canonical model')

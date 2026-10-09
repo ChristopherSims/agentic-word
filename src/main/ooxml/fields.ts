@@ -5,14 +5,20 @@
  * into a small supported set (PAGE, NUMPAGES, REF/NOTEREF, TOC, CITATION/
  * BIBLIOGRAPHY) and never executed. DDE, macro, INCLUDE* and unknown
  * instructions are preserved read-only. Cache refresh is an explicit caller
- * operation with bounded display text; authoring is limited to safe native
- * page-number fields in both simple and complex form.
+ * operation with bounded display text that refuses to flatten structured
+ * results (hyperlinks, nested fields); authoring is limited to typed native
+ * fields (PAGE/NUMPAGES/REF/NOTEREF/TOC) whose instruction is derived from
+ * parameters and can never be supplied verbatim.
  */
 import { attribute, children, escapeXml, name, namespace, parseXml, text, raw, WORD_NAMESPACES, type XmlNode } from './xml'
 import {
   isWordFields, isWordFieldCache,
   type WordField, type WordFieldKind, type WordFields
 } from '../../shared/ooxml-annotations'
+import {
+  isWordStoryFieldCache, isWordStoryFieldParams, wordStoryFieldInstruction,
+  type WordStoryFieldParams
+} from '../../shared/word-story-fields'
 
 // ─── Instruction classification ───
 
@@ -255,23 +261,76 @@ function entryBlockIndex(blocks: XmlNode[], entry: FieldScanEntry): number {
 
 // ─── Explicit cache refresh (never instruction execution) ───
 
+/** Resolve one catalog field plus its scan entry by deterministic identity. */
+function locateField(documentXml: string, fieldId: string):
+  { entry: FieldScanEntry; field: WordField; prefix: string } {
+  const { blocks, prefix, entries } = scanDocumentFields(documentXml)
+  const model = importWordFields(documentXml, blocks.map((_, index) => `scan-${index}`))
+  const index = model.fields.findIndex(field => field.id === fieldId)
+  if (index === -1) throw new Error('Word field not found')
+  const entry = entries[index]
+  if (!entry) throw new Error('Word field relocation failed')
+  return { entry, field: model.fields[index], prefix }
+}
+
+/** A run whose payload is only text (the only cache content a bounded rewrite may replace). */
+function isPlainCacheRun(node: XmlNode): boolean {
+  if (name(node) !== 'w:r') return false
+  return children(node).every(child =>
+    ['w:rPr', 'w:t'].includes(name(child)) || (child.type === 'text' && !child.data.trim()))
+}
+
+/** Siblings strictly between a complex field's separate and end markers. */
+function complexCacheRegion(entry: FieldScanEntry):
+  { separate: XmlNode; end: XmlNode; siblings: XmlNode[] } | null {
+  const boundary = entry.boundary
+  if (!boundary || !boundary.separate) return null
+  const separate = boundary.separate
+  const end = boundary.end
+  const parent = (separate as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!parent || (end as { parent?: XmlNode }).parent !== parent) return null
+  const siblings = children(parent)
+  const separateIndex = siblings.indexOf(separate)
+  const endIndex = siblings.indexOf(end)
+  if (separateIndex === -1 || endIndex === -1 || endIndex <= separateIndex) return null
+  return { separate, end, siblings: siblings.slice(separateIndex + 1, endIndex) }
+}
+
+/** Bounded cache-refresh shape of a field's result region. */
+export type WordFieldCacheRegion = 'simple' | 'plain-runs' | 'unsupported'
+
+/**
+ * Classify a field's cached result region without changing anything. `simple`
+ * and `plain-runs` are the only shapes a bounded cache rewrite may replace;
+ * structured results (hyperlinks, nested fields, unknown run payloads) are
+ * `unsupported` and preserved byte-exactly.
+ */
+export function fieldCacheRegion(documentXml: string, fieldId: string): WordFieldCacheRegion {
+  const { entry, field } = locateField(documentXml, fieldId)
+  if (field.readOnly || field.kind === 'unknown') return 'unsupported'
+  if (entry.form === 'simple') {
+    const usable = children(entry.node).every(child =>
+      (child.type === 'text' && !child.data.trim()) || isPlainCacheRun(child))
+    return usable ? 'simple' : 'unsupported'
+  }
+  const region = complexCacheRegion(entry)
+  if (!region) return 'unsupported'
+  return region.siblings.every(node => (node.type === 'text' && !node.data.trim()) || isPlainCacheRun(node))
+    ? 'plain-runs' : 'unsupported'
+}
+
 /**
  * Replace a field's cached display text. Simple fields rebuild their child
  * runs (first run's `w:rPr` retained); complex fields rewrite the runs between
- * their separate/end markers when both boundaries share one parent. Unknown or
- * locked fields refuse. The instruction itself is never changed or executed.
+ * their separate/end markers when both boundaries share one parent and the
+ * whole result region is plain runs. Unknown, locked or structured fields
+ * refuse rather than flatten a hyperlinked/nested result. The instruction
+ * itself is never changed or executed.
  */
 export function updateFieldCache(documentXml: string, fieldId: string, cached: string): string {
   if (!isWordFieldCache(cached) || cached.length > 1000) throw new Error('Invalid Word field cache text')
-  const { blocks, prefix, entries } = scanDocumentFields(documentXml)
-  const blockIds = blocks.map((_, index) => `scan-${index}`)
-  const model = importWordFields(documentXml, blockIds)
-  const index = model.fields.findIndex(field => field.id === fieldId)
-  if (index === -1) throw new Error('Word field not found')
-  const field = model.fields[index]
+  const { entry, field, prefix } = locateField(documentXml, fieldId)
   if (field.readOnly || field.kind === 'unknown') throw new Error('Word field is preserved read-only')
-  const entry = entries[index]
-  if (!entry) throw new Error('Word field relocation failed')
   const p = prefix ? prefix + ':' : ''
   const cacheRun = (rPr: string) => `<${p}r>${rPr}<${p}t xml:space="preserve">${escapeXml(cached)}</${p}t></${p}r>`
   if (entry.form === 'simple') {
@@ -284,7 +343,10 @@ export function updateFieldCache(documentXml: string, fieldId: string, cached: s
         `</${nodeName}>` + documentXml.slice(node.endIndex! + 1)
     }
     for (const child of children(node)) {
-      if (name(child) === 'w:r') continue
+      if (name(child) === 'w:r') {
+        if (!isPlainCacheRun(child)) throw new Error('Word simple field result is structured and preserved')
+        continue
+      }
       if (child.type === 'text' && !child.data.trim()) continue
       throw new Error('Word simple field holds unsupported content')
     }
@@ -296,27 +358,19 @@ export function updateFieldCache(documentXml: string, fieldId: string, cached: s
       nodeRaw.slice(0, openEnd + 1) + cacheRun(rPr ? raw(documentXml, rPr) : '') + `</${nodeName}>` +
       documentXml.slice(node.endIndex! + 1)
   }
-  if (!entry.boundary || !entry.boundary.separate) throw new Error('Word complex field has no cached result region')
-  const separate = entry.boundary.separate
-  const end = entry.boundary.end
-  const parent = (separate as { parent?: XmlNode }).parent as XmlNode | undefined
-  if (!parent || (end as { parent?: XmlNode }).parent !== parent) {
-    throw new Error('Word complex field boundaries are not siblings')
+  const region = complexCacheRegion(entry)
+  if (!region) throw new Error('Word complex field has no cached result region')
+  if (!region.siblings.every(node => (node.type === 'text' && !node.data.trim()) || isPlainCacheRun(node))) {
+    throw new Error('Word complex field result is structured and preserved')
   }
-  const siblings = children(parent)
-  const separateIndex = siblings.indexOf(separate)
-  const endIndex = siblings.indexOf(end)
-  if (separateIndex === -1 || endIndex === -1 || endIndex <= separateIndex) {
-    throw new Error('Word complex field boundaries are not siblings')
-  }
-  const firstCachedRun = siblings.slice(separateIndex + 1, endIndex).find(node => name(node) === 'w:r')
+  const firstCachedRun = region.siblings.find(node => name(node) === 'w:r')
   const rPr = firstCachedRun && children(firstCachedRun).find(node => name(node) === 'w:rPr')
-  return documentXml.slice(0, separate.endIndex! + 1) +
+  return documentXml.slice(0, region.separate.endIndex! + 1) +
     cacheRun(rPr ? raw(documentXml, rPr) : '') +
-    documentXml.slice(end.startIndex!)
+    documentXml.slice(region.end.startIndex!)
 }
 
-// ─── Safe native page-number authoring ───
+// ─── Safe native field authoring ───
 
 function assertPlainParagraph(block: XmlNode): void {
   if (name(block) !== 'w:p') throw new Error('Word field authoring requires a paragraph block')
@@ -335,30 +389,62 @@ function assertPlainParagraph(block: XmlNode): void {
 }
 
 /**
- * Append a native PAGE/NUMPAGES field to a plain paragraph. The instruction
- * comes from the exact allowlist; `form` selects the simple or complex
- * representation. The cached display starts as `1` and is refreshed only
- * through `updateFieldCache`.
+ * A paragraph a new field may be appended to: it must be a `w:p`, and every
+ * complex field inside it must be closed, so the appended field can never land
+ * inside another field's instruction or cached result. Formatting, existing
+ * runs and simple fields are preserved byte-exactly.
  */
-export function authorPageNumberField(
-  documentXml: string, blockIndex: number, kind: 'page' | 'numPages', form: 'simple' | 'complex' = 'simple'
-): string {
-  if (kind !== 'page' && kind !== 'numPages') throw new Error('Only page-number fields are authorable')
-  const { blocks, prefix } = blockContainer(documentXml)
-  if (!Number.isInteger(blockIndex) || blockIndex < 0 || blockIndex >= blocks.length) {
-    throw new Error('Word field target block unavailable')
+function assertAppendableParagraph(block: XmlNode): void {
+  if (name(block) !== 'w:p') throw new Error('Word field authoring requires a paragraph block')
+  let depth = 0
+  const walk = (node: XmlNode): void => {
+    const tag = name(node)
+    if (tag === 'w:fldSimple') return
+    if (tag === 'w:fldChar') {
+      const parent = (node as { parent?: XmlNode }).parent
+      if (parent && name(parent) === 'w:r') {
+        const type = attribute(node, 'fldCharType')
+        if (type === 'begin') depth++
+        else if (type === 'end') depth--
+      }
+      return
+    }
+    for (const child of children(node)) walk(child)
   }
-  const block = blocks[blockIndex]
-  assertPlainParagraph(block)
+  for (const child of children(block)) walk(child)
+  if (depth !== 0) throw new Error('Word field authoring requires closed field regions')
+}
+
+function buildFieldXml(prefix: string, instruction: string, form: 'simple' | 'complex', cached: string): string {
   const p = prefix ? prefix + ':' : ''
-  const instruction = AUTHORABLE_FIELD_INSTRUCTIONS[kind]
-  const fieldXml = form === 'simple'
-    ? `<${p}fldSimple ${p}instr="${escapeXml(instruction)}"><${p}r><${p}t>1</${p}t></${p}r></${p}fldSimple>`
-    : `<${p}r><${p}fldChar ${p}fldCharType="begin"/></${p}r>` +
-      `<${p}r><${p}instrText xml:space="preserve">${escapeXml(instruction)}</${p}instrText></${p}r>` +
-      `<${p}r><${p}fldChar ${p}fldCharType="separate"/></${p}r>` +
-      `<${p}r><${p}t>1</${p}t></${p}r>` +
-      `<${p}r><${p}fldChar ${p}fldCharType="end"/></${p}r>`
+  const result = cached
+    ? `<${p}r><${p}t xml:space="preserve">${escapeXml(cached)}</${p}t></${p}r>`
+    : `<${p}r><${p}t/></${p}r>`
+  if (form === 'simple') {
+    return `<${p}fldSimple ${p}instr="${escapeXml(instruction)}">${result}</${p}fldSimple>`
+  }
+  return `<${p}r><${p}fldChar ${p}fldCharType="begin"/></${p}r>` +
+    `<${p}r><${p}instrText xml:space="preserve">${escapeXml(instruction)}</${p}instrText></${p}r>` +
+    `<${p}r><${p}fldChar ${p}fldCharType="separate"/></${p}r>` +
+    result +
+    `<${p}r><${p}fldChar ${p}fldCharType="end"/></${p}r>`
+}
+
+/**
+ * Serialize one typed field (PAGE/NUMPAGES/REF/NOTEREF/TOC) as native field
+ * XML. `prefix` is the Word namespace prefix without its colon (`w`, `q`, or
+ * empty). The instruction is derived from the parameters, never supplied
+ * verbatim; used by both in-place authoring and full story-part rendering.
+ */
+export function wordFieldXml(
+  prefix: string, params: WordStoryFieldParams, form: 'simple' | 'complex', cached: string
+): string {
+  if (!isWordStoryFieldParams(params)) throw new Error('Only typed PAGE/NUMPAGES/REF/TOC fields are authorable')
+  if (!isWordStoryFieldCache(cached) || cached.length > 1000) throw new Error('Invalid Word field cache text')
+  return buildFieldXml(prefix, wordStoryFieldInstruction(params), form, cached)
+}
+
+function appendFieldToBlock(documentXml: string, block: XmlNode, fieldXml: string): string {
   const blockRaw = raw(documentXml, block)
   const blockName = (block as { name?: string }).name
   if (!blockName) throw new Error('Word field target block unavailable')
@@ -370,6 +456,51 @@ export function authorPageNumberField(
   if (close === -1) throw new Error('Word field target block unavailable')
   return documentXml.slice(0, block.startIndex!) + blockRaw.slice(0, close) + fieldXml + blockRaw.slice(close) +
     documentXml.slice(block.endIndex! + 1)
+}
+
+/**
+ * Append a typed native field (PAGE, NUMPAGES, REF/NOTEREF, TOC) to a
+ * document/story paragraph. The instruction is *derived* from the typed
+ * parameters (`wordStoryFieldInstruction`) and can never be supplied
+ * verbatim, so DDE, macro, INCLUDE or arbitrary instructions are
+ * unrepresentable. Paragraph formatting and existing runs/fields are
+ * preserved; the appended field is always placed outside every closed field
+ * region. `form` selects the simple or complex representation and `cached` is
+ * the initial display projection (refresh it explicitly through
+ * `updateFieldCache`).
+ */
+export function authorWordField(
+  containerXml: string, blockIndex: number, params: WordStoryFieldParams,
+  form: 'simple' | 'complex' = 'complex', cached = '1'
+): string {
+  if (!isWordStoryFieldParams(params)) throw new Error('Only typed PAGE/NUMPAGES/REF/TOC fields are authorable')
+  if (!isWordStoryFieldCache(cached) || cached.length > 1000) throw new Error('Invalid Word field cache text')
+  const { blocks, prefix } = blockContainer(containerXml)
+  if (!Number.isInteger(blockIndex) || blockIndex < 0 || blockIndex >= blocks.length) {
+    throw new Error('Word field target block unavailable')
+  }
+  const block = blocks[blockIndex]
+  assertAppendableParagraph(block)
+  return appendFieldToBlock(containerXml, block, wordFieldXml(prefix, params, form, cached))
+}
+
+/**
+ * Append a native PAGE/NUMPAGES field to a plain paragraph. The instruction
+ * comes from the exact allowlist; `form` selects the simple or complex
+ * representation. The cached display starts as `1` and is refreshed only
+ * through `updateFieldCache`. Plain-paragraph-only: use `authorWordField` to
+ * append into a formatted paragraph.
+ */
+export function authorPageNumberField(
+  documentXml: string, blockIndex: number, kind: 'page' | 'numPages', form: 'simple' | 'complex' = 'simple'
+): string {
+  if (kind !== 'page' && kind !== 'numPages') throw new Error('Only page-number fields are authorable')
+  const { blocks } = blockContainer(documentXml)
+  if (!Number.isInteger(blockIndex) || blockIndex < 0 || blockIndex >= blocks.length) {
+    throw new Error('Word field target block unavailable')
+  }
+  assertPlainParagraph(blocks[blockIndex])
+  return authorWordField(documentXml, blockIndex, { kind }, form, '1')
 }
 
 /**

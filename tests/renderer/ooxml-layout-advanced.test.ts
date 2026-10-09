@@ -199,14 +199,15 @@ describe('canonical adapter: columns and parity starts', () => {
     expect(result.sections[0].columns).toEqual({ count: 2, space: 360, separator: true })
     expect(result.sections[1].columns).toBeUndefined()
   })
-  it('approximates unequal-width columns with an explicit warning', () => {
+  it('projects unequal-width column specs through with their actual widths (no approximation)', () => {
     const catalog = { version: 1, sections: [
       { version: 1, anchor: -1, layout: DEFAULT_WORD_PAGE_LAYOUT,
         columns: { count: 2, equalWidth: false, widths: [{ width: 4000 }, { width: 2000 }] } }
     ] }
     const result = canonicalLayoutSections('<p>Only</p>', DEFAULT_WORD_PAGE_LAYOUT, catalog as any)
-    expect(result.sections[0].columns).toEqual({ count: 2, space: undefined, separator: undefined })
-    expect(result.warnings.map(w => w.code)).toEqual(['unequal-columns-approximated'])
+    expect(result.sections[0].columns).toEqual({ count: 2, space: undefined, separator: undefined,
+      widths: [{ width: 4000, space: undefined }, { width: 2000, space: undefined }] })
+    expect(result.warnings.map(w => w.code)).toEqual([])
   })
   it('passes odd/even section break types through to the layout section', () => {
     const catalog = { version: 1, sections: [

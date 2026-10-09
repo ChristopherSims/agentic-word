@@ -1,15 +1,29 @@
 # Lexicon OOXML Backend Migration Plan
 
-Date: 2026-10-08  
-Status: Implementation started on `omxl-migration`; full migration remains open
+Date: 2026-10-09
 
-Initial delivery adds immutable package access, relationship validation,
-namespace-aware paragraph import, identity-bound structural editing, partial-run
-formatting, direct font properties, explicit page breaks and canonical JSON DOCX
-generation. See `ooxml-compatibility-matrix.md` for exact supported cases. This does
-not close all gates in phases 0–2. Follow-up implementation now includes direct
-paragraph formatting and named styles, single-section page geometry, editable
-plain table cells and measured preview fragments. Phases 3–8 remain incomplete.
+Status: Bounded seven-track native integration validated on `omxl-migration`; migration closure and interoperability/release completion remain open
+
+The current snapshot includes immutable packages, stable source-bound canonical
+identities, exact prepared-target approval/acknowledgement and durable native
+publication/recovery. Bounded styles/themes/list overrides, rich story fields,
+tables/notes/inline drawings, spanning annotations and measured unequal-column
+pagination are integrated. Seven-track additions include main-owned measured
+field verification, source-bound rich stories, supplemental theme script fonts
+and transforms, modern comment linkage, standalone anchored publication
+adapters, anchor/font evidence and isolated display analytics. Final validation:
+all four types, build, 1887 tests in 229 files with bounded test concurrency,
+54 native approval/restore checks, real-editor recovery, seven native PDF/layout
+fixtures and MCP smoke. Drawing recovery evidence and remaining integration
+limits are recorded in the compatibility matrix.
+
+See `ooxml-compatibility-matrix.md` for current contracts, evidence and refusals.
+The phases below retain the broader target and acceptance gates, not a claim that
+every item is complete. Word/font/printer parity, chapter composite layout,
+resolved rich-story preview, reachable anchored controls/native lifecycle,
+note restart layout, broader unsupported structures, performance
+budgets, live-provider/legacy retirement and release/platform/license validation
+remain open. Physical spool comparison is blocked; no printer jobs were sent.
 
 ## 1. Goal and constraints
 
@@ -38,14 +52,14 @@ identical automatic pagination in Word, LibreOffice and Chromium.
 
 | Area | Current behavior | Migration need |
 | --- | --- | --- |
-| `src/main/word-fidelity.ts` | Preserves original packages; imports simple paragraphs and direct run marks | Editable structural and multi-part OOXML model |
-| Word source references | Positional body block indexes | Durable identities and verified source mappings |
-| Complex imported objects | Inert `wordPreservedBlock` nodes | Feature-by-feature semantic adapters |
-| `src/main/docx-export.ts` | HTML-subset export for newly authored content | Direct canonical-model-to-OOXML generation |
-| `src/main/document-store.ts` | Source hashes, protected overwrite behavior and sidecars | Unified package-backed open/save lifecycle |
-| Canonical schema | JSON semantics and selected Word metadata | Styles, numbering, stories, objects and annotations |
-| `PrintPreview.tsx` | Browser-measured fragments for modeled content | Mixed-section/story layout and verified native printing |
-| Git and recovery | Canonical snapshots, original-package archives and receipts | Versioned package bindings and recoverable publication |
+| `src/main/word-fidelity.ts` | Source-preserving multi-part adapters and canonical native publication | Broader supported semantics and external interoperability proofs |
+| Word source references | Stable source-bound identities, hashes and validated derived run maps | Wider structural/object correspondence without weakening exact proofs |
+| Complex imported objects | Bounded semantic table/drawing/note adapters; unsupported objects stay preserved | Remaining opaque content and anchored structural geometry |
+| `src/main/ooxml/canonical-export.ts` | Direct canonical native DOCX generation, rich tables/notes | Broader story/field and Word formatting parity |
+| `src/main/document-store.ts` | Durable package bindings, source-pinned new-file publication and receipts | Broader crash/platform/release evidence |
+| Canonical schema | Versioned style assets/story-field catalogs and rich object metadata | Additional modeled contracts; catalogs stay source-owned/read-only |
+| `PrintPreview.tsx` | Measured mixed-size sections, actual columns, per-page notes and repeated headers | Trusted measured page-field updates and Word/font/printer comparison |
+| Git and recovery | Exact document-scoped snapshots, original archives and recoverable publication | Wider performance/release/platform coverage |
 
 Existing package preservation, asset validation and exclusive save behavior
 remain in place until their replacements pass equivalent tests.

@@ -1,3 +1,5 @@
+import { isWordStoryFieldNode, type WordStoryFieldNode } from './word-story-fields'
+
 export interface WordStory {
   kind: 'header' | 'footer'
   variant: 'default' | 'first' | 'even'
@@ -8,6 +10,75 @@ export interface WordStory {
   model: Record<string, unknown> | null
 }
 export interface WordStories { version: 1; stories: WordStory[]; evenAndOddHeaders?: boolean }
+
+/** Marks a story model paragraph may carry (mirrors the canonical run mark subset). */
+const WORD_STORY_MARK_TYPES = ['bold', 'italic', 'underline', 'strike', 'textStyle', 'highlight', 'wordLanguage'] as const
+
+/**
+ * Validated story model: `doc` with paragraph blocks whose inline content is
+ * text, hard breaks and authored story field nodes. Paragraph attributes stay
+ * unconstrained here (the source-bound editors fail closed on unsupported
+ * properties); inline content and marks are bounded so a story model can never
+ * smuggle arbitrary XML, an unknown inline node or an executable field.
+ */
+export function isWordStoryModel(model: unknown): model is Record<string, unknown> {
+  if (!model || typeof model !== 'object' || Array.isArray(model)) return false
+  const doc = model as { type?: unknown; attrs?: unknown; content?: unknown }
+  if (doc.type !== 'doc' || !Array.isArray(doc.content) || doc.content.length > 1000) return false
+  const attrs = doc.attrs as Record<string, unknown> | undefined
+  if (attrs && attrs.wordStories != null) return false
+  return (doc.content as unknown[]).every(paragraph => {
+    if (!paragraph || typeof paragraph !== 'object' || Array.isArray(paragraph)) return false
+    const block = paragraph as { type?: unknown; content?: unknown }
+    if (block.type !== 'paragraph') return false
+    if (block.content === undefined) return true
+    if (!Array.isArray(block.content)) return false
+    return (block.content as unknown[]).every(node => {
+      if (!node || typeof node !== 'object' || Array.isArray(node)) return false
+      const inline = node as { type?: unknown; text?: unknown; marks?: unknown; content?: unknown }
+      if (inline.type === 'wordField') {
+        return inline.content === undefined && inline.marks === undefined && isWordStoryFieldNode(node)
+      }
+      if (inline.type !== 'text' && inline.type !== 'hardBreak') return false
+      if (inline.text !== undefined && typeof inline.text !== 'string') return false
+      if (inline.marks === undefined) return true
+      return Array.isArray(inline.marks) && inline.marks.every(mark =>
+        !!mark && typeof mark === 'object' && !Array.isArray(mark) &&
+        (WORD_STORY_MARK_TYPES as readonly string[]).includes((mark as { type?: string }).type as string))
+    })
+  })
+}
+
+/**
+ * Stable block identities of a story model, in document order: the paragraph's
+ * `blockId` when present, otherwise the deterministic `story-block-<n>` label
+ * used by the source-bound story field editor.
+ */
+export function storyModelBlockIds(model: Record<string, unknown> | null | undefined): string[] {
+  if (!isWordStoryModel(model)) return []
+  return ((model.content || []) as Array<{ attrs?: { blockId?: unknown } }>).map((paragraph, index) =>
+    typeof paragraph.attrs?.blockId === 'string' ? paragraph.attrs.blockId : `story-block-${index + 1}`)
+}
+
+/**
+ * Authored story field nodes of a story model, in document order, each bound
+ * to its paragraph's stable `blockId`. Used to render, enumerate and verify
+ * fields without re-parsing the model.
+ */
+export function storyModelFieldNodes(model: Record<string, unknown> | null | undefined):
+  Array<{ blockId: string; index: number; attrs: WordStoryFieldNode['attrs'] }> {
+  if (!isWordStoryModel(model)) return []
+  const fields: Array<{ blockId: string; index: number; attrs: WordStoryFieldNode['attrs'] }> = []
+  const content = (model.content || []) as Array<{ attrs?: { blockId?: unknown }; content?: unknown }>
+  const blockIds = storyModelBlockIds(model)
+  content.forEach((paragraph, blockIndex) => {
+    const inline = Array.isArray(paragraph.content) ? paragraph.content as unknown[] : []
+    inline.forEach((node, index) => {
+      if (isWordStoryFieldNode(node)) fields.push({ blockId: blockIds[blockIndex], index, attrs: node.attrs })
+    })
+  })
+  return fields
+}
 
 /**
  * Section story-slot target token for a story: the package part name for
@@ -60,13 +131,6 @@ export function isWordStories(value: unknown): value is WordStories {
       authored.add(key)
     }
     if (story.model === null) return true
-    if (!story.model || story.model.type !== 'doc' || !Array.isArray(story.model.content) ||
-      story.model.content.length > 1000 || !story.model.content.every((paragraph: any) =>
-        paragraph?.type === 'paragraph' && (paragraph.content === undefined || (Array.isArray(paragraph.content) &&
-          paragraph.content.every((node: any) => ['text', 'hardBreak'].includes(node?.type) &&
-            (node.marks === undefined || (Array.isArray(node.marks) && node.marks.every((mark: any) =>
-              ['bold', 'italic', 'underline', 'strike', 'textStyle', 'highlight', 'wordLanguage'].includes(mark?.type))))))))) return false
-    const attrs = story.model.attrs as Record<string, unknown> | undefined
-    return !attrs || attrs.wordStories == null
+    return isWordStoryModel(story.model)
   })
 }

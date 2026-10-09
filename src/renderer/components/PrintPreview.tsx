@@ -13,14 +13,19 @@ import { paginateOoxmlSections, buildOoxmlPrintDocument, presentOoxmlPage, type 
 import { layoutWarningsBlockPrint } from '../utils/ooxml-print-validation'
 import { canonicalLayoutSections } from '../utils/ooxml-layout-canonical'
 import { selectStoryVariant, type OoxmlLayoutWarning } from '../utils/ooxml-layout'
-import { isWordSections, effectiveStorySlots, type WordColumns, type WordSectionBreakType } from '../../shared/ooxml-sections'
+import { isWordSections, effectiveStorySlots, type WordColumns, type WordSectionBreakType, type WordSectionPageNumbering } from '../../shared/ooxml-sections'
 import { isWordStories, type WordStories } from '../../shared/word-stories'
 import { editStoryParagraph } from '../utils/word-story-edit'
 import { DOMSerializer } from '@tiptap/pm/model'
 import { editSectionGeometry } from '../utils/word-section-edit'
 import { NativeWordCatalogDialog } from './NativeWordCatalogDialog'
 import { NativeWordStyleDialog } from './NativeWordStyleDialog'
-import { projectNativeEndnotes } from '../utils/native-note-projection'
+import { NativeWordStoryFieldDialog } from './NativeWordStoryFieldDialog'
+import { NativeRichWordStoryDialog } from './NativeRichWordStoryDialog'
+import { isWordRichStories, isWordStoryRichModel } from '../../shared/word-story-rich'
+import type { WordRichStoryCatalogs, WordRichStoryRequest } from '../../shared/word-story-rich-request'
+import { nativeMutationToast, submitNativeMutation } from '../utils/native-word-mutation'
+import { projectNativeEndnotes, projectNativeNoteNumbers } from '../utils/native-note-projection'
 
 /**
  * Closed-gate wrapper: the preview overlay used to stay mounted app-wide with
@@ -50,28 +55,69 @@ const PrintPreviewBody: FC = () => {
   const [sectionDialogOpen, setSectionDialogOpen] = useState(false)
   const [catalogDialogOpen, setCatalogDialogOpen] = useState(false)
   const [styleDialogOpen, setStyleDialogOpen] = useState(false)
+  const [storyFieldDialogOpen, setStoryFieldDialogOpen] = useState(false)
+  const [richCatalogs, setRichCatalogs] = useState<WordRichStoryCatalogs | null>(null)
+  const richBase = useRef<{ documentId: string; json: string } | null>(null)
   const [sectionDraft, setSectionDraft] = useState<{ index: number; layout: typeof DEFAULT_WORD_PAGE_LAYOUT; titlePage: boolean;
-    breakType: WordSectionBreakType; columns: WordColumns } | null>(null)
+    breakType: WordSectionBreakType; columns: WordColumns; pageNumbering?: WordSectionPageNumbering } | null>(null)
   const sectionBase = useRef<{ documentId: string; json: string } | null>(null)
   const [localHF, setLocalHF] = useState(pageHeaderFooter)
   const previewRef = useRef<HTMLDivElement>(null)
   const [paginationResult, setPagination] = useState<OoxmlPaginationResult | null>(null)
   const [paginationIdentity, setPaginationIdentity] = useState<string | null>(null)
   const [layoutWarnings, setLayoutWarnings] = useState<OoxmlLayoutWarning[]>([])
-  const warningsBlockPrint = layoutWarningsBlockPrint(layoutWarnings)
   const [layoutError, setLayoutError] = useState('')
   const [printing, setPrinting] = useState(false)
   const [storyDraft, setStoryDraft] = useState<WordStories | null>(null)
   const storyBase = useRef<{ documentId: string; json: string } | null>(null)
   useEffect(() => {
-    setHfDialogOpen(false); setSectionDialogOpen(false); setCatalogDialogOpen(false); setStyleDialogOpen(false)
+    setHfDialogOpen(false); setSectionDialogOpen(false); setCatalogDialogOpen(false); setStyleDialogOpen(false); setStoryFieldDialogOpen(false)
     setStoryDraft(null); setSectionDraft(null)
     storyBase.current = null; sectionBase.current = null
+    richBase.current = null; setRichCatalogs(null)
   }, [documentId])
   const model = docTabs.find(tab => tab.id === activeTabId)?.model
   const activeAttrs = useAppStore.getState().editor?.state.doc.attrs || model?.attrs as Record<string, unknown> | undefined
   const storyCandidate = activeAttrs?.wordStories
-  const stories = isWordStories(storyCandidate) ? storyCandidate : null
+  const stories = isWordRichStories(storyCandidate) ? storyCandidate : null
+  const richStoryPreviewBlocked = !!stories?.stories.some(story => {
+    const value = JSON.stringify(story.model)
+    return value.includes('"wordStoryImage"') || value.includes('"wordStoryTable"') ||
+      ((story.model?.content ?? []) as Array<{ attrs?: Record<string, unknown> }>).some(node =>
+        node.attrs?.styleId != null || node.attrs?.wordNumbering != null)
+  })
+  const warningsBlockPrint = layoutWarningsBlockPrint(layoutWarnings) || richStoryPreviewBlocked
+  const openRichStories = async () => {
+    const state = useAppStore.getState()
+    if (!state.editor) return
+    const capture = { documentId: state.getActiveDocumentId(), json: JSON.stringify(state.editor.getJSON()) }
+    try {
+      const catalogs = await window.wordapp.ooxmlMutation.storyCatalogs()
+      const current = useAppStore.getState()
+      if (current.getActiveDocumentId() !== capture.documentId || JSON.stringify(current.editor?.getJSON()) !== capture.json) {
+        throw new Error('Document changed while reading the story catalogs')
+      }
+      richBase.current = capture; setRichCatalogs(catalogs)
+    } catch (error) {
+      useAppStore.getState().addToast('error', `Rich story catalogs unavailable: ${(error as Error).message}`)
+    }
+  }
+  const submitRichStory = async (request: WordRichStoryRequest) => {
+    const capture = richBase.current, state = useAppStore.getState()
+    if (!capture || capture.documentId !== state.getActiveDocumentId() ||
+      JSON.stringify(state.editor?.getJSON()) !== capture.json) {
+      state.addToast('warning', 'Document changed. Reopen the rich story dialog.'); return
+    }
+    setRichCatalogs(null); state.setPrintPreviewOpen(false); state.setChatSidebarOpen(true)
+    try {
+      const result = await submitNativeMutation({ version: 1, domain: 'storyRich', operation: request.operation },
+        { documentId: capture.documentId }, { activeDocumentId: () => useAppStore.getState().getActiveDocumentId() })
+      const toast = nativeMutationToast(result)
+      if (toast) useAppStore.getState().addToast(toast.type, toast.message)
+    } catch (error) {
+      useAppStore.getState().addToast('error', `Rich story change failed: ${(error as Error).message}`)
+    }
+  }
   const sectionCatalog = isWordSections(activeAttrs?.wordSections) ? activeAttrs.wordSections : null
   // Unbound additions explicitly request the flags the native publisher enables.
   // Existing captured variants alone never imply settings activation.
@@ -95,6 +141,7 @@ const PrintPreviewBody: FC = () => {
       ? target === `model:${kind}:${story.variant}` : story.partName === target))
     const editor = useAppStore.getState().editor
     if (!story?.model || !editor) return ''
+    if (richStoryPreviewBlocked) return '<p>Rich story preview requires resolved source styles, lists and media. Printing is blocked.</p>'
     const holder = document.createElement('div')
     holder.appendChild(DOMSerializer.fromSchema(editor.schema).serializeFragment(editor.schema.nodeFromJSON(story.model).content))
     return DOMPurify.sanitize(holder.innerHTML)
@@ -109,7 +156,8 @@ const PrintPreviewBody: FC = () => {
     sectionBase.current = { documentId: useAppStore.getState().getActiveDocumentId(), json: JSON.stringify(catalog) }
     setSectionDraft({ index, layout: structuredClone(catalog.sections[index].layout!), titlePage: catalog.sections[index].titlePage === true,
       breakType: catalog.sections[index].breakType ?? 'nextPage',
-      columns: structuredClone(catalog.sections[index].columns ?? { count: 1 }) })
+      columns: structuredClone(catalog.sections[index].columns ?? { count: 1 }),
+      pageNumbering: catalog.sections[index].pageNumbering ? structuredClone(catalog.sections[index].pageNumbering) : undefined })
     setSectionDialogOpen(true)
   }
   const applySectionSettings = () => {
@@ -122,6 +170,7 @@ const PrintPreviewBody: FC = () => {
       const next = editSectionGeometry(editor.state.doc.attrs.wordSections, sectionDraft.index, sectionDraft.layout, sectionDraft.titlePage)
       next.sections[sectionDraft.index].breakType = sectionDraft.breakType
       next.sections[sectionDraft.index].columns = sectionDraft.columns
+      if (sectionDraft.pageNumbering !== undefined) next.sections[sectionDraft.index].pageNumbering = sectionDraft.pageNumbering
       if (!isWordSections(next)) throw new Error('Invalid section break or column geometry')
       editor.commands.command(({ tr }) => { tr.setDocAttribute('wordSections', next); return true })
       setSectionDialogOpen(false)
@@ -140,8 +189,12 @@ const PrintPreviewBody: FC = () => {
       if (/url\s*\(|@import|expression\s*\(/i.test(element.getAttribute('style') || '')) element.removeAttribute('style')
     })
     projectNativeEndnotes(parsed.body, activeAttrs?.wordNotes)
+    let projectionError = ''
+    try { projectNativeNoteNumbers(parsed.body, activeAttrs?.wordNotes) }
+    catch (error) { projectionError = (error as Error).message }
     return {
       safeContent: parsed.body.innerHTML,
+      projectionError,
       hasPreservedObjects: !!parsed.querySelector('[data-word-preserved]'),
       hasUnmeasuredBlocks: !!parsed.querySelector('[data-word-block]')
     }
@@ -158,6 +211,7 @@ const PrintPreviewBody: FC = () => {
     const controller = new AbortController()
     setPagination(null); setPaginationIdentity(null); setLayoutError(''); setLayoutWarnings([])
     const layout = async () => {
+      if (prepared.projectionError) throw new Error(prepared.projectionError)
       if (!sectionCatalog && !isWordPageLayout(candidate) && prepared.hasUnmeasuredBlocks) {
         throw new Error('Captured Word page geometry is unknown. Preview will not guess an authored page size.')
       }
@@ -184,7 +238,7 @@ const PrintPreviewBody: FC = () => {
 
   const formatPageNum = (page: number) => {
     return pageHeaderFooter.footerCenter
-      .replace('{n}', String(page))
+      .replace('{n}', pagination?.pages[page - 1]?.displayNumber ?? String(pagination?.pages[page - 1]?.pageNumber ?? page))
       .replace('{N}', String(totalPages))
   }
 
@@ -320,7 +374,7 @@ const PrintPreviewBody: FC = () => {
               data-note-id={note.id} data-note-continuation={note.continuation || undefined}
               dangerouslySetInnerHTML={{ __html: note.html }} />)}
           </Box>}
-          <Box sx={{ position: 'absolute', bottom: footerOffset, left, right }}>{renderFooter(presentation.pageNumber)}</Box>
+          <Box sx={{ position: 'absolute', bottom: footerOffset, left, right }}>{renderFooter(p)}</Box>
         </>}
       </Box>
     )
@@ -373,6 +427,12 @@ const PrintPreviewBody: FC = () => {
       <NativeWordCatalogDialog open={catalogDialogOpen} onClose={() => setCatalogDialogOpen(false)} />
       <Button disabled={!activeAttrs?.wordStyles} onClick={() => setStyleDialogOpen(true)}>Word styles…</Button>
       <NativeWordStyleDialog open={styleDialogOpen} onClose={() => setStyleDialogOpen(false)} />
+      <Button disabled={!activeAttrs?.wordStoryFields} onClick={() => setStoryFieldDialogOpen(true)}>Native story fields…</Button>
+      <NativeWordStoryFieldDialog open={storyFieldDialogOpen} onClose={() => setStoryFieldDialogOpen(false)} />
+      <Button onClick={() => void openRichStories()}>Native rich stories…</Button>
+      {richCatalogs && <NativeRichWordStoryDialog open onClose={() => setRichCatalogs(null)}
+        catalogs={richCatalogs} captured={stories?.stories.find(story => isWordStoryRichModel(story.model))}
+        onSubmit={request => void submitRichStory(request)} />}
       <Dialog open={sectionDialogOpen} onClose={() => setSectionDialogOpen(false)} fullWidth maxWidth="sm">
         <DialogTitle>Section {(sectionDraft?.index ?? 0) + 1} settings</DialogTitle>
         <DialogContent>
@@ -398,7 +458,29 @@ const PrintPreviewBody: FC = () => {
             <TextField label="Column gap (twips)" type="number" value={sectionDraft.columns.space ?? 720}
               disabled={sectionDraft.columns.equalWidth === false}
               onChange={event => setSectionDraft({ ...sectionDraft, columns: { ...sectionDraft.columns, space: Number(event.target.value) } })} />
-            {sectionDraft.columns.equalWidth === false && <Typography variant="caption">Captured unequal-width columns are retained. Preview approximates equal widths and blocks printing.</Typography>}
+            {sectionDraft.columns.equalWidth === false && <Typography variant="caption">Captured unequal-width columns are measured at their actual widths. Invalid widths refuse printing.</Typography>}
+            <TextField label="Page-number restart" type="number" value={sectionDraft.pageNumbering?.start ?? ''}
+              helperText="Leave empty to continue sequential numbering. Zero is valid for decimal."
+              onChange={event => {
+                const numbering = { ...sectionDraft.pageNumbering }
+                if (event.target.value === '') delete numbering.start
+                else numbering.start = Number(event.target.value)
+                setSectionDraft({ ...sectionDraft, pageNumbering: numbering })
+              }} />
+            <FormControl><InputLabel>Page-number format</InputLabel><Select<string> label="Page-number format"
+              inputProps={{ 'aria-label': 'Page-number format' }}
+              value={sectionDraft.pageNumbering?.format ?? ''}
+              onChange={event => {
+                const numbering = { ...sectionDraft.pageNumbering }
+                if (event.target.value === '') delete numbering.format
+                else numbering.format = event.target.value as NonNullable<WordSectionPageNumbering['format']>
+                setSectionDraft({ ...sectionDraft, pageNumbering: numbering })
+              }}>
+              <MenuItem value="">Inherit</MenuItem><MenuItem value="decimal">1, 2, 3</MenuItem>
+              <MenuItem value="decimalZero">01, 02, 03</MenuItem>
+              <MenuItem value="upperRoman">I, II, III</MenuItem><MenuItem value="lowerRoman">i, ii, iii</MenuItem>
+              <MenuItem value="upperLetter">A, B, C</MenuItem><MenuItem value="lowerLetter">a, b, c</MenuItem>
+            </Select></FormControl>
           </Box>}
         </DialogContent>
         <DialogActions><Button onClick={() => setSectionDialogOpen(false)}>Cancel</Button><Button onClick={applySectionSettings}>Apply section settings</Button></DialogActions>

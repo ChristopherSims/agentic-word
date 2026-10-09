@@ -20,8 +20,10 @@ import type { OoxmlZipPart } from '../ooxml-zip'
 import { children, name, namespace, raw, escapeXml, parseXml, type XmlNode } from './xml'
 import { appendXmlChildren } from './story-publication'
 import {
-  emuToPixels, pixelsToEmu, isWordImageBinding, isWordImageSize,
-  type WordAnchoredImage, type WordImageBinding, type ImageMediaType
+  emuToPixels, pixelsToEmu, isWordImageBinding, isWordImageSize, isWordAnchorGeometry, wordWrapTexts,
+  MAX_WRAP_DISTANCE_EMU, MAX_EFFECT_EXTENT_EMU, MAX_WRAP_POLYGON_POINTS,
+  type WordAnchorGeometry, type WordWrapText,
+  type WordAnchoredImage, type WordImageBinding, type WordImageRunBinding, type ImageMediaType
 } from '../../shared/ooxml-complex-content'
 import type { ModelNode } from './complex-tables'
 
@@ -30,7 +32,8 @@ const RELATIONSHIPS_NS = new Set([
   'http://schemas.openxmlformats.org/officeDocument/2006/relationships',
   'http://purl.oclc.org/ooxml/officeDocument/relationships'
 ])
-const DRAWING_ML = new Set([
+/** Exported for the anchored drawing adapter (effectLst/polygon work). */
+export const DRAWING_ML = new Set([
   'http://schemas.openxmlformats.org/drawingml/2006/main',
   'http://purl.oclc.org/ooxml/drawingml/main'
 ])
@@ -115,8 +118,9 @@ function declaredMediaType(parts: OoxmlZipPart[], partName: string): ImageMediaT
   return MEDIA_TYPES.find(type => type === value) || null
 }
 
-/** Namespace-URI-aware local-name matcher for DrawingML (prefix-independent). */
-function nsName(node: XmlNode): { local: string; uri: string } {
+/** Namespace-URI-aware local-name matcher for DrawingML (prefix-independent).
+ *  Exported for the anchored drawing adapter. */
+export function nsName(node: XmlNode): { local: string; uri: string } {
   const rawName = 'name' in node ? node.name : ''
   const pieces = rawName.split(':')
   const prefix = pieces.length === 2 ? pieces[0] : ''
@@ -158,6 +162,16 @@ export interface ParsedDrawing {
   extent?: XmlNode
   docPr?: XmlNode
   graphicExtent?: XmlNode
+  /** Bounded wrap/distance/effect geometry; null when outside the subset. */
+  geometry?: WordAnchorGeometry | null
+  /** `wp:effectExtent` element (raw, for bounded ranged edits). */
+  effectExtent?: XmlNode
+  /** `wp:wrapPolygon` element (raw, read-only preserved). */
+  wrapPolygon?: XmlNode
+  /** `pic:spPr` shape properties element (raw, for bounded effect edits). */
+  shapeProperties?: XmlNode
+  /** Existing `a:effectLst` inside `pic:spPr` (raw; unknown content refuses edits). */
+  effectList?: XmlNode
 }
 
 function wrapMode(anchor: XmlNode): WordAnchoredImage['wrap'] {
@@ -166,6 +180,69 @@ function wrapMode(anchor: XmlNode): WordAnchoredImage['wrap'] {
     if (elements(anchor).some(node => nsName(node).local === tag && WORDPROCESSING_DRAWING.has(nsName(node).uri))) return wrap
   }
   return 'square'
+}
+
+const integerAttribute = (node: XmlNode, key: string): number | undefined => {
+  if (!('attribs' in node)) return undefined
+  const value = node.attribs[key]
+  if (value === undefined || !/^-?\d+$/.test(value)) return undefined
+  return Number(value)
+}
+
+/** Parse the bounded wrap/distance/effect geometry of one anchored drawing. */
+function anchorGeometry(anchor: XmlNode, wrapElement: XmlNode | undefined): WordAnchorGeometry | null {
+  const geometry: WordAnchorGeometry = { version: 1 }
+  const distances: Array<keyof NonNullable<WordAnchorGeometry['distance']>> = ['top', 'bottom', 'left', 'right']
+  const distanceKeys: Record<string, string> = { top: 'distT', bottom: 'distB', left: 'distL', right: 'distR' }
+  const distance = {} as NonNullable<WordAnchorGeometry['distance']>
+  let hasDistance = false
+  for (const side of distances) {
+    const value = integerAttribute(anchor, distanceKeys[side])
+    if (value === undefined) continue
+    if (!Number.isInteger(value) || Math.abs(value) > MAX_WRAP_DISTANCE_EMU) return null
+    distance[side] = value
+    hasDistance = true
+  }
+  if (hasDistance && distances.every(side => distance[side] !== undefined)) geometry.distance = distance
+  else if (hasDistance) return null
+  if (wrapElement && 'attribs' in wrapElement) {
+    const wrapText = wrapElement.attribs.wrapText
+    if (wrapText !== undefined) {
+      if (!wordWrapTexts.includes(wrapText as WordWrapText)) return null
+      geometry.wrapText = wrapText as WordWrapText
+    }
+  }
+  const effect = elements(anchor).find(node => nsName(node).local === 'effectExtent' && WORDPROCESSING_DRAWING.has(nsName(node).uri))
+  if (effect) {
+    const sides: Array<keyof NonNullable<WordAnchorGeometry['effectExtent']>> = ['left', 'top', 'right', 'bottom']
+    const keys: Record<keyof NonNullable<WordAnchorGeometry['effectExtent']>, string> =
+      { left: 'l', top: 't', right: 'r', bottom: 'b' }
+    const extent = {} as NonNullable<WordAnchorGeometry['effectExtent']>
+    for (const side of sides) {
+      const value = integerAttribute(effect, keys[side])
+      if (value === undefined || Math.abs(value) > MAX_EFFECT_EXTENT_EMU) return null
+      extent[side] = value
+    }
+    geometry.effectExtent = extent
+  }
+  // wp:wrapPolygon is a child of wp:wrapTight/wp:wrapThrough, not of wp:anchor.
+  const polygon = (wrapElement ? elements(wrapElement) : [])
+    .find(node => nsName(node).local === 'wrapPolygon' && WORDPROCESSING_DRAWING.has(nsName(node).uri))
+  if (polygon) {
+    const start = elements(polygon).find(node => nsName(node).local === 'start')
+    const width = start ? integerAttribute(start, 'x') : undefined
+    const height = start ? integerAttribute(start, 'y') : undefined
+    if (width === undefined || height === undefined || width < 0 || height < 0) return null
+    const points = [{ x: width, y: height }]
+    for (const line of elements(polygon).filter(node => nsName(node).local === 'lineTo')) {
+      const x = integerAttribute(line, 'x'), y = integerAttribute(line, 'y')
+      if (x === undefined || y === undefined) return null
+      points.push({ x, y })
+      if (points.length > MAX_WRAP_POLYGON_POINTS) return null
+    }
+    geometry.polygon = { width, height, points }
+  }
+  return isWordAnchorGeometry(geometry) ? geometry : null
 }
 
 /** Exported for the advanced image adapter (mixed paragraphs, anchored edits). */
@@ -195,18 +272,31 @@ export function parseDrawing(drawing: XmlNode): ParsedDrawing | null {
   const graphicExtent = graphicExtents.length === 1 ? graphicExtents[0] : undefined
   const geoms = deepFind(pictures[0], 'prstGeom', DRAWING_ML)
   const shapeRect = geoms.length === 1 && 'attribs' in geoms[0] && geoms[0].attribs.prst === 'rect'
+  const shapeProperties = elements(pictures[0]).find(node =>
+    nsName(node).local === 'spPr' && PICTURE_ML.has(nsName(node).uri))
+  const effectList = shapeProperties && elements(shapeProperties).find(node =>
+    nsName(node).local === 'effectLst' && DRAWING_ML.has(nsName(node).uri))
   const anchorChild = (locals: string[]) => elements(container).find(node =>
     WORDPROCESSING_DRAWING.has(nsName(node).uri) && locals.includes(nsName(node).local))
+  const wrapElement = anchored ? anchorChild(['wrapNone', 'wrapSquare', 'wrapTight', 'wrapThrough', 'wrapTopAndBottom']) : undefined
+  const geometry = anchored ? anchorGeometry(container, wrapElement) : undefined
   return { anchored, external: false, relationshipId: embed, widthEmu: cx, heightEmu: cy, alt,
     wrap: anchored ? wrapMode(container) : 'none',
     behindDoc: anchored && 'attribs' in container ? container.attribs.behindDoc === '1' : false,
     shapeRect,
     ...(anchored ? {
       anchor: container,
-      wrapElement: anchorChild(['wrapNone', 'wrapSquare', 'wrapTight', 'wrapThrough', 'wrapTopAndBottom']),
+      wrapElement,
       positionH: anchorChild(['positionH']),
-      positionV: anchorChild(['positionV'])
+      positionV: anchorChild(['positionV']),
+      geometry,
+      effectExtent: elements(container).find(node =>
+        nsName(node).local === 'effectExtent' && WORDPROCESSING_DRAWING.has(nsName(node).uri)),
+      wrapPolygon: (wrapElement ? elements(wrapElement) : []).find(node =>
+        nsName(node).local === 'wrapPolygon' && WORDPROCESSING_DRAWING.has(nsName(node).uri))
     } : {}),
+    ...(shapeProperties ? { shapeProperties } : {}),
+    ...(effectList ? { effectList } : {}),
     extent, docPr, graphicExtent }
 }
 
@@ -373,14 +463,53 @@ export interface NewImageResult {
   binding: WordImageBinding
 }
 
+/** Exported for the anchored drawing adapter (track 4 insertions). */
+export interface AllocatedImage {
+  id: string
+  partName: string
+  mediaType: ImageMediaType
+  bytes: Buffer
+  checksum: string
+  cx: number
+  cy: number
+  alt?: string
+  docPrId: number
+}
+
 /**
- * Allocate a new collision-checked media part plus relationship for an
- * inserted image and render its paragraph. Strict (purl.oclc.org) packages
- * are refused: generated drawing namespaces are Transitional-only. The
- * caller's model node is never mutated.
+ * Allocate a collision-checked `wp:docPr` drawing-element id for the given
+ * document part: every existing `docPr` id is scanned and the next free id
+ * above the maximum is returned. Refuses when the id space or the scan
+ * budget is exhausted. Deterministic: the same document yields the same id.
  */
-export function renderNewImageParagraph(node: ModelNode, ctx: ImagePackageContext): NewImageResult {
-  if (node.type !== 'image' || node.attrs?.wordImage != null) throw new Error('New Word images must be unbound')
+export function reserveDocPrId(documentXml: string): number {
+  const pattern = /<(?:[^\s<>:/]+:)?docPr\s[^>]*?\bid\s*=\s*["'](\d+)["']/g
+  let max = 0
+  let seen = 0
+  for (let match = pattern.exec(documentXml); match; match = pattern.exec(documentXml)) {
+    if (++seen > 100000) throw new Error('Word docPr identifier budget exceeded')
+    const id = Number(match[1])
+    if (Number.isSafeInteger(id) && id > max) max = id
+  }
+  if (max >= 4294967295) throw new Error('Word docPr identifier space exhausted')
+  return max + 1
+}
+// Body, story and note contexts can share the same owned candidate parts.
+const candidateDrawingIds = new WeakMap<OoxmlZipPart[], number>()
+
+/**
+ * Verify an unbound model image and allocate a collision-checked media part,
+ * relationship and content-type entry. Strict (purl.oclc.org) packages are
+ * refused: generated drawing namespaces are Transitional-only. Existing
+ * package entries are never replaced. Pure with respect to the model node.
+ */
+/** Exported for the anchored drawing adapter; semantics unchanged. */
+export function allocateImageMedia(node: ModelNode, ctx: ImagePackageContext, docPrId?: number): AllocatedImage {
+  if (node.attrs?.wordImage != null || node.attrs?.wordImageRun != null) throw new Error('New Word images must be unbound')
+  if (docPrId !== undefined &&
+    (!Number.isInteger(docPrId) || docPrId < 1 || docPrId > 4294967295)) {
+    throw new Error('Invalid Word docPr identifier')
+  }
   if (ctx.wordNamespace.includes('purl.oclc.org')) throw new Error('Strict Word packages do not accept new images yet')
   const src = String(node.attrs?.src || '')
   const match = src.match(/^data:(image\/(?:png|jpeg|gif|webp));base64,([a-zA-Z0-9+/=]+)$/)
@@ -423,21 +552,79 @@ export function renderNewImageParagraph(node: ModelNode, ctx: ImagePackageContex
     typesPart.data = Buffer.from(appendXmlChildren(typesXml,
       `<${typeChild} Extension="${extension}" ContentType="${mediaType}"/>`))
   }
-  const cx = pixelsToEmu(width), cy = pixelsToEmu(height)
+  const packageNext = reserveDocPrId(ctx.parts.filter(part => part.name.startsWith('word/') &&
+    part.name.endsWith('.xml')).map(part => part.data.toString('utf8')).join('\n'))
+  const allocatedDocPrId = Math.max(docPrId ?? counter + 1000, packageNext,
+    (candidateDrawingIds.get(ctx.parts) ?? 0) + 1)
+  if (allocatedDocPrId > 4294967295) throw new Error('Word docPr identifier space exhausted')
+  candidateDrawingIds.set(ctx.parts, allocatedDocPrId)
+  return { id, partName, mediaType, bytes, checksum: digest(bytes),
+    cx: pixelsToEmu(width), cy: pixelsToEmu(height), alt, docPrId: allocatedDocPrId }
+}
+
+/**
+ * Generated `a:graphic` picture payload shared by inline and anchored
+ * containers (the container element differs; the picture is identical).
+ * Exported for the anchored drawing adapter.
+ */
+export function pictureGraphicXml(allocated: AllocatedImage, ctx: ImagePackageContext,
+  effectLstXml?: string): string {
+  const { id, partName, cx, cy, alt } = allocated
   const descr = alt !== undefined ? ` descr="${escapeXml(alt)}"` : ''
-  const binding: WordImageBinding = { version: 1, relationshipId: id, partName, checksum: digest(bytes),
-    mediaType, widthEmu: cx, heightEmu: cy, ...(alt !== undefined ? { alt } : {}) }
-  const paragraph = `<w:p><w:r><w:drawing>` +
-    `<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0">` +
-    `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>` +
-    `<wp:docPr id="${counter + 1000}" name="${escapeXml(id)}"${descr}/><wp:cNvGraphicFramePr/>` +
-    `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
+  return `<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">` +
     `<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
     `<pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
     `<pic:nvPicPr><pic:cNvPr id="0" name="${escapeXml(partName.split('/').pop()!)}"${descr}/><pic:cNvPicPr/></pic:nvPicPr>` +
     `<pic:blipFill><a:blip xmlns:r="${escapeXml(ctx.relationshipNamespace)}" r:embed="${id}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+    // CT_ShapeProperties order: xfrm, geometry, [fill], [ln], effectLst.
     `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm>` +
-    `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic>` +
-    `</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>`
-  return { paragraph, binding }
+    `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>${effectLstXml ?? ''}</pic:spPr></pic:pic>` +
+    `</a:graphicData></a:graphic>`
+}
+
+/** Generated `w:drawing` payload for an allocated inline image. */
+function inlineDrawingXml(allocated: AllocatedImage, ctx: ImagePackageContext): string {
+  const { id, cx, cy, alt, docPrId } = allocated
+  const descr = alt !== undefined ? ` descr="${escapeXml(alt)}"` : ''
+  return `<wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" distT="0" distB="0" distL="0" distR="0">` +
+    `<wp:extent cx="${cx}" cy="${cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/>` +
+    `<wp:docPr id="${docPrId}" name="${escapeXml(id)}"${descr}/><wp:cNvGraphicFramePr/>` +
+    pictureGraphicXml(allocated, ctx) + `</wp:inline>`
+}
+
+/**
+ * Allocate a new collision-checked media part plus relationship for an
+ * inserted image and render its paragraph. The caller's model node is never
+ * mutated.
+ */
+export function renderNewImageParagraph(node: ModelNode, ctx: ImagePackageContext): NewImageResult {
+  if (node.type !== 'image') throw new Error('New Word images must be unbound')
+  const allocated = allocateImageMedia(node, ctx)
+  const binding: WordImageBinding = { version: 1, relationshipId: allocated.id, partName: allocated.partName,
+    checksum: allocated.checksum, mediaType: allocated.mediaType, widthEmu: allocated.cx, heightEmu: allocated.cy,
+    ...(allocated.alt !== undefined ? { alt: allocated.alt } : {}) }
+  return { paragraph: `<w:p><w:r><w:drawing>${inlineDrawingXml(allocated, ctx)}</w:drawing></w:r></w:p>`, binding }
+}
+
+export interface NewInlineDrawingResult {
+  /** Generated `w:r` drawing run for insertion into a captured paragraph. */
+  run: string
+  /** Derived durable run-level binding for the published package. */
+  binding: WordImageRunBinding
+}
+
+/**
+ * Allocate verified media for an inserted inline drawing inside a captured
+ * paragraph and render its run. `runOrdinal` is the physical run position the
+ * caller assembles it at; provenance is derived, never renderer-supplied.
+ */
+export function renderNewInlineDrawingRun(node: ModelNode, ctx: ImagePackageContext,
+  runOrdinal: number): NewInlineDrawingResult {
+  if (node.type !== 'inlineImage') throw new Error('New inline drawings must be inlineImage nodes')
+  if (!Number.isInteger(runOrdinal) || runOrdinal < 0 || runOrdinal > 255) throw new Error('Invalid Word image run ordinal')
+  const allocated = allocateImageMedia(node, ctx)
+  const binding: WordImageRunBinding = { version: 1, runOrdinal, relationshipId: allocated.id,
+    partName: allocated.partName, checksum: allocated.checksum, mediaType: allocated.mediaType,
+    widthEmu: allocated.cx, heightEmu: allocated.cy, ...(allocated.alt !== undefined ? { alt: allocated.alt } : {}) }
+  return { run: `<w:r><w:drawing>${inlineDrawingXml(allocated, ctx)}</w:drawing></w:r>`, binding }
 }

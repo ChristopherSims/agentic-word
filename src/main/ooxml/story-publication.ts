@@ -86,6 +86,62 @@ function publishTypedPart(parts: OoxmlZipPart[], baseName: string, bytes: Buffer
     `<${childName(typeRoot, 'Override')} PartName="/${filename}" ContentType="${escapeXml(contentType)}"/>`))
   return id
 }
+/** A relationship allocated inside a newly published story part's own `.rels`. */
+export interface StoryPartRelationship {
+  /** Caller-allocated, deterministic id (e.g. `lexicon-story-image-1`). */
+  id: string
+  type: string
+  /** Package-relative target resolved against `word/` (e.g. `media/image1.png`). */
+  target: string
+}
+
+/**
+ * Create the relationships part of a *newly published* story part with the
+ * exact pre-allocated relationship entries (source-bound images resolve
+ * through the story part's own graph, never through document.xml.rels).
+ *
+ * Fail-closed guarantees: the story part must already exist in the package,
+ * the relationships part must not exist yet (captured graphs are never
+ * modified), ids must be unique and safe, targets must be safe relative
+ * paths that resolve to existing package parts, and external targets are
+ * unrepresentable. Returns the created relationships part name.
+ */
+export function publishStoryRelationshipsPart(parts: OoxmlZipPart[], partName: string,
+  relationships: StoryPartRelationship[]): string {
+  if (!/^word\/[a-zA-Z0-9_-]+\.xml$/.test(partName)) throw new Error('Invalid Word story part name')
+  const part = parts.find(item => item.name === partName)
+  if (!part) throw new Error('Word story part is missing from the package')
+  const relsName = `word/_rels/${partName.slice('word/'.length)}.rels`
+  if (parts.some(item => item.name === relsName)) {
+    throw new Error('Word story relationships already exist; captured graphs are never modified')
+  }
+  if (!relationships.length) throw new Error('Word story relationships part requires at least one entry')
+  const ids = new Set<string>()
+  const entries = relationships.map(relationship => {
+    if (!relationship || typeof relationship !== 'object') throw new Error('Invalid Word story relationship')
+    const { id, type, target } = relationship
+    if (typeof id !== 'string' || !/^lexicon-story-[a-z0-9-]{1,64}$/.test(id) || ids.has(id)) {
+      throw new Error('Invalid or duplicate Word story relationship id')
+    }
+    ids.add(id)
+    if (typeof type !== 'string' || !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s"]{1,256}$/.test(type)) {
+      throw new Error('Invalid Word story relationship type')
+    }
+    if (typeof target !== 'string' || !target || target.startsWith('/') ||
+      /\\|[?#%]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || /[\u0000-\u0020]/.test(target) ||
+      target.split('/').some(piece => !piece || piece === '.' || piece === '..')) {
+      throw new Error('Unsafe Word story relationship target')
+    }
+    const resolved = posix.normalize(posix.join('word', target))
+    if (resolved === '..' || resolved.startsWith('../') || !parts.some(item => item.name === resolved)) {
+      throw new Error('Word story relationship target is missing from the package')
+    }
+    return `<Relationship Id="${id}" Type="${escapeXml(type)}" Target="${escapeXml(target)}"/>`
+  })
+  parts.push({ name: relsName, data: Buffer.from(`<Relationships xmlns="${relNs}">${entries.join('')}</Relationships>`) })
+  return relsName
+}
+
 /**
  * Canonical section metadata describing the body-level section after new
  * stories were published on it: every published story becomes an explicit

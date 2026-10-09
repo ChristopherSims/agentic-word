@@ -30,7 +30,7 @@ import { children, name, raw, type XmlNode } from './xml'
 import { documentContext, type DocumentContext } from './section-authoring'
 import { importSections, renderSectionPr, storyRelationshipIds } from './sections'
 import {
-  isWordSections, sameSectionSemantics,
+  isWordSections, normalizePageNumbering, sameSectionSemantics,
   type WordSection, type WordSectionStorySlot, type WordSections
 } from '../../shared/ooxml-sections'
 
@@ -420,6 +420,21 @@ function verify(output: Buffer, before: StructuralSectionInput, preparation: Str
     if ((actual.breakType ?? null) !== (requested.breakType ?? null) ||
       JSON.stringify(actual.columns ?? null) !== JSON.stringify(requested.columns ?? null)) {
       throw new Error('Word structural edit output does not match the acknowledged snapshot')
+    }
+    // Declared page numbering is verified only when the snapshot manages it;
+    // unmanaged sections keep their raw `w:pgNumType` bytes (legacy catalogs).
+    if (requested.pageNumbering !== undefined &&
+      JSON.stringify(normalizePageNumbering(actual.pageNumbering)) !==
+      JSON.stringify(normalizePageNumbering(requested.pageNumbering))) {
+      throw new Error('Word structural edit output page numbering does not match the acknowledged snapshot')
+    }
+    // The opaque marker is imported source truth and must match exactly;
+    // clearing it to smuggle a managed edit over opaque bytes is refused.
+    if ((actual.pageNumberingOpaque === true) !== (requested.pageNumberingOpaque === true)) {
+      throw new Error('Word structural edit output page numbering opacity does not match the acknowledged snapshot')
+    }
+    if (JSON.stringify(actual.pageNumberingChapter ?? null) !== JSON.stringify(requested.pageNumberingChapter ?? null)) {
+      throw new Error('Word structural edit output chapter page numbering does not match the acknowledged snapshot')
     }
     if (requested.titlePage !== undefined && (actual.titlePage ?? false) !== requested.titlePage) {
       throw new Error('Word structural edit output title-page flag does not match the acknowledged snapshot')
