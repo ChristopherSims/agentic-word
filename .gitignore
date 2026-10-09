@@ -67,3 +67,13 @@ docs/
 examples
 
 !INSTALLER_GUIDE.md
+
+# Track only the OOXML migration plan and its implementation support matrix.
+!docs/
+docs/*
+!docs/ooxml-migration-plan.md
+!docs/ooxml-compatibility-matrix.md
+
+# Generated, isolated Word reference-render evidence (not application source).
+/tmp/word-authoring-render-*/
+/tmp/ooxml-package-*/

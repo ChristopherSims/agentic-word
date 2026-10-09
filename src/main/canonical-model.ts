@@ -2,7 +2,7 @@ import { getSchema, Node, mergeAttributes } from '@tiptap/core'
 import { StarterKit } from '@tiptap/starter-kit'
 import { Underline } from '@tiptap/extension-underline'
 import { Link } from '@tiptap/extension-link'
-import { Image } from '@tiptap/extension-image'
+import { CanonicalImage, CanonicalInlineImage, CanonicalAnchoredInlineImage, WordRunMark } from '../shared/ooxml-image'
 import { PortableTable } from '../shared/portable-table'
 import { TableRow } from '@tiptap/extension-table-row'
 import { TableCell } from '@tiptap/extension-table-cell'
@@ -10,13 +10,25 @@ import { TableHeader } from '@tiptap/extension-table-header'
 import { TextStyle } from '@tiptap/extension-text-style'
 import { Color } from '@tiptap/extension-color'
 import { FontFamily } from '@tiptap/extension-font-family'
-import { Highlight } from '@tiptap/extension-highlight'
+import { WordHighlight, isWordHighlightToken } from '../shared/ooxml-run-highlight'
+import { WordRunLanguageMark, isWordLanguageTag } from '../shared/ooxml-run-language'
 import { TextAlign } from '@tiptap/extension-text-align'
 import { DOMSerializer, type DOMOutputSpec, type Node as PmNode } from '@tiptap/pm/model'
 import { FontSize, PageBreak, CommentMark } from '../renderer/extensions'
 import { RevisionHistory } from '../renderer/extensions/revision-history'
 import { BlockIdentities, isBlockIdentity } from '../shared/block-identities'
-import { WordSourceReferences, WordPreservedBlock } from '../shared/word-fidelity'
+import { WordSourceReferences, WordPreservedBlock, WordNoteBody } from '../shared/word-fidelity'
+import { isWordStyleId, isWordParagraphFormat, isWordPageLayout } from '../shared/word-formatting'
+import { isWordStories } from '../shared/word-stories'
+import { isWordSections } from '../shared/ooxml-sections'
+import { isWordNumbering, isWordNumberingLabel } from '../shared/ooxml-numbering'
+import { isWordStyleDisplay, isWordStyleSummary } from '../shared/ooxml-style-metadata'
+import {
+  isWordTableLayout, isWordImageBinding, isWordNotes, isWordImageSize, isWordImageParagraph,
+  isWordAnchoredImage, isWordImageRunBinding, isWordAnchoredRunImage, isWordNoteBodyRef,
+  wordAnchorSafeWraps, MAX_ANCHOR_OFFSET_EMU
+} from '../shared/ooxml-complex-content'
+import { isWordAnnotations, isWordFields } from '../shared/ooxml-annotations'
 import {
   NamedStyles, SectionBreak, Citation, CitationSource, Bibliography, CompatibilityMetadata,
   AssetManifest, AssetEntry, AssetReferences,
@@ -32,14 +44,17 @@ const FootnoteReference = Node.create({
 })
 const FootnoteContent = Node.create({
   name: 'footnoteContent', group: 'block', content: 'inline*', defining: true,
-  addAttributes: () => ({ id: { default: null }, number: { default: 1 } }),
+  // notePart: ordinal of this part inside a multi-paragraph note body.
+  addAttributes: () => ({ id: { default: null }, number: { default: 1 }, notePart: { default: null, rendered: false } }),
   renderHTML: ({ HTMLAttributes }) => ['div', mergeAttributes({ class: 'footnote-content', 'data-footnote-id': HTMLAttributes.id }, HTMLAttributes), 0]
 })
 const schema = getSchema([
   StarterKit.configure({ heading: { levels: [1, 2, 3] } }), Underline,
-  Link.configure({ openOnClick: false }), Image.configure({ allowBase64: true }),
+  Link.configure({ openOnClick: false }), CanonicalImage.configure({ allowBase64: true }),
+  CanonicalInlineImage.configure({ allowBase64: true }), CanonicalAnchoredInlineImage.configure({ allowBase64: true }),
+  WordRunMark, WordNoteBody,
   PortableTable, TableRow, TableCell, TableHeader, TextStyle, Color, FontFamily,
-  FontSize, Highlight.configure({ multicolor: true }), TextAlign.configure({ types: ['heading', 'paragraph'] }),
+  FontSize, WordHighlight.configure({ multicolor: true }), WordRunLanguageMark, TextAlign.configure({ types: ['heading', 'paragraph'] }),
   FootnoteReference, FootnoteContent, PageBreak, CommentMark, RevisionHistory, BlockIdentities,
   NamedStyles, SectionBreak, Citation, CitationSource, Bibliography, CompatibilityMetadata,
   AssetManifest, AssetEntry, AssetReferences, WordSourceReferences, WordPreservedBlock
@@ -117,7 +132,7 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
     const fields = mark ? ['type', 'attrs'] : type === 'text' ? ['type', 'text', 'marks'] : ['type', 'attrs', 'content', 'marks']
     if (Object.keys(value).some(key => !fields.includes(key))) throw new Error('Unsupported canonical model field')
     for (const [key, entry] of Object.entries((value.attrs ?? {}) as Record<string, unknown>)) {
-      if (!Object.prototype.hasOwnProperty.call(definition.spec.attrs ?? {}, key)) throw new Error('Unsupported canonical model attribute')
+      if (!Object.prototype.hasOwnProperty.call(definition.spec.attrs ?? {}, key)) throw new Error(`Unsupported canonical model attribute: ${type}.${key}`)
       if (key === 'blockId' && entry !== null) {
         if (!isBlockIdentity(entry) || identities.has(entry)) throw new Error('Invalid or duplicate canonical block identity')
         identities.add(entry)
@@ -160,6 +175,50 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
       if (entry !== null && key === 'byteSize' && !isAssetByteSize(entry)) throw new Error('Invalid canonical asset byte size')
       if (entry !== null && key === 'checksum' && !isAssetChecksum(entry)) throw new Error('Invalid canonical checksum')
       if (entry !== null && key === 'wordBlock' && (!Number.isInteger(entry) || (entry as number) < 0 || (entry as number) > 10000)) throw new Error('Invalid Word source reference')
+      if (entry !== null && key === 'wordStyleId' && !isWordStyleId(entry)) throw new Error('Invalid Word style identity')
+      if (entry !== null && key === 'wordPalette' && !isWordHighlightToken(entry)) throw new Error('Invalid Word highlight token')
+      if (entry !== null && type === 'wordLanguage' && ['latin', 'eastAsia', 'bidi'].includes(key) &&
+        !isWordLanguageTag(entry)) throw new Error('Invalid Word run language')
+      if (entry !== null && key === 'wordParagraphFormat' && !isWordParagraphFormat(entry)) throw new Error('Invalid Word paragraph formatting')
+      if (entry !== null && key === 'wordPageLayout' && !isWordPageLayout(entry)) throw new Error('Invalid Word page layout')
+      if (entry !== null && key === 'wordSections' && !isWordSections(entry)) throw new Error('Invalid Word sections')
+      if (entry !== null && key === 'wordNumbering' && !isWordNumbering(entry)) throw new Error('Invalid Word numbering reference')
+      if (entry !== null && key === 'wordNumberingLabel' && !isWordNumberingLabel(entry)) throw new Error('Invalid Word numbering label')
+      if (entry !== null && key === 'wordStyleDisplay' && !isWordStyleDisplay(entry)) throw new Error('Invalid Word style display metadata')
+      if (entry !== null && key === 'wordStyles' && !isWordStyleSummary(entry)) throw new Error('Invalid Word style summary')
+      if (entry !== null && key === 'wordTableLayout' && !isWordTableLayout(entry)) throw new Error('Invalid Word table layout')
+      if (entry !== null && key === 'wordImageRuns' && !isWordImageParagraph(entry)) throw new Error('Invalid Word image paragraph binding')
+      if (entry !== null && key === 'wordAnchorStandalone' && !isWordAnchoredImage(entry)) throw new Error('Invalid Word anchored image binding')
+      if (entry !== null && key === 'wordNoteBody' && !isWordNoteBodyRef(entry)) throw new Error('Invalid Word note body binding')
+      if (entry !== null && key === 'wordImageRun' && !isWordImageRunBinding(entry)) throw new Error('Invalid Word image run binding')
+      if (entry !== null && key === 'wordAnchorRun' && !isWordAnchoredRunImage(entry)) throw new Error('Invalid Word anchored run binding')
+      if (entry !== null && key === 'runOrdinal' &&
+        (!Number.isInteger(entry) || (entry as number) < 0 || (entry as number) > 10000)) throw new Error('Invalid Word run ordinal')
+      if (entry !== null && key === 'wrap' && !wordAnchorSafeWraps.includes(entry as never)) throw new Error('Invalid Word anchor wrap')
+      if (entry !== null && key === 'behindDoc' && typeof entry !== 'boolean') throw new Error('Invalid Word anchor flag')
+      if (entry !== null && ['positionH', 'positionV'].includes(key)) {
+        const position = entry as Record<string, unknown>
+        const alignments = key === 'positionH'
+          ? ['left', 'center', 'right', 'inside', 'outside'] : ['top', 'center', 'bottom', 'inside', 'outside']
+        const valid = !!position && typeof position === 'object' && !Array.isArray(position) &&
+          ((Object.keys(position).length === 1 && typeof position.align === 'string' && alignments.includes(position.align)) ||
+            (Object.keys(position).length === 1 && Number.isInteger(position.offsetEmu) &&
+              Math.abs(position.offsetEmu as number) <= MAX_ANCHOR_OFFSET_EMU))
+        if (!valid) throw new Error('Invalid Word anchor position')
+      }
+      if (entry !== null && key === 'wordRepeatHeader' && typeof entry !== 'boolean') throw new Error('Invalid Word repeat-header flag')
+      if (entry !== null && key === 'wordImage' && !isWordImageBinding(entry)) throw new Error('Invalid Word image binding')
+      if (entry !== null && key === 'wordNotes' && !isWordNotes(entry)) throw new Error('Invalid Word notes metadata')
+      if (entry !== null && key === 'wordAnnotations' && !isWordAnnotations(entry)) throw new Error('Invalid Word annotation catalog')
+      if (entry !== null && key === 'wordFields' && !isWordFields(entry)) throw new Error('Invalid Word field catalog')
+      if (entry !== null && ['image', 'inlineImage', 'anchoredImage'].includes(type) &&
+          ['width', 'height'].includes(key) && !isWordImageSize(entry)) {
+        throw new Error('Invalid canonical image size')
+      }
+      if (entry !== null && key === 'wordStories') {
+        if (!isWordStories(entry)) throw new Error('Invalid Word stories')
+        entry.stories.forEach(story => { if (story.model) canonicalModelJSON(story.model) })
+      }
       if (typeof entry === 'string' && key === 'label' && !isMetadataText(entry, 500)) throw new Error('Invalid canonical asset label')
     }
     if (type === 'image') {

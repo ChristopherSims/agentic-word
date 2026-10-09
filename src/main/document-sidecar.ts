@@ -66,11 +66,10 @@ export async function loadSidecar(filePath: string, bytes: Buffer): Promise<{ si
   return { warnings }
 }
 
-/** Publish a hash-bound pair. A staged sidecar can recover an interrupted second rename. */
-export async function saveWithSidecar(
+/** Validate metadata ownership and serialize before any package publication. */
+export async function prepareSidecarPublication(
   filePath: string, bytes: string | Buffer, html: string, snapshot: DocumentSnapshot | undefined,
-  publish: () => Promise<void>
-): Promise<void> {
+) {
   snapshot = snapshot ? structuredClone(snapshot) : undefined
   const path = sidecarPath(filePath)
   const pendingPath = `${path}.pending`
@@ -93,6 +92,15 @@ export async function saveWithSidecar(
   const serialized = JSON.stringify(sidecar)
   if (Buffer.byteLength(serialized) > MAX_BYTES) throw new Error('Structured document sidecar exceeds its size limit')
   parse(serialized)
+  return { path, pendingPath, existing, pending, serialized }
+}
+
+/** Publish a hash-bound pair. A staged sidecar can recover an interrupted second rename. */
+export async function saveWithSidecar(
+  filePath: string, bytes: string | Buffer, html: string, snapshot: DocumentSnapshot | undefined,
+  publish: () => Promise<void>
+): Promise<void> {
+  const { path, pendingPath, existing, pending, serialized } = await prepareSidecarPublication(filePath, bytes, html, snapshot)
   await atomicWriteFile(pendingPath, serialized, !pending)
   await publish()
   await atomicWriteFile(path, serialized, !existing)

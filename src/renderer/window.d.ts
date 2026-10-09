@@ -50,6 +50,12 @@ declare global {
         context: () => Promise<unknown>
         coverage: (runId: string) => Promise<unknown>
       }
+      ooxmlMutation: {
+        prepare: (request: import('../shared/ooxml-mutation').OoxmlMutationDomainRequest) =>
+          Promise<import('../shared/ooxml-mutation').OoxmlMutationPrepareResult>
+        apply: (targetPath: string) => Promise<import('../shared/ooxml-mutation').OoxmlMutationApplyResult>
+        cancel: () => Promise<import('../shared/ooxml-mutation').OoxmlMutationCancelResult>
+      }
       liveMcp: {
         startTransport: (authorize: boolean) => Promise<{ enabled: boolean; connectionFile?: string; documentId?: string }>
         stopTransport: () => Promise<{ enabled: boolean }>
@@ -305,7 +311,7 @@ declare global {
         saveAsDialog: (formats?: Array<{ name: string; extensions: string[] }>) => Promise<string | null>
         importDocx: (filePath: string) => Promise<import('../shared/document-sidecar').OpenedDocument | null>
         saveFile: (filePath: string, content: string, snapshot?: import('../shared/document-sidecar').DocumentSnapshot) => Promise<boolean>
-        exportPdf: (filePath: string) => Promise<FileExportResult>
+        exportPdf: (filePath: string, measuredPrintHtml?: string) => Promise<FileExportResult>
         exportMarkdown: (filePath: string, content: string) => Promise<FileExportResult>
         exportEpub: (filePath: string, content: string) => Promise<FileExportResult>
         openImageDialog: () => Promise<string | null>

@@ -1,5 +1,5 @@
-import React, { useMemo, type FC } from 'react'
-import { type Editor } from '@tiptap/react'
+import React, { type FC } from 'react'
+import { type Editor, useEditorState } from '@tiptap/react'
 import { Box, IconButton, Tooltip, Divider, Select, MenuItem, ToggleButton, ToggleButtonGroup, Chip, FormControl } from '@mui/material'
 import NoteAddIcon from '@mui/icons-material/NoteAdd'
 import FolderOpenIcon from '@mui/icons-material/FolderOpen'
@@ -40,6 +40,7 @@ import PrintIcon from '@mui/icons-material/Print'
 import DifferenceIcon from '@mui/icons-material/Difference'
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
 import { useAppStore } from '../store/app-store'
+import { useShallow } from 'zustand/react/shallow'
 
 interface ToolbarProps {
   editor: Editor | null
@@ -57,23 +58,32 @@ const TTip = ({ title, children }: { title: string; children: React.ReactElement
 
 export const Toolbar: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
   const { toggleChatSidebar, setVcsPanelOpen, setVcsPanelView,
-    pendingChanges, setFindBarOpen, findBarOpen } = useAppStore()
-  const pendingCount = pendingChanges.filter((c) => c.status === 'pending').length
+    pendingCount, setFindBarOpen, findBarOpen } = useAppStore(useShallow(state => ({
+      toggleChatSidebar: state.toggleChatSidebar, setVcsPanelOpen: state.setVcsPanelOpen,
+      setVcsPanelView: state.setVcsPanelView, setFindBarOpen: state.setFindBarOpen,
+      findBarOpen: state.findBarOpen,
+      pendingCount: state.pendingChanges.filter(change => change.status === 'pending').length
+    })))
 
-  // P1-P5: Memoize editor.getAttributes() reads — recompute only when selection changes
-  const editorSelection = editor?.state.selection
-  const { currentFontFamily, currentFontSize, currentColor, currentHighlight, headingFmt } = useMemo(() => {
-    if (!editor) {
-      return { currentFontFamily: '', currentFontSize: '', currentColor: '#000000', currentHighlight: '#ffff00', headingFmt: '' }
-    }
-    const currentFontFamily = editor.getAttributes('textStyle').fontFamily || ''
-    const currentFontSize = editor.getAttributes('textStyle').fontSize || ''
-    const currentColor = editor.getAttributes('textStyle').color || '#000000'
-    const currentHighlight = editor.getAttributes('highlight').color || '#ffff00'
-    const headingFmt = editor.isActive('heading') ? `H${editor.getAttributes('heading').level}` : ''
-    return { currentFontFamily, currentFontSize, currentColor, currentHighlight, headingFmt }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, editorSelection])
+  // Subscribe to displayed formatting, not every cursor move or content update.
+  const toolbarState = useEditorState({
+    editor,
+    selector: ({ editor: current }) => ({
+      currentFontFamily: current?.getAttributes('textStyle').fontFamily || '',
+      currentFontSize: current?.getAttributes('textStyle').fontSize || '',
+      currentColor: current?.getAttributes('textStyle').color || '#000000',
+      currentHighlight: current?.getAttributes('highlight').color || '#ffff00',
+      headingFmt: current?.isActive('heading') ? `H${current.getAttributes('heading').level}` : '',
+      active: ['bold', 'italic', 'underline', 'strike', 'bulletList', 'orderedList', 'blockquote', 'table']
+        .map(name => current?.isActive(name) ?? false),
+      headings: [1, 2, 3].map(level => current?.isActive('heading', { level }) ?? false),
+      alignments: ['left', 'center', 'right', 'justify'].map(textAlign => current?.isActive({ textAlign }) ?? false),
+      canUndo: current?.can().undo() ?? false, canRedo: current?.can().redo() ?? false
+    })
+  })
+  const { currentFontFamily, currentFontSize, currentColor, currentHighlight, headingFmt } = toolbarState ?? {
+    currentFontFamily: '', currentFontSize: '', currentColor: '#000000', currentHighlight: '#ffff00', headingFmt: ''
+  }
 
   if (!editor) return <Box sx={{ height: 42, borderBottom: 1, borderColor: 'divider', bgcolor: 'background.paper' }} />
 

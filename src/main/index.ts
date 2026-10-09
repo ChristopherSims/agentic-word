@@ -4,6 +4,7 @@ import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron'
 import { join, dirname, basename, resolve, sep } from 'path'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { DocumentStore } from './document-store'
+import { renderMeasuredPdf } from './ooxml/pdf-output'
 import type { DocumentSnapshot } from '../shared/document-sidecar'
 import { VcsEngine } from './vcs-engine'
 import { createDocumentVcs, currentDocumentVcsId } from './document-vcs'
@@ -28,6 +29,9 @@ import * as collaborationServer from './collab-server'
 import { AgentBridge } from './agent-bridge'
 import { PluginEngine, type PluginManifest } from './plugin-engine'
 import { readFile, writeFile, mkdir, readdir, unlink } from 'fs/promises'
+import { createHash } from 'crypto'
+import { PreparedMutationStore } from './ooxml/prepared-mutation-store'
+import { prepareOoxmlMutation, cancelOoxmlMutation } from './ooxml/prepared-mutation-pipeline'
 import { existsSync, readFileSync } from 'fs'
 import { registerCloudIpcHandlers, cleanupCloudHandlers } from './cloud-ipc-handlers'
 import { isRustAvailable, ping as rustPing, analyzeDocument, searchDocuments, checkLanguage, formatDocument, processDocumentParallel } from './rust-bridge'
@@ -82,6 +86,44 @@ function registerStructuredBackendTools(): void {
 agentBridge.registerTool(structuredEditToolSchema(), async args => {
   const result = await structuredEditor.apply(backendToolDocument(), args, agentBridge.ownedToolSignal())
   return { success: result.status === 'applied', result }
+})
+agentBridge.registerTool({
+  name: 'native_document_edit',
+  description: 'Reviewed native OOXML domain mutation (annotations: comments/revisions/field caches/citation authoring; sections/stories; style catalog). The full prepared target goes through the canonical review queue (Approve then accept in the review list); the reviewed candidate is staged internally and only ever saves to a NEW .docx filename — the original source is never overwritten. Requires explicit approval and a scoped non-protected Word document run.',
+  parameters: { type: 'object', properties: {
+    version: { type: 'number', description: 'Mutation request version (1).' },
+    domain: { type: 'string', enum: ['annotation', 'section', 'style'], description: 'Mutation domain.' },
+    operation: { type: 'object', description: 'annotation domain: comment-create/delete/text/move, revision-resolve, field-cache, citation-author.' },
+    intents: { type: 'object', description: 'section domain: structural intents (sections, dropCarrierBlockIds, newStories, activateEvenStories).' },
+    ops: { type: 'array', description: 'style domain: style catalog edit ops (defineStyle, setStyleMetadata, setStyleProperty, removeStyleProperty, setDocDefaultProperty, removeDocDefaultProperty, setStyleDefault).' }
+  }, required: ['version', 'domain'] }
+}, async args => {
+  const documentId = backendToolDocument()
+  const scope = currentRunScope()!
+  const signal = agentBridge.ownedToolSignal()
+  if (scope.protected || scope.rendererId === null) {
+    throw new Error('Native Word mutation requires a scoped non-protected document run')
+  }
+  const current = docStore.getCurrentFilePath()
+  if (!current || !/\.docx$/i.test(current)) {
+    throw new Error('Native Word mutation requires the scoped document to be the open Word document')
+  }
+  // Identical guard to the ooxml-mutation-prepare IPC: renderer-scoped read on
+  // the exact selected physical source; renderer/tool bytes are never authority.
+  // Cross-document runs are refused: the scoped document path must resolve to
+  // the same physical source as the currently open Word document.
+  const currentResolved = await fileCapabilities.assert(scope.rendererId, current, 'read')
+  const scopedResolved = await fileCapabilities.assert(scope.rendererId, scope.documentPath, 'read')
+  if (currentResolved !== scopedResolved) {
+    throw new Error('Native Word mutation refused: scoped document is not the selected Word source')
+  }
+  await preparedMutationsReady
+  const result = await prepareOoxmlMutation({
+    prepared: preparedMutations, coordinator: structuredEditor,
+    readSnapshot: id => editorDocumentTransport.readSnapshot(id),
+    capturedBaseline: path => docStore.capturedWordBaseline(path)
+  }, { documentId, physicalPath: current, request: args, signal })
+  return { success: result.status === 'prepared', result }
 })
 agentBridge.registerTool({
   name: 'verify_document_citations',
@@ -212,7 +254,17 @@ function liveMcpForDocument(documentId: string): LiveEditorMcpCoordinator {
   return coordinator
 }
 let autoUpdateService: AutoUpdateService | null = null
-const docStore = new DocumentStore()
+const preparedMutations = new PreparedMutationStore(join(app.getPath('userData'), 'ooxml-prepared-mutations'))
+// Restart recovery: persisted candidates re-verify record, blob hashes and the
+// physical source pin; failures are cleared, never trusted.
+const preparedMutationsReady = preparedMutations.recover(async (sourcePath, physicalHash) => {
+  try {
+    const bytes = await readFile(sourcePath)
+    return createHash('sha256').update(bytes).digest('hex') === physicalHash
+  } catch { return false }
+}).catch(() => [])
+const docStore = new DocumentStore({ bindingDirectory: join(app.getPath('userData'), 'ooxml-bindings'),
+  preparedMutations })
 const vcsEngine = createDocumentVcs(join(app.getPath('userData'), 'document-history'))
 const agentBridge = new AgentBridge(vcsEngine, docStore)
 registerStructuredBackendTools()
@@ -563,19 +615,7 @@ async function handleSaveAs(): Promise<void> {
 }
 
 async function handleExportPdf(): Promise<void> {
-  const result = await dialog.showSaveDialog(mainWindow!, {
-    filters: [{ name: 'PDF', extensions: ['pdf'] }]
-  })
-  if (!result.canceled && result.filePath) {
-    const pdfData = await mainWindow?.webContents.printToPDF({
-      pageSize: 'A4',
-      printBackground: true
-    })
-    if (pdfData) {
-      const { writeFile } = await import('fs/promises')
-      await writeFile(result.filePath, pdfData)
-    }
-  }
+  mainWindow?.webContents.send('file-export-pdf')
 }
 
 async function handleExportMarkdown(): Promise<void> {
@@ -999,14 +1039,12 @@ ipcMain.handle('ai-translate', wrapIpcHandler(scopedCompletion(async (_e, text: 
 })))
 
 // Export operations
-ipcMain.handle('export-pdf', wrapIpcHandler(async (_e, filePath: string) => {
+ipcMain.handle('export-pdf', wrapIpcHandler(async (_e, filePath: string, measuredPrintHtml?: string) => {
   filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   if (!mainWindow) return { success: false, error: 'No window' }
   try {
-    const pdfData = await mainWindow.webContents.printToPDF({
-      pageSize: 'A4',
-      printBackground: true
-    })
+    if (!measuredPrintHtml) return { success: false, error: 'Open Print Preview to export its measured document pages, rather than the application workspace.' }
+    const pdfData = await renderMeasuredPdf(measuredPrintHtml)
     if (pdfData) {
       await atomicWriteFile(filePath, pdfData)
       return { success: true }
@@ -1124,7 +1162,7 @@ ipcMain.handle('docx-import', wrapIpcHandler(async (_e, filePath: string) => {
 ipcMain.handle('docx-save', wrapIpcHandler(async (_e, filePath: string, content: string, snapshot?: DocumentSnapshot) => {
   filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'write')
   if (snapshot?.sourceFilePath) snapshot.sourceFilePath = await fileCapabilities.assert(_e.sender.id, snapshot.sourceFilePath, 'read')
-  await docStore.saveFile(filePath, content, snapshot, {
+  const publicationReceipt = await docStore.saveFile(filePath, content, snapshot, {
     readSelectedFile: async (path, limit) => {
       const selected = await fileCapabilities.assert(_e.sender.id, path, 'read')
       const bytes = await readBoundedAssetFile(selected, limit)
@@ -1134,7 +1172,7 @@ ipcMain.handle('docx-save', wrapIpcHandler(async (_e, filePath: string, content:
   })
   await addRecentFile(filePath)
   pluginEngine.emitHook('onDocumentSave', { filePath, content })
-  return { success: true }
+  return { success: true, ...(publicationReceipt ? { publicationReceipt } : {}) }
 }))
 
 ipcMain.handle('dialog-open', wrapIpcHandler(async (_e) => {
@@ -1757,6 +1795,50 @@ ipcMain.handle('backend-structured-edit', wrapIpcHandler(async (_event, request:
   const documentId = vcsScope.getStore()
   if (!documentId) throw new Error('Structured editing requires explicit document scope')
   return structuredEditor.apply(documentId, request)
+}))
+
+// Reviewed native OOXML mutations: prepare (pinned prepare + native review +
+// internal candidate staging), apply (save staged candidate to a NEW file),
+// cancel (drop pending/staged state). Plain JSON only — bytes and paths never
+// cross the boundary as authority.
+ipcMain.handle('ooxml-mutation-prepare', wrapIpcHandler(async (event, request: unknown) => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('OOXML mutation requires explicit document scope')
+  await preparedMutationsReady
+  const current = docStore.getCurrentFilePath()
+  if (!current || !/\.docx$/i.test(current)) throw new Error('OOXML mutation requires an open Word document')
+  // Exact selected-file capability (symlink-resolved); the original path stays
+  // the renderer-visible source — candidates never become the physical source.
+  await fileCapabilities.assert(event.sender.id, current, 'read')
+  return prepareOoxmlMutation({
+    prepared: preparedMutations, coordinator: structuredEditor,
+    readSnapshot: id => editorDocumentTransport.readSnapshot(id),
+    capturedBaseline: path => docStore.capturedWordBaseline(path)
+  }, { documentId, physicalPath: current, request })
+}))
+ipcMain.handle('ooxml-mutation-apply', wrapIpcHandler(async (event, targetPath: unknown) => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('OOXML mutation apply requires explicit document scope')
+  if (typeof targetPath !== 'string' || !/\.docx$/i.test(targetPath)) throw new Error('OOXML mutation apply requires a new .docx destination')
+  const output = await fileCapabilities.assert(event.sender.id, targetPath, 'write')
+  await preparedMutationsReady
+  const staged = preparedMutations.accepted(documentId)
+  if (!staged) throw new Error('No reviewed Word mutation is staged for this document')
+  await fileCapabilities.assert(event.sender.id, staged.sourcePath, 'read')
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  if (!snapshot?.model) throw new Error('Canonical editor unavailable')
+  const receipt = await docStore.saveFile(output, canonicalModelHTML(snapshot.model), {
+    documentId, sourceFilePath: staged.sourcePath, model: snapshot.model
+  })
+  return { status: 'saved', documentId, receipt }
+}))
+ipcMain.handle('ooxml-mutation-cancel', wrapIpcHandler(async () => {
+  const documentId = vcsScope.getStore()
+  if (!documentId) throw new Error('OOXML mutation cancel requires explicit document scope')
+  await preparedMutationsReady
+  return cancelOoxmlMutation({
+    prepared: preparedMutations, readSnapshot: id => editorDocumentTransport.readSnapshot(id)
+  }, documentId)
 }))
 ipcMain.handle('backend-plan-context', wrapIpcHandler(async () => {
   const documentId = vcsScope.getStore()

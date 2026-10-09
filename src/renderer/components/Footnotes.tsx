@@ -94,7 +94,8 @@ const FootnoteContent = Node.create({
   addAttributes() {
     return {
       id: { default: null },
-      number: { default: 1, parseHTML: (element: HTMLElement) => Number(element.getAttribute('number')) || 1 }
+      number: { default: 1, parseHTML: (element: HTMLElement) => Number(element.getAttribute('number')) || 1 },
+      notePart: { default: null, rendered: false }
     }
   },
 
@@ -117,19 +118,27 @@ export { FootnoteReference, FootnoteContent }
 
 // Footnotes section renderer — shows all footnote content at bottom of doc
 export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
-  const [footnotes, setFootnotes] = useState<Array<{ id: string; number: number; content: string }>>([])
+  const [footnotes, setFootnotes] = useState<Array<{ id: string; number: number; content: string; hasBody: boolean }>>([])
 
   // Extract footnotes from editor content
   React.useEffect(() => {
     if (!editor) return
     const updateFootnotes = () => {
-      const fns: Array<{ id: string; number: number; content: string }> = []
+      const bodies = new Set<string>()
+      const fns: Array<{ id: string; number: number; content: string; hasBody: boolean }> = []
       editor.state.doc.descendants((node: any) => {
+        if (node.type.name === 'footnoteContent' || node.type.name === 'wordNoteBody') {
+          const id = node.attrs.wordNoteBody?.id ?? node.attrs.id
+          if (typeof id === 'string') bodies.add(id)
+        }
         if (node.type.name === 'footnoteReference') {
-          fns.push({ id: node.attrs.id, number: node.attrs.number, content: node.attrs.content || '' })
+          fns.push({ id: node.attrs.id, number: node.attrs.number, content: node.attrs.content || '', hasBody: false })
         }
       })
-      setFootnotes(fns)
+      fns.forEach(note => { note.hasBody = bodies.has(note.id) })
+      setFootnotes(previous => previous.length === fns.length && previous.every((note, index) =>
+        note.id === fns[index].id && note.number === fns[index].number &&
+        note.content === fns[index].content && note.hasBody === fns[index].hasBody) ? previous : fns)
     }
     updateFootnotes()
     editor.on('update', updateFootnotes)
@@ -144,7 +153,24 @@ export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
       {footnotes.map((fn) => (
         <div key={fn.id} className="footnote-entry" data-footnote-id={fn.id}>
           <sup style={{ color: 'var(--accent)', fontWeight: 600, marginRight: 4 }}>{fn.number}</sup>
-          <span
+          {fn.hasBody ? <button type="button" onClick={() => {
+            if (!editor) return
+            let position: number | undefined
+            let selection: number | undefined
+            editor.state.doc.descendants((node, pos) => {
+              if (position !== undefined || !['footnoteContent', 'wordNoteBody'].includes(node.type.name)) return
+              if ((node.attrs.wordNoteBody?.id ?? node.attrs.id) !== fn.id) return
+              position = pos
+              if (node.isTextblock) selection = pos + 1
+              else node.descendants((child, offset) => {
+                if (selection === undefined && child.isTextblock) selection = pos + offset + 2
+              })
+            })
+            if (position === undefined) return
+            editor.view.domAtPos(position).node.parentElement?.scrollIntoView?.({ behavior: 'smooth' })
+            editor.commands.focus()
+            if (selection !== undefined) editor.commands.setTextSelection(selection)
+          }}>Edit note body</button> : <span
             className="footnote-text"
             contentEditable
             suppressContentEditableWarning
@@ -162,7 +188,7 @@ export const FootnotesSection: FC<{ editor: Editor | null }> = ({ editor }) => {
             }}
           >
             {fn.content || 'Click to edit...'}
-          </span>
+          </span>}
         </div>
       ))}
     </div>

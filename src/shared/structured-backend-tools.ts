@@ -447,7 +447,19 @@ function tableSetCell(table: CanonicalNode, row: number, column: number, text: s
   const slot = g.grid[row][column]
   const cell = slot.cell
   if (!cell) throw new OpError('cell coordinates address a rowspan continuation, not a real cell')
-  cell.content = [textParagraph(text)]
+  const paragraphs = cell.content ?? []
+  if (!paragraphs.length) { cell.content = [textParagraph(text)]; return }
+  if (paragraphs.some(paragraph => paragraph.type !== 'paragraph' ||
+    paragraph.content?.some(node => !['text', 'hardBreak'].includes(node.type)))) {
+    throw new OpError('cell text replacement cannot discard nested or preserved content')
+  }
+  // Retain captured paragraph identities and properties so reviewed edits can
+  // publish through source-bound OOXML. Empty remaining paragraphs, not nodes.
+  const marks = paragraphs[0].content?.find(node => node.type === 'text')?.marks
+  paragraphs.forEach((paragraph, index) => {
+    paragraph.content = index === 0 && text
+      ? [{ type: 'text', text, ...(marks?.length ? { marks: structuredClone(marks) } : {}) }] : []
+  })
 }
 
 // ─── Batch application ───

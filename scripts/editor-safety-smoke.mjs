@@ -1,6 +1,6 @@
 // Real renderer/IPC release gate. All documents and application state are disposable.
 import { _electron } from 'playwright-core'
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import assert from 'node:assert/strict'
@@ -48,6 +48,8 @@ try {
     timeout: 60000
   })
   const page = await app.firstWindow()
+  page.on('pageerror', error => console.error('Owned renderer error:', error.message))
+  page.on('console', message => { if (message.type() === 'error') console.error('Owned renderer console:', message.text()) })
   console.log(`PASS: first Electron window opened in ${Math.round(performance.now() - startupStarted)} ms`)
   assert.equal(await app.evaluate(({ app }) => app.getPath('userData')), join(root, 'profile'))
   await page.waitForFunction(() => document.querySelector('.tiptap')?.editor && window.wordapp?.file)
@@ -182,13 +184,23 @@ try {
     const previous = editor.getJSON()
     await window.wordapp.file.openDialog()
     const opened = await window.wordapp.file.importDocx(wordPath)
-    editor.commands.setContent(opened.model)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
     editor.commands.insertContentAt(1, 'Edited ')
     await window.wordapp.file.saveDialog()
     const result = await window.wordapp.file.saveFile(wordCopy, editor.getHTML(), {
       documentId: opened.documentId, sourceFilePath: wordPath, model: editor.getJSON()
     })
-    editor.commands.setContent(previous)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
     return result
   }, { wordPath, wordCopy })
   assert.equal(wordResult.success, true, JSON.stringify(wordResult))
@@ -198,6 +210,654 @@ try {
   assert.match(outputZip.readAsText('word/document.xml'), /w:commentRangeStart w:id="4"/)
   assert.equal(outputZip.readAsText('word/header1.xml'), 'unchanged header fixture')
   assert.deepEqual(readFileSync(wordPath), originalWord)
+  const nativeWordCopy = join(root, 'native-ooxml-word.docx')
+  await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, nativeWordCopy)
+  const nativeWord = await page.evaluate(async ({ wordPath, nativeWordCopy }) => {
+    const editor = document.querySelector('.tiptap').editor
+    const previous = editor.getJSON()
+    const opened = await window.wordapp.file.importDocx(wordPath)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    editor.commands.setTextSelection({ from: 1, to: 3 })
+    editor.commands.setItalic()
+    editor.commands.insertContentAt(editor.state.doc.firstChild.nodeSize, [
+      { type: 'pageBreak' },
+      { type: 'paragraph', content: [{ type: 'text', text: 'Native inserted paragraph' }] }
+    ])
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(nativeWordCopy, editor.getHTML(), {
+      documentId: opened.documentId, sourceFilePath: wordPath, model: editor.getJSON()
+    })
+    const reopened = result.success ? await window.wordapp.file.importDocx(nativeWordCopy) : null
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { result, model: reopened?.model }
+  }, { wordPath, nativeWordCopy })
+  assert.equal(nativeWord.result.success, true, JSON.stringify(nativeWord.result))
+  const nativeZip = new AdmZip(readFileSync(nativeWordCopy))
+  assert.match(nativeZip.readAsText('word/document.xml'), /<w:br w:type="page"\/>/)
+  assert.match(nativeZip.readAsText('word/document.xml'), /Native inserted paragraph/)
+  assert.match(nativeZip.readAsText('word/document.xml'), /w:i w:val="1"/)
+  assert.equal(nativeZip.readAsText('word/header1.xml'), 'unchanged header fixture')
+  assert(nativeWord.model.content.some(node => node.type === 'pageBreak'))
+  assert.deepEqual(readFileSync(wordPath), originalWord)
+  console.log('PASS: real editor partial-run formatting, paragraph insertion and native page breaks export/reopen through guarded OOXML IPC')
+  const runFormatPath = join(root, 'source-run-format.docx'), runFormatCopy = join(root, 'edited-run-format.docx')
+  const runFormatZip = new AdmZip(originalWord)
+  runFormatZip.updateFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:x="urn:extension"><w:body><w:p><w:r><w:rPr>' +
+    '<w:rFonts w:ascii="Old" w:hAnsi="Old" w:eastAsia="MS Mincho" w:cs="Arial" x:retain="fonts"/>' +
+    '<w:color w:val="123456" x:retain="color"/><w:sz w:val="24" x:retain="size"/><w:lang w:val="ja-JP"/>' +
+    '</w:rPr><w:t>ABCD</w:t></w:r></w:p><w:sectPr/></w:body></w:document>'))
+  const originalRunFormat = runFormatZip.toBuffer()
+  writeFileSync(runFormatPath, originalRunFormat)
+  await app.evaluate(({ dialog }, { source, target }) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: target })
+  }, { source: runFormatPath, target: runFormatCopy })
+  const runFormatResult = await page.evaluate(async ({ source, target }) => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(source)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    editor.commands.setTextSelection({ from: 2, to: 4 })
+    editor.chain().setFontFamily('New Family').setFontSize('16pt').setColor('#ff0000').run()
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(target, editor.getHTML(), {
+      documentId: opened.documentId, sourceFilePath: source, model: editor.getJSON()
+    })
+    const reopened = result.success ? await window.wordapp.file.importDocx(target) : null
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { result, model: reopened?.model }
+  }, { source: runFormatPath, target: runFormatCopy })
+  assert.equal(runFormatResult.result.success, true, JSON.stringify(runFormatResult.result))
+  const savedRunFormat = new AdmZip(readFileSync(runFormatCopy)), runFormatXml = savedRunFormat.readAsText('word/document.xml')
+  for (const attr of ['w:eastAsia="MS Mincho"', 'w:cs="Arial"', 'x:retain="fonts"', 'x:retain="color"', 'x:retain="size"']) {
+    assert.equal(runFormatXml.split(attr).length - 1, 3, `Run splitting must retain ${attr}`)
+  }
+  const changedRun = runFormatResult.model.content[0].content.find(node => node.text === 'BC')
+  assert.deepEqual(Object.fromEntries(Object.entries(changedRun.marks.find(mark => mark.type === 'textStyle').attrs)
+    .filter(([key]) => ['fontFamily', 'fontSize', 'color'].includes(key))), { color: '#ff0000', fontFamily: 'New Family', fontSize: '16pt' })
+  assert.match(runFormatXml, /w:color[^>]*w:val="FF0000"/)
+  assert.equal(savedRunFormat.readAsText('word/header1.xml'), 'unchanged header fixture')
+  assert.deepEqual(readFileSync(runFormatPath), originalRunFormat)
+  console.log('PASS: real editor partial-run font/color/size changes retain extension attributes and script fonts through guarded save/reopen')
+  const tablePath = join(root, 'source-table.docx'), tableCopy = join(root, 'edited-table.docx')
+  const tableZip = new AdmZip(originalWord)
+  tableZip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' +
+    '<w:tbl><w:tblPr><w:tblStyle w:val="OriginalTable"/></w:tblPr><w:tblGrid><w:gridCol w:w="2160"/></w:tblGrid><w:tr><w:tc>' +
+    '<w:tcPr><w:shd w:fill="EEEEEE"/></w:tcPr><w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl><w:sectPr/></w:body></w:document>'))
+  const originalTable = tableZip.toBuffer()
+  writeFileSync(tablePath, originalTable)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.tablePath] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.tableCopy })
+  }, { tablePath, tableCopy })
+  const tableResult = await page.evaluate(async ({ tablePath, tableCopy }) => {
+    const editor = document.querySelector('.tiptap').editor
+    const previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(tablePath)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    editor.commands.setTextSelection({ from: 4, to: 8 })
+    editor.commands.setItalic()
+    editor.commands.insertContentAt(4, 'Edited ')
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(tableCopy, editor.getHTML(), {
+      documentId: opened.documentId, sourceFilePath: tablePath, model: editor.getJSON()
+    })
+    const reopened = result.success ? await window.wordapp.file.importDocx(tableCopy) : null
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { result, model: reopened?.model }
+  }, { tablePath, tableCopy })
+  assert.equal(tableResult.result.success, true, JSON.stringify(tableResult.result))
+  assert.equal(tableResult.model.content[0].type, 'table')
+  const savedTable = new AdmZip(readFileSync(tableCopy))
+  assert.match(savedTable.readAsText('word/document.xml'), /Edited /)
+  assert.match(savedTable.readAsText('word/document.xml'), /w:i w:val="1"/)
+  assert.match(savedTable.readAsText('word/document.xml'), /<w:tcPr><w:shd w:fill="EEEEEE"\/><\/w:tcPr>/)
+  assert.equal(savedTable.readAsText('word/header1.xml'), 'unchanged header fixture')
+  assert.deepEqual(readFileSync(tablePath), originalTable)
+  console.log('PASS: real editor native table cell text/mark edits save and reopen without replacing table/cell properties or original bytes')
+  const beforePreview = await page.evaluate(() => {
+    const editor = document.querySelector('.tiptap').editor
+    const previous = editor.getJSON()
+    editor.commands.setContent({ type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Preview first page' }] },
+      { type: 'pageBreak' },
+      { type: 'paragraph', content: [{ type: 'text', text: 'Preview second page' }] }
+    ] })
+    editor.commands.command(({ tr }) => {
+      for (const [key, value] of Object.entries(editor.schema.topNodeType.defaultAttrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return previous
+  })
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
+  const firstPreview = await page.evaluate(() => {
+    const flow = document.querySelector('#lexicon-print-pages .lexicon-page-flow')
+    const viewport = flow.parentElement.parentElement.getBoundingClientRect()
+    return Array.from(flow.querySelectorAll('p')).filter(node => {
+      const rect = node.getBoundingClientRect()
+      return rect.right > viewport.left && rect.left < viewport.right
+    }).map(node => node.textContent)
+  })
+  assert.deepEqual(firstPreview, ['Preview first page'])
+  await page.locator('#lexicon-print-preview').getByRole('button', { name: 'Next page', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('#lexicon-print-pages .lexicon-page-flow')?.style.left.startsWith('-'))
+  const secondPreview = await page.evaluate(() => {
+    const flow = document.querySelector('#lexicon-print-pages .lexicon-page-flow')
+    const viewport = flow.parentElement.parentElement.getBoundingClientRect()
+    return Array.from(flow.querySelectorAll('p')).filter(node => {
+      const rect = node.getBoundingClientRect()
+      return rect.right > viewport.left && rect.left < viewport.right
+    }).map(node => node.textContent)
+  })
+  assert.deepEqual(secondPreview, ['Preview second page'])
+  const measuredPdfPath = join(root, 'measured-pages.pdf')
+  await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, measuredPdfPath)
+  await page.getByRole('button', { name: 'Export PDF', exact: true }).click()
+  const pdfDeadline = Date.now() + 30000
+  while (!existsSync(measuredPdfPath) && Date.now() < pdfDeadline) await page.waitForTimeout(100)
+  assert.equal(existsSync(measuredPdfPath), true, await page.locator('#lexicon-print-preview').innerText())
+  assert.equal(readFileSync(measuredPdfPath).subarray(0, 5).toString(), '%PDF-')
+  const extractedPdf = spawnSync('pdftotext', ['-layout', measuredPdfPath, '-'], { encoding: 'utf8' })
+  assert.equal(extractedPdf.status, 0, extractedPdf.stderr || String(extractedPdf.error))
+  const pdfPages = extractedPdf.stdout.split('\f').filter(text => text.trim())
+  assert.equal(pdfPages.length, 2)
+  assert.match(pdfPages[0], /Preview first page/)
+  assert.doesNotMatch(pdfPages[0], /Preview second page/)
+  assert.match(pdfPages[1], /Preview second page/)
+  assert.doesNotMatch(extractedPdf.stdout, /Sessions|Accept All|Chat with AI/)
+  console.log('PASS: actual Electron PDF export contains exactly the two measured document pages, not application UI')
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  await page.evaluate(previous => document.querySelector('.tiptap').editor.commands.setContent(previous), beforePreview)
+  console.log('PASS: real browser-measured preview displays distinct content on both sides of an explicit page break')
+  await page.evaluate(() => {
+    const editor = document.querySelector('.tiptap').editor
+    editor.commands.setContent('<p>Mixed portrait section</p><p>Mixed landscape section</p>')
+    editor.commands.command(({ tr }) => {
+      for (const [key, value] of Object.entries(editor.schema.topNodeType.defaultAttrs)) tr.setDocAttribute(key, value)
+      const portrait = { version: 1, width: 12240, height: 15840, top: 1440, right: 1440, bottom: 1440, left: 1440, header: 720, footer: 720 }
+      tr.setDocAttribute('wordSections', { version: 1, sections: [
+        { version: 1, anchor: 0, layout: portrait },
+        { version: 1, anchor: -1, layout: { ...portrait, width: 15840, height: 12240 } }
+      ] })
+      return true
+    })
+  })
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
+  const mixedPdfPath = join(root, 'mixed-sections.pdf')
+  // Closed preview unmounts its expensive layout. Reopening starts on page 1,
+  // so explicitly select the landscape section instead of relying on stale UI.
+  await page.getByRole('button', { name: 'Next page', exact: true }).click()
+  await page.getByRole('button', { name: 'Section settings', exact: true }).click()
+  await page.getByLabel('Width (twips)', { exact: true }).fill('16200')
+  await page.getByRole('button', { name: 'Apply section settings', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('.tiptap').editor.getJSON().attrs.wordSections.sections[1].layout.width === 16200)
+  await page.getByRole('button', { name: 'Export PDF', exact: true }).waitFor({ state: 'visible' })
+  await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, mixedPdfPath)
+  await page.getByRole('button', { name: 'Export PDF', exact: true }).click()
+  const mixedDeadline = Date.now() + 30000
+  while (!existsSync(mixedPdfPath) && Date.now() < mixedDeadline) await page.waitForTimeout(100)
+  assert.equal(existsSync(mixedPdfPath), true, await page.locator('#lexicon-print-preview').innerText())
+  const mixedText = spawnSync('pdftotext', ['-layout', mixedPdfPath, '-'], { encoding: 'utf8' })
+  assert.equal(mixedText.status, 0, mixedText.stderr)
+  const mixedPages = mixedText.stdout.split('\f').filter(text => text.trim())
+  assert.equal(mixedPages.length, 2)
+  assert.match(mixedPages[0], /Mixed portrait section/)
+  assert.match(mixedPages[1], /Mixed landscape section/)
+  const mixedInfo = spawnSync('pdfinfo', ['-f', '1', '-l', '2', mixedPdfPath], { encoding: 'utf8' })
+  assert.equal(mixedInfo.status, 0, mixedInfo.stderr)
+  assert.match(mixedInfo.stdout, /Page\s+1 size:\s+612 x 792 pts/)
+  assert.match(mixedInfo.stdout, /Page\s+2 size:\s+810 x 612 pts/)
+  await page.evaluate(() => {
+    const editor = document.querySelector('.tiptap').editor
+    const catalog = structuredClone(editor.getJSON().attrs.wordSections)
+    catalog.sections[1].breakType = 'oddPage'
+    catalog.sections[1].columns = { count: 2, space: 720, separator: true }
+    editor.commands.command(({ tr }) => { tr.setDocAttribute('wordSections', catalog); return true })
+  })
+  await page.waitForFunction(() => {
+    const preview = document.querySelector('#lexicon-print-preview')
+    return preview?.textContent.includes('2 / 3') && !preview.querySelector('.lexicon-page-content')
+  })
+  assert.equal(await page.getByRole('button', { name: 'Export PDF', exact: true }).isEnabled(), true,
+    'Informational blank-page warnings must not block verified printing')
+  const parityPdfPath = join(root, 'parity-columns.pdf')
+  await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, parityPdfPath)
+  await page.getByRole('button', { name: 'Export PDF', exact: true }).click()
+  const parityDeadline = Date.now() + 30000
+  while (!existsSync(parityPdfPath) && Date.now() < parityDeadline) await page.waitForTimeout(100)
+  assert.equal(existsSync(parityPdfPath), true, await page.locator('#lexicon-print-preview').innerText())
+  const parityText = spawnSync('pdftotext', ['-layout', parityPdfPath, '-'], { encoding: 'utf8' })
+  assert.equal(parityText.status, 0, parityText.stderr)
+  const parityPages = parityText.stdout.split('\f')
+  assert.match(parityPages[0], /Mixed portrait section/)
+  assert.equal(parityPages[1].trim(), '')
+  assert.match(parityPages[2], /Mixed landscape section/)
+  await page.getByRole('button', { name: 'Next page', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('.lexicon-page-content [style]')?.getAttribute('style')?.includes('column'))
+  console.log('PASS: live odd-page blank and multi-column preview export a token-verified PDF without default-story substitution or informational-warning refusal')
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  await page.evaluate(previous => {
+    const editor = document.querySelector('.tiptap').editor
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+  }, beforePreview)
+  console.log('PASS: section settings and native mixed-section PDF preserve ordered pages with verified portrait and edited landscape sizes')
+  const nativeCommentPath = join(root, 'native-comment.docx'), nativeCommentCopy = join(root, 'edited-native-comment.docx')
+  const commentZip = new AdmZip(originalWord)
+  const commentBody = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:commentRangeStart w:id="7"/><w:r><w:t>Commented text</w:t></w:r><w:commentRangeEnd w:id="7"/><w:r><w:commentReference w:id="7"/></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'
+  commentZip.addFile('word/document.xml', Buffer.from(commentBody))
+  commentZip.addFile('word/comments.xml', Buffer.from('<w:comments xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:comment w:id="7" w:author="Owned author" w:initials="O"><w:p><w:r><w:t>Original native comment</w:t></w:r></w:p></w:comment></w:comments>'))
+  commentZip.addFile('word/_rels/document.xml.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="owned-comment" Target="comments.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments"/></Relationships>'))
+  commentZip.addFile('[Content_Types].xml', Buffer.from(commentZip.readAsText('[Content_Types].xml').replace('</Types>', '<Override PartName="/word/comments.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/></Types>')))
+  const originalNativeComment = commentZip.toBuffer()
+  writeFileSync(nativeCommentPath, originalNativeComment)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.source] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.target })
+  }, { source: nativeCommentPath, target: nativeCommentCopy })
+  const commentOwner = await page.evaluate(async path => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(path)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { previous, documentId: opened.documentId }
+  }, nativeCommentPath)
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.getByRole('button', { name: 'Native Word annotations', exact: true }).click()
+  await page.getByLabel('Native comment 1', { exact: true }).fill('Edited native comment')
+  await page.getByRole('button', { name: 'Apply comment text', exact: true }).click()
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  const nativeCommentSave = await page.evaluate(async ({ source, target, owner }) => {
+    const editor = document.querySelector('.tiptap').editor
+    await window.wordapp.file.saveDialog()
+    const saved = await window.wordapp.file.saveFile(target, editor.getHTML(), {
+      documentId: owner, sourceFilePath: source, model: editor.getJSON()
+    })
+    return { saved, reopened: saved.success ? await window.wordapp.file.importDocx(target) : null }
+  }, { source: nativeCommentPath, target: nativeCommentCopy, owner: commentOwner.documentId })
+  assert.equal(nativeCommentSave.saved.success, true, JSON.stringify(nativeCommentSave.saved))
+  assert.equal(nativeCommentSave.reopened.model.attrs.wordAnnotations.comments[0].text, 'Edited native comment')
+  const editedComment = new AdmZip(readFileSync(nativeCommentCopy))
+  assert.equal(editedComment.readAsText('word/document.xml'), commentBody)
+  assert.match(editedComment.readAsText('word/comments.xml'), /Edited native comment/)
+  assert.deepEqual(readFileSync(nativeCommentPath), originalNativeComment)
+  await page.evaluate(previous => {
+    const editor = document.querySelector('.tiptap').editor
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+  }, commentOwner.previous)
+  console.log('PASS: native comment dialog edits only comment text through guarded save/reopen while preserving body ranges and original bytes')
+  const inlineImagePath = join(root, 'native-inline-image.docx'), inlineImageCopy = join(root, 'edited-native-inline-image.docx')
+  const imageZip = new AdmZip(originalWord)
+  const imageBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  imageZip.addFile('word/media/owned.png', imageBytes)
+  imageZip.addFile('word/_rels/document.xml.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="owned-image" Target="media/owned.png" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"/></Relationships>'))
+  imageZip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture"><w:body><w:p><w:r><w:drawing><wp:inline><wp:extent cx="952500" cy="476250"/><wp:docPr id="1" name="Owned image" descr="Original alt"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:blipFill><a:blip r:embed="owned-image"/></pic:blipFill><pic:spPr><a:xfrm><a:ext cx="952500" cy="476250"/></a:xfrm></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p><w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'))
+  if (!/Extension="png"/.test(imageZip.readAsText('[Content_Types].xml'))) imageZip.addFile('[Content_Types].xml',
+    Buffer.from(imageZip.readAsText('[Content_Types].xml').replace('</Types>', '<Default Extension="png" ContentType="image/png"/></Types>')))
+  const originalInlineImage = imageZip.toBuffer()
+  writeFileSync(inlineImagePath, originalInlineImage)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.source] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.target })
+  }, { source: inlineImagePath, target: inlineImageCopy })
+  const imageResult = await page.evaluate(async ({ source, target }) => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(source)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    const importedDimensions = editor.getJSON().content[0].attrs
+    editor.commands.setNodeSelection(0)
+    editor.commands.updateAttributes('image', { width: 200, height: 100, alt: 'Edited alt' })
+    await window.wordapp.file.saveDialog()
+    const saved = await window.wordapp.file.saveFile(target, editor.getHTML(), { documentId: opened.documentId, sourceFilePath: source, model: editor.getJSON() })
+    const reopened = saved.success ? await window.wordapp.file.importDocx(target) : null
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { importedDimensions, saved, reopened }
+  }, { source: inlineImagePath, target: inlineImageCopy })
+  assert.equal(imageResult.importedDimensions.width, 100)
+  assert.equal(imageResult.importedDimensions.height, 50)
+  assert.equal(imageResult.saved.success, true, JSON.stringify(imageResult.saved))
+  assert.equal(imageResult.reopened.model.content[0].attrs.width, 200)
+  assert.equal(imageResult.reopened.model.content[0].attrs.height, 100)
+  assert.equal(imageResult.reopened.model.content[0].attrs.alt, 'Edited alt')
+  assert.deepEqual(new AdmZip(readFileSync(inlineImageCopy)).readFile('word/media/owned.png'), imageBytes)
+  assert.deepEqual(readFileSync(inlineImagePath), originalInlineImage)
+  console.log('PASS: real editor retains imported image dimensions and publishes alt/resize edits without changing verified media or original bytes')
+  const mergedTablePath = join(root, 'native-merged-table.docx'), mergedTableCopy = join(root, 'edited-native-merged-table.docx')
+  const mergedZip = new AdmZip(originalWord)
+  const cell = (text, span = '') => `<w:tc><w:tcPr>${span}</w:tcPr><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:tc>`
+  mergedZip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:tbl><w:tblPr><w:tblLayout w:type="fixed"/></w:tblPr><w:tblGrid><w:gridCol w:w="1440"/><w:gridCol w:w="1440"/></w:tblGrid><w:tr>' +
+    cell('Merged before', '<w:gridSpan w:val="2"/>') + '</w:tr><w:tr>' + cell('Left') + cell('Right') +
+    '</w:tr></w:tbl><w:sectPr/></w:body></w:document>'))
+  const originalMergedTable = mergedZip.toBuffer()
+  writeFileSync(mergedTablePath, originalMergedTable)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.source] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.target })
+  }, { source: mergedTablePath, target: mergedTableCopy })
+  const mergedResult = await page.evaluate(async ({ source, target }) => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(source)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    let firstTextPosition
+    editor.state.doc.descendants((node, pos) => { if (firstTextPosition === undefined && node.type.name === 'paragraph') firstTextPosition = pos + 1 })
+    editor.commands.insertContentAt(firstTextPosition, 'Edited ')
+    await window.wordapp.file.saveDialog()
+    const saved = await window.wordapp.file.saveFile(target, editor.getHTML(), { documentId: opened.documentId, sourceFilePath: source, model: editor.getJSON() })
+    const reopened = saved.success ? await window.wordapp.file.importDocx(target) : null
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { saved, reopened }
+  }, { source: mergedTablePath, target: mergedTableCopy })
+  assert.equal(mergedResult.saved.success, true, JSON.stringify(mergedResult.saved))
+  assert.equal(mergedResult.reopened.model.content[0].content[0].content[0].attrs.colspan, 2)
+  assert.equal(mergedResult.reopened.model.content[0].content[0].content[0].content[0].content[0].text, 'Edited Merged before')
+  assert.match(new AdmZip(readFileSync(mergedTableCopy)).readAsText('word/document.xml'), /w:gridSpan w:val="2"/)
+  assert.deepEqual(readFileSync(mergedTablePath), originalMergedTable)
+  console.log('PASS: real editor merged-cell text edits save/reopen with the native span and original source intact')
+  const notePath = join(root, 'native-footnote.docx'), noteCopy = join(root, 'edited-native-footnote.docx')
+  const noteZip = new AdmZip(originalWord)
+  noteZip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Body with native note</w:t></w:r><w:r><w:footnoteReference w:id="1"/></w:r></w:p><w:sectPr/></w:body></w:document>'))
+  noteZip.addFile('word/footnotes.xml', Buffer.from('<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:footnote w:id="1"><w:p><w:r><w:footnoteRef/></w:r><w:r><w:t>Original note body</w:t></w:r></w:p></w:footnote></w:footnotes>'))
+  noteZip.addFile('word/_rels/document.xml.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="owned-note" Target="footnotes.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"/></Relationships>'))
+  noteZip.addFile('[Content_Types].xml', Buffer.from(noteZip.readAsText('[Content_Types].xml').replace('</Types>', '<Override PartName="/word/footnotes.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"/></Types>')))
+  const originalNativeNote = noteZip.toBuffer()
+  writeFileSync(notePath, originalNativeNote)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.source] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.target })
+  }, { source: notePath, target: noteCopy })
+  const noteResult = await page.evaluate(async ({ source, target }) => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(source)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    let notePosition
+    editor.state.doc.descendants((node, pos) => { if (notePosition === undefined && node.type.name === 'footnoteContent') notePosition = pos + 1 })
+    if (notePosition === undefined) throw new Error('Native footnote body was not exposed by the real editor schema')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    const noteButton = [...document.querySelectorAll('.footnotes-section button')]
+      .find(button => button.textContent.trim() === 'Edit note body')
+    if (!noteButton) throw new Error('Imported note panel must navigate to its canonical body')
+    noteButton.click()
+    if (!editor.state.selection.$from.parent.textContent.includes('Original note body')) {
+      throw new Error('Note panel did not select the canonical native note body')
+    }
+    editor.commands.insertContentAt(notePosition, 'Edited ')
+    await window.wordapp.file.saveDialog()
+    const saved = await window.wordapp.file.saveFile(target, editor.getHTML(), { documentId: opened.documentId, sourceFilePath: source, model: editor.getJSON() })
+    const reopened = saved.success ? await window.wordapp.file.importDocx(target) : null
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    return { saved, reopened }
+  }, { source: notePath, target: noteCopy })
+  assert.equal(noteResult.saved.success, true, JSON.stringify(noteResult.saved))
+  assert.equal(noteResult.reopened.model.content.find(node => node.type === 'footnoteContent').content.map(node => node.text || '').join(''), 'Edited Original note body')
+  const editedNote = new AdmZip(readFileSync(noteCopy))
+  assert.match(editedNote.readAsText('word/footnotes.xml'), /<w:footnoteRef\/>/)
+  assert.match(editedNote.readAsText('word/footnotes.xml'), /<w:t[^>]*>Edited <\/w:t>/)
+  assert.match(editedNote.readAsText('word/footnotes.xml'), /<w:t[^>]*>Original note body<\/w:t>/)
+  assert.equal(editedNote.readAsText('word/document.xml'), noteZip.readAsText('word/document.xml'))
+  assert.deepEqual(readFileSync(notePath), originalNativeNote)
+  console.log('PASS: real editor native footnote body edits save/reopen while retaining reference runs, body bytes and original source')
+  const storyPath = join(root, 'source-stories.docx'), storyCopy = join(root, 'edited-stories.docx')
+  const storyZip = new AdmZip(originalWord)
+  storyZip.addFile('word/document.xml', Buffer.from('<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body><w:p><w:r><w:t>Story body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="owned-header"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'))
+  storyZip.addFile('word/header1.xml', Buffer.from('<w:hdr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:rPr><w:b/><w:lang w:val="en-US"/></w:rPr><w:t>Owned header</w:t></w:r></w:p></w:hdr>'))
+  storyZip.addFile('word/_rels/document.xml.rels', Buffer.from('<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="owned-header" Target="header1.xml" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"/></Relationships>'))
+  const originalStory = storyZip.toBuffer()
+  writeFileSync(storyPath, originalStory)
+  await app.evaluate(({ dialog }, paths) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [paths.storyPath] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: paths.storyCopy })
+  }, { storyPath, storyCopy })
+  const beforeStory = await page.evaluate(async storyPath => {
+    const editor = document.querySelector('.tiptap').editor, previous = editor.getJSON()
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(storyPath)
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    let transaction = editor.state.tr
+    Object.entries(opened.model.attrs || {}).forEach(([key, value]) => { transaction = transaction.setDocAttribute(key, value) })
+    editor.view.dispatch(transaction)
+    return { previous, documentId: opened.documentId }
+  }, storyPath)
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
+  await page.getByRole('button', { name: 'Header / Footer Settings', exact: true }).click()
+  await page.getByLabel('header default paragraph 1', { exact: true }).fill('Edited owned header')
+  await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('.tiptap').editor.getJSON().attrs?.wordStories?.stories[0].model.content[0].content.map(node => node.text || '').join('') === 'Edited owned header')
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  const storyResult = await page.evaluate(async ({ storyPath, storyCopy, documentId }) => {
+    const editor = document.querySelector('.tiptap').editor
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(storyCopy, editor.getHTML(), {
+      documentId, sourceFilePath: storyPath, model: editor.getJSON()
+    })
+    return { result, reopened: result.success ? await window.wordapp.file.importDocx(storyCopy) : null }
+  }, { storyPath, storyCopy, documentId: beforeStory.documentId })
+  assert.equal(storyResult.result.success, true, JSON.stringify(storyResult.result))
+  assert.equal(storyResult.reopened.model.attrs.wordStories.stories[0].model.content[0].content.map(node => node.text || '').join(''), 'Edited owned header')
+  const savedStories = new AdmZip(readFileSync(storyCopy))
+  assert.match(savedStories.readAsText('word/header1.xml'), /w:lang w:val="en-US"/)
+  assert.equal(savedStories.readAsText('word/document.xml'), storyZip.readAsText('word/document.xml'))
+  assert.deepEqual(readFileSync(storyPath), originalStory)
+  await page.evaluate(previous => {
+    const editor = document.querySelector('.tiptap').editor
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    let transaction = editor.state.tr
+    Object.entries(previous.attrs || {}).forEach(([key, value]) => { transaction = transaction.setDocAttribute(key, value) })
+    editor.view.dispatch(transaction)
+  }, beforeStory.previous)
+  console.log('PASS: actual header/footer settings edit document-owned stories, preserve body/original bytes and save/reopen through guarded IPC')
+  const authoredStoryPath = join(root, 'authored-story-variants.docx')
+  await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, authoredStoryPath)
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
+  await page.getByRole('button', { name: 'Header / Footer Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Create document-owned header/footer', exact: true }).click()
+  await page.getByRole('button', { name: 'Add default footer', exact: true }).click()
+  await page.getByLabel('footer default paragraph 1', { exact: true }).fill('Authored default footer')
+  await page.getByRole('button', { name: 'Add first header', exact: true }).click()
+  await page.getByLabel('header first paragraph 1', { exact: true }).fill('Authored first header')
+  await page.getByRole('button', { name: 'Add even header', exact: true }).click()
+  await page.getByLabel('header even paragraph 1', { exact: true }).fill('Authored even header')
+  await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  const authoredStories = await page.evaluate(async path => {
+    const editor = document.querySelector('.tiptap').editor
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(path, editor.getHTML(), {
+      documentId: localStorage.getItem('lexicon-active-document-id'), model: editor.getJSON()
+    })
+    return { result, opened: result.success ? await window.wordapp.file.importDocx(path) : null }
+  }, authoredStoryPath)
+  assert.equal(authoredStories.result.success, true, JSON.stringify(authoredStories.result))
+  assert.equal(authoredStories.opened.model.attrs.wordStories.stories.length, 3)
+  const authoredStoryBytes = readFileSync(authoredStoryPath)
+  const authoredStoryZip = new AdmZip(authoredStoryBytes)
+  assert.match(authoredStoryZip.readAsText('word/document.xml'), /w:titlePg/)
+  assert.match(authoredStoryZip.readAsText('word/settings.xml'), /w:evenAndOddHeaders/)
+  const extendedStoryPath = join(root, 'extended-story-variants.docx')
+  await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, extendedStoryPath)
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
+  await page.getByRole('button', { name: 'Header / Footer Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Add default header', exact: true }).click()
+  await page.getByLabel('header default paragraph 1', { exact: true }).fill('Additive captured header')
+  await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  const extendedStories = await page.evaluate(async ({ source, target }) => {
+    const editor = document.querySelector('.tiptap').editor
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(target, editor.getHTML(), {
+      documentId: localStorage.getItem('lexicon-active-document-id'), sourceFilePath: source, model: editor.getJSON()
+    })
+    return { result, opened: result.success ? await window.wordapp.file.importDocx(target) : null }
+  }, { source: authoredStoryPath, target: extendedStoryPath })
+  assert.equal(extendedStories.result.success, true, JSON.stringify(extendedStories.result))
+  assert.equal(extendedStories.opened.model.attrs.wordStories.stories.length, 4)
+  const extendedZip = new AdmZip(readFileSync(extendedStoryPath))
+  for (const entry of authoredStoryZip.getEntries().filter(entry => /^word\/(?:header|footer)\d+\.xml$/.test(entry.entryName))) {
+    assert.deepEqual(extendedZip.readFile(entry.entryName), authoredStoryZip.readFile(entry.entryName))
+  }
+  assert.deepEqual(readFileSync(authoredStoryPath), authoredStoryBytes)
+  const missingSettingsPath = join(root, 'stories-without-settings.docx')
+  const createdSettingsPath = join(root, 'stories-created-settings.docx')
+  const missingSettingsZip = new AdmZip(authoredStoryBytes)
+  missingSettingsZip.deleteFile('word/settings.xml')
+  missingSettingsZip.updateFile('word/_rels/document.xml.rels', Buffer.from(
+    missingSettingsZip.readAsText('word/_rels/document.xml.rels').replace(/<Relationship\b[^>]*Type="[^"]*\/settings"[^>]*\/>/g, '')))
+  missingSettingsZip.updateFile('[Content_Types].xml', Buffer.from(
+    missingSettingsZip.readAsText('[Content_Types].xml').replace(/<Override\b[^>]*PartName="\/word\/settings.xml"[^>]*\/>/g, '')))
+  const missingSettingsBytes = missingSettingsZip.toBuffer()
+  writeFileSync(missingSettingsPath, missingSettingsBytes)
+  await app.evaluate(({ dialog }, { source, target }) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] })
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: target })
+  }, { source: missingSettingsPath, target: createdSettingsPath })
+  const settingsDocumentId = await page.evaluate(async source => {
+    const editor = document.querySelector('.tiptap').editor
+    await window.wordapp.file.openDialog()
+    const opened = await window.wordapp.file.importDocx(source)
+    if (!opened.model) throw new Error('Missing canonical import model')
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(opened.model)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    let transaction = editor.state.tr
+    Object.keys(editor.schema.nodes.doc.spec.attrs || {}).forEach(key => {
+      transaction = transaction.setDocAttribute(key, opened.model.attrs?.[key] ?? editor.schema.nodes.doc.spec.attrs[key].default)
+    })
+    editor.view.dispatch(transaction)
+    return opened.documentId
+  }, missingSettingsPath)
+  await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
+  await page.waitForSelector('#lexicon-print-pages .lexicon-page-flow')
+  await page.getByRole('button', { name: 'Header / Footer Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Add even footer', exact: true }).click()
+  await page.getByLabel('footer even paragraph 1', { exact: true }).fill('Even footer with native settings')
+  await page.getByRole('dialog').getByRole('button', { name: 'Save', exact: true }).click()
+  await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
+  const createdSettings = await page.evaluate(async ({ source, target, documentId }) => {
+    const editor = document.querySelector('.tiptap').editor
+    await window.wordapp.file.saveDialog()
+    const result = await window.wordapp.file.saveFile(target, editor.getHTML(), { documentId, sourceFilePath: source, model: editor.getJSON() })
+    return { result, opened: result.success ? await window.wordapp.file.importDocx(target) : null }
+  }, { source: missingSettingsPath, target: createdSettingsPath, documentId: settingsDocumentId })
+  assert.equal(createdSettings.result.success, true, JSON.stringify(createdSettings.result))
+  assert.equal(createdSettings.opened.model.attrs.wordStories.stories.length, 4)
+  const createdSettingsZip = new AdmZip(readFileSync(createdSettingsPath))
+  const settingsEntry = createdSettingsZip.getEntries().find(entry => /^word\/lexicon-settings-\d+\.xml$/.test(entry.entryName))
+  assert.ok(settingsEntry, 'Missing settings must be created as a new native package part')
+  assert.match(createdSettingsZip.readAsText(settingsEntry.entryName), /evenAndOddHeaders/)
+  assert.match(createdSettingsZip.readAsText('word/_rels/document.xml.rels'), /relationships\/settings/)
+  for (const entry of authoredStoryZip.getEntries().filter(entry => /^word\/(?:header|footer)\d+\.xml$/.test(entry.entryName))) {
+    assert.deepEqual(createdSettingsZip.readFile(entry.entryName), authoredStoryZip.readFile(entry.entryName))
+  }
+  assert.deepEqual(readFileSync(missingSettingsPath), missingSettingsBytes)
+  console.log('PASS: actual settings adds an even footer to a package without settings, creating a typed relationship-bound settings part and preserving existing stories')
+  await page.evaluate(previous => {
+    const editor = document.querySelector('.tiptap').editor
+    editor.commands.command(({ tr }) => {
+      const root = editor.schema.nodeFromJSON(previous)
+      tr.replaceWith(0, tr.doc.content.size, root.content)
+      for (const [key, value] of Object.entries(root.attrs)) tr.setDocAttribute(key, value)
+      return true
+    })
+    let transaction = editor.state.tr
+    Object.entries(previous.attrs || {}).forEach(([key, value]) => { transaction = transaction.setDocAttribute(key, value) })
+    editor.view.dispatch(transaction)
+  }, beforeStory.previous)
+  console.log('PASS: actual settings create native first/even/default stories, then add a captured-package story while retaining existing parts and original bytes')
   const badAssetPath = join(root, 'bad-asset.html')
   await app.evaluate(({ dialog }, filePath) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath }) }, badAssetPath)
   const badAsset = await page.evaluate(async filePath => {
@@ -545,6 +1205,8 @@ try {
     const page = await app.firstWindow()
     console.error('Recovery diagnostics:', await page.evaluate(async () => ({
       html: document.querySelector('.tiptap')?.editor?.getHTML(),
+      modelAttrs: document.querySelector('.tiptap')?.editor?.getJSON()?.attrs,
+      dialogLabels: Array.from(document.querySelectorAll('[role="dialog"] label')).map(node => node.textContent),
       backupSetting: localStorage.getItem('aw-autoBackupEnabled'),
       protection: localStorage.getItem('lexicon-protected-docs'),
       warnings: [...document.querySelectorAll('.MuiAlert-message')].map((node) => node.textContent),

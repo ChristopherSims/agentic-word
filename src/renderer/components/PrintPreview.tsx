@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, type FC } from 'react'
+import React, { useEffect, useMemo, useRef, useState, type FC } from 'react'
 import { Box, Paper, Typography, IconButton, Button, Dialog, DialogContent, DialogTitle, DialogActions, TextField, Select, MenuItem, FormControl, InputLabel, Tooltip, Chip } from '@mui/material'
 import CloseIcon from '@mui/icons-material/Close'
 import PrintIcon from '@mui/icons-material/Print'
@@ -7,45 +7,180 @@ import NavigateBeforeIcon from '@mui/icons-material/NavigateBefore'
 import NavigateNextIcon from '@mui/icons-material/NavigateNext'
 import { useAppStore } from '../store/app-store'
 import DOMPurify from 'dompurify'
+import { DEFAULT_WORD_PAGE_LAYOUT, isWordPageLayout } from '../../shared/word-formatting'
+import { DOCUMENT_PRINT_CSS, DOCUMENT_PREVIEW_CSS } from '../utils/document-pagination'
+import { paginateOoxmlSections, buildOoxmlPrintDocument, presentOoxmlPage, type OoxmlPaginationResult } from '../utils/ooxml-print'
+import { layoutWarningsBlockPrint } from '../utils/ooxml-print-validation'
+import { canonicalLayoutSections } from '../utils/ooxml-layout-canonical'
+import { selectStoryVariant, type OoxmlLayoutWarning } from '../utils/ooxml-layout'
+import { isWordSections, effectiveStorySlots, type WordColumns, type WordSectionBreakType } from '../../shared/ooxml-sections'
+import { isWordStories, type WordStories } from '../../shared/word-stories'
+import { editStoryParagraph } from '../utils/word-story-edit'
+import { DOMSerializer } from '@tiptap/pm/model'
+import { editSectionGeometry } from '../utils/word-section-edit'
+import { NativeWordCatalogDialog } from './NativeWordCatalogDialog'
+import { NativeWordStyleDialog } from './NativeWordStyleDialog'
+import { projectNativeEndnotes } from '../utils/native-note-projection'
 
-const PAGE_WIDTH = 816  // 8.5" at 96dpi
-const PAGE_HEIGHT = 1056 // 11" at 96dpi
-const MARGIN_TOP = 96    // 1"
-const MARGIN_BOTTOM = 96
-const MARGIN_LEFT = 96
-const MARGIN_RIGHT = 96
-
+/**
+ * Closed-gate wrapper: the preview overlay used to stay mounted app-wide with
+ * a whole-store subscription, so every keystroke re-ran DOMPurify, a full
+ * DOMParser pass and a JSON.stringify of the section/story catalogs before
+ * hitting `return null`. Now the body only mounts while the preview is open;
+ * when closed the cost is a single boolean selector.
+ */
 export const PrintPreview: FC = () => {
-  const { printPreviewOpen, setPrintPreviewOpen, documentContent, documentTitle, pageHeaderFooter } = useAppStore()
+  const printPreviewOpen = useAppStore(state => state.printPreviewOpen)
+  if (!printPreviewOpen) return null
+  return <PrintPreviewBody />
+}
+
+const PrintPreviewBody: FC = () => {
+  // Selective subscriptions — a whole-store subscription re-rendered (and
+  // re-ran the heavy serialization below) on every keystroke and cursor move.
+  const documentContent = useAppStore(state => state.documentContent)
+  const documentTitle = useAppStore(state => state.documentTitle)
+  const pageHeaderFooter = useAppStore(state => state.pageHeaderFooter)
+  const docTabs = useAppStore(state => state.docTabs)
+  const activeTabId = useAppStore(state => state.activeTabId)
+  const documentId = useAppStore(state => state.getActiveDocumentId())
   const [currentPage, setCurrentPage] = useState(1)
   const [totalPages, setTotalPages] = useState(1)
   const [hfDialogOpen, setHfDialogOpen] = useState(false)
+  const [sectionDialogOpen, setSectionDialogOpen] = useState(false)
+  const [catalogDialogOpen, setCatalogDialogOpen] = useState(false)
+  const [styleDialogOpen, setStyleDialogOpen] = useState(false)
+  const [sectionDraft, setSectionDraft] = useState<{ index: number; layout: typeof DEFAULT_WORD_PAGE_LAYOUT; titlePage: boolean;
+    breakType: WordSectionBreakType; columns: WordColumns } | null>(null)
+  const sectionBase = useRef<{ documentId: string; json: string } | null>(null)
   const [localHF, setLocalHF] = useState(pageHeaderFooter)
   const previewRef = useRef<HTMLDivElement>(null)
-  const safeContent = DOMPurify.sanitize(documentContent, { FORBID_TAGS: ['iframe', 'object', 'embed', 'form'], FORBID_ATTR: ['srcset'] })
+  const [paginationResult, setPagination] = useState<OoxmlPaginationResult | null>(null)
+  const [paginationIdentity, setPaginationIdentity] = useState<string | null>(null)
+  const [layoutWarnings, setLayoutWarnings] = useState<OoxmlLayoutWarning[]>([])
+  const warningsBlockPrint = layoutWarningsBlockPrint(layoutWarnings)
+  const [layoutError, setLayoutError] = useState('')
+  const [printing, setPrinting] = useState(false)
+  const [storyDraft, setStoryDraft] = useState<WordStories | null>(null)
+  const storyBase = useRef<{ documentId: string; json: string } | null>(null)
+  useEffect(() => {
+    setHfDialogOpen(false); setSectionDialogOpen(false); setCatalogDialogOpen(false); setStyleDialogOpen(false)
+    setStoryDraft(null); setSectionDraft(null)
+    storyBase.current = null; sectionBase.current = null
+  }, [documentId])
+  const model = docTabs.find(tab => tab.id === activeTabId)?.model
+  const activeAttrs = useAppStore.getState().editor?.state.doc.attrs || model?.attrs as Record<string, unknown> | undefined
+  const storyCandidate = activeAttrs?.wordStories
+  const stories = isWordStories(storyCandidate) ? storyCandidate : null
+  const sectionCatalog = isWordSections(activeAttrs?.wordSections) ? activeAttrs.wordSections : null
+  // Unbound additions explicitly request the flags the native publisher enables.
+  // Existing captured variants alone never imply settings activation.
+  const authoredEven = !!stories?.stories.some(story => !story.partName && story.variant === 'even')
+  const authoredFirst = !!stories?.stories.some(story => !story.partName && story.variant === 'first')
+  const capturedSingleSectionAddition = sectionCatalog?.sections.length === 1 && !!stories?.stories.some(story => story.partName)
+  const evenAndOddHeaders = authoredEven || (stories?.evenAndOddHeaders ?? false)
+  const unknownEvenActivation = !!stories?.stories.some(story => story.partName && story.variant === 'even') && stories.evenAndOddHeaders === undefined
+  const storyHtml = (kind: 'header' | 'footer', page = pagination?.pages[currentPage - 1]) => {
+    const slots = sectionCatalog && page ? effectiveStorySlots(sectionCatalog, page.sectionIndex) : null
+    const available: Partial<Record<'default' | 'first' | 'even', string>> = {}
+    if (slots) slots.filter(slot => slot.kind === kind).forEach(slot => { available[slot.variant] = slot.target })
+    else stories?.stories.filter(story => story.kind === kind).forEach(story => { available[story.variant] = story.partName || `model:${kind}:${story.variant}` })
+    if (capturedSingleSectionAddition) stories?.stories.filter(story => story.kind === kind && !story.partName)
+      .forEach(story => { available[story.variant] = `model:${kind}:${story.variant}` })
+    const variant = page ? selectStoryVariant({ kind, available, isFirstOfSection: page.isFirstOfSection,
+      titlePage: capturedSingleSectionAddition && authoredFirst ? true : sectionCatalog?.sections[page.sectionIndex]?.titlePage ?? authoredFirst,
+      pageNumber: page.pageNumber, evenAndOddHeaders: evenAndOddHeaders === true }).variant : 'default'
+    const target = variant && available[variant]
+    const story = stories?.stories.find(story => story.kind === kind && (target?.startsWith('model:')
+      ? target === `model:${kind}:${story.variant}` : story.partName === target))
+    const editor = useAppStore.getState().editor
+    if (!story?.model || !editor) return ''
+    const holder = document.createElement('div')
+    holder.appendChild(DOMSerializer.fromSchema(editor.schema).serializeFragment(editor.schema.nodeFromJSON(story.model).content))
+    return DOMPurify.sanitize(holder.innerHTML)
+  }
+  const candidate = activeAttrs?.wordPageLayout
+  const geometry = isWordPageLayout(candidate) ? candidate : DEFAULT_WORD_PAGE_LAYOUT
+  const openSectionSettings = () => {
+    const editor = useAppStore.getState().editor
+    const catalog = editor?.state.doc.attrs.wordSections
+    const index = pagination?.pages[currentPage - 1]?.sectionIndex ?? 0
+    if (!isWordSections(catalog) || !catalog.sections[index]?.layout) return
+    sectionBase.current = { documentId: useAppStore.getState().getActiveDocumentId(), json: JSON.stringify(catalog) }
+    setSectionDraft({ index, layout: structuredClone(catalog.sections[index].layout!), titlePage: catalog.sections[index].titlePage === true,
+      breakType: catalog.sections[index].breakType ?? 'nextPage',
+      columns: structuredClone(catalog.sections[index].columns ?? { count: 1 }) })
+    setSectionDialogOpen(true)
+  }
+  const applySectionSettings = () => {
+    const state = useAppStore.getState(), editor = state.editor, base = sectionBase.current
+    if (!editor || !base || !sectionDraft) return
+    try {
+      if (base.documentId !== state.getActiveDocumentId() || base.json !== JSON.stringify(editor.state.doc.attrs.wordSections)) {
+        throw new Error('Section settings changed or another document is active. Reopen section settings.')
+      }
+      const next = editSectionGeometry(editor.state.doc.attrs.wordSections, sectionDraft.index, sectionDraft.layout, sectionDraft.titlePage)
+      next.sections[sectionDraft.index].breakType = sectionDraft.breakType
+      next.sections[sectionDraft.index].columns = sectionDraft.columns
+      if (!isWordSections(next)) throw new Error('Invalid section break or column geometry')
+      editor.commands.command(({ tr }) => { tr.setDocAttribute('wordSections', next); return true })
+      setSectionDialogOpen(false)
+    } catch (error) { state.addToast('error', error instanceof Error ? error.message : 'Section edit failed') }
+  }
+  // Sanitize/parse the document once per content change. Page navigation and
+  // dialog state changes re-render the overlay but must not re-run this.
+  const prepared = useMemo(() => {
+    const sanitized = DOMPurify.sanitize(documentContent, { FORBID_TAGS: ['iframe', 'object', 'embed', 'form'],
+      FORBID_ATTR: ['srcset', 'href'], ALLOWED_URI_REGEXP: /^data:image\/(?:png|jpeg|gif|webp);base64,/i })
+    const parsed = new DOMParser().parseFromString(sanitized, 'text/html')
+    parsed.querySelectorAll('img').forEach(image => {
+      if (!/^data:image\/(?:png|jpeg|gif|webp);base64,/i.test(image.getAttribute('src') || '')) image.removeAttribute('src')
+    })
+    parsed.querySelectorAll('[style]').forEach(element => {
+      if (/url\s*\(|@import|expression\s*\(/i.test(element.getAttribute('style') || '')) element.removeAttribute('style')
+    })
+    projectNativeEndnotes(parsed.body, activeAttrs?.wordNotes)
+    return {
+      safeContent: parsed.body.innerHTML,
+      hasPreservedObjects: !!parsed.querySelector('[data-word-preserved]'),
+      hasUnmeasuredBlocks: !!parsed.querySelector('[data-word-block]')
+    }
+  }, [documentContent, activeAttrs?.wordNotes])
+  const { safeContent } = prepared
+  const layoutIdentity = useMemo(
+    () => JSON.stringify([documentId, safeContent, geometry, activeAttrs?.wordSections, stories]),
+    [documentId, safeContent, geometry, activeAttrs, stories])
+  const pagination = paginationIdentity === layoutIdentity ? paginationResult : null
+  const hasUnrenderedObjects = prepared.hasPreservedObjects ||
+    !!stories?.stories.some(story => !story.model) || unknownEvenActivation
 
   useEffect(() => {
-    if (printPreviewOpen) {
-      // Paginate content into pages
-      paginate()
+    const controller = new AbortController()
+    setPagination(null); setPaginationIdentity(null); setLayoutError(''); setLayoutWarnings([])
+    const layout = async () => {
+      if (!sectionCatalog && !isWordPageLayout(candidate) && prepared.hasUnmeasuredBlocks) {
+        throw new Error('Captured Word page geometry is unknown. Preview will not guess an authored page size.')
+      }
+      const adapted = canonicalLayoutSections(safeContent, geometry, activeAttrs?.wordSections)
+      const result = await paginateOoxmlSections({ sections: adapted.sections, css: DOCUMENT_PRINT_CSS, signal: controller.signal,
+        evenAndOddHeaders: evenAndOddHeaders === true })
+      return { ...result, warnings: [...adapted.warnings, ...result.warnings] }
     }
-  }, [printPreviewOpen, documentContent])
+    void layout()
+      .then(result => {
+        if (controller.signal.aborted) return
+        setPagination(result); setPaginationIdentity(layoutIdentity); setTotalPages(result.pages.length)
+        setLayoutWarnings(result.warnings)
+        setCurrentPage(page => Math.min(page, result.pages.length))
+      }).catch(error => {
+        if (!controller.signal.aborted) setLayoutError(error instanceof Error ? error.message : 'Page layout failed')
+      })
+    return () => controller.abort()
+  }, [layoutIdentity, evenAndOddHeaders])
 
   useEffect(() => {
     setLocalHF(pageHeaderFooter)
   }, [pageHeaderFooter])
-
-  const paginate = () => {
-    const contentHeight = PAGE_HEIGHT - MARGIN_TOP - MARGIN_BOTTOM
-    // Estimate pages from content (rough: ~30 lines per page at 16px line height + 1.15 spacing ≈ 18px)
-    const textContent = documentContent.replace(/<[^>]+>/g, '\n').replace(/&nbsp;/g, ' ').trim()
-    const lines = textContent.split('\n').filter((l) => l.trim()).length
-    const linesPerPage = Math.floor(contentHeight / 20)
-    const pages = Math.max(1, Math.ceil(lines / linesPerPage))
-    // Also count page breaks
-    const pageBreaks = (documentContent.match(/data-page-break/g) || []).length
-    setTotalPages(pages + pageBreaks)
-  }
 
   const formatPageNum = (page: number) => {
     return pageHeaderFooter.footerCenter
@@ -56,6 +191,7 @@ export const PrintPreview: FC = () => {
   const formatDate = () => new Date().toLocaleDateString()
 
   const renderHeader = () => {
+    if (stories) return <div dangerouslySetInnerHTML={{ __html: storyHtml('header') }} />
     const { headerLeft, headerCenter, headerRight, showTitle, showDate } = pageHeaderFooter
     const left = headerLeft || (showTitle ? documentTitle : '')
     const center = headerCenter || (showDate ? formatDate() : '')
@@ -71,6 +207,7 @@ export const PrintPreview: FC = () => {
   }
 
   const renderFooter = (page: number) => {
+    if (stories) return <div dangerouslySetInnerHTML={{ __html: storyHtml('footer') }} />
     const { footerLeft, footerCenter, footerRight, showPageNumbers } = pageHeaderFooter
     const center = showPageNumbers ? formatPageNum(page) : footerCenter
     if (!footerLeft && !center && !footerRight) return null
@@ -83,60 +220,114 @@ export const PrintPreview: FC = () => {
     )
   }
 
-  const handlePrint = () => {
-    // Create a print-optimized window
-    const printWin = window.open('', '_blank')
-    if (!printWin) return
-    printWin.document.write(`
-      <html><head><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'"><title>${DOMPurify.sanitize(documentTitle, { ALLOWED_TAGS: [] })}</title>
-      <style>
-        @page { size: letter; margin: 1in; }
-        body { font-family: 'Georgia', serif; font-size: 12pt; line-height: 1.5; color: #000; }
-        h1 { font-size: 20pt; margin: 0.5em 0 0.3em; }
-        h2 { font-size: 16pt; margin: 0.4em 0 0.2em; }
-        h3 { font-size: 13pt; margin: 0.3em 0 0.2em; }
-        p { margin: 0 0 0.5em; }
-        table { border-collapse: collapse; width: 100%; }
-        td, th { border: 1px solid #999; padding: 4px 8px; font-size: 11pt; }
-        [data-page-break] { page-break-after: always; }
-        .no-print { display: none; }
-      </style></head><body>
-      ${safeContent}
-      </body></html>
-    `)
-    printWin.document.close()
-    printWin.print()
+  const measuredPrintHtml = () => {
+    if (!pagination || hasUnrenderedObjects || warningsBlockPrint) throw new Error('Document layout is not verified for printing')
+    const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    const hf = (page: number, header: boolean) => {
+      if (stories) return storyHtml(header ? 'header' : 'footer', pagination.pages[page - 1])
+      const values = header
+        ? [pageHeaderFooter.headerLeft || (pageHeaderFooter.showTitle ? documentTitle : ''),
+          pageHeaderFooter.headerCenter || (pageHeaderFooter.showDate ? formatDate() : ''), pageHeaderFooter.headerRight]
+        : [pageHeaderFooter.footerLeft, pageHeaderFooter.showPageNumbers ? formatPageNum(page) : pageHeaderFooter.footerCenter,
+          pageHeaderFooter.footerRight]
+      return values.map(value => `<span>${escape(value)}</span>`).join('')
+    }
+    return buildOoxmlPrintDocument(pagination, { title: documentTitle,
+      pageStories: page => page.blank ? { header: '', footer: '' } :
+        ({ header: hf(page.index + 1, true), footer: hf(page.index + 1, false) }) })
+  }
+  const handlePdf = async () => {
+    if (printing) return
+    const owner = useAppStore.getState().getActiveDocumentId()
+    const sourceModel = JSON.stringify(useAppStore.getState().editor?.getJSON())
+    try {
+      const html = measuredPrintHtml()
+      const path = await window.wordapp.file.saveAsDialog([{ name: 'PDF', extensions: ['pdf'] }])
+      if (!path) return
+      if (owner !== useAppStore.getState().getActiveDocumentId()) throw new Error('Document changed before PDF publication')
+      if (sourceModel !== JSON.stringify(useAppStore.getState().editor?.getJSON())) throw new Error('Document contents changed before PDF publication')
+      setPrinting(true)
+      const result = await window.wordapp.file.exportPdf(path, html)
+      if (!result.success) throw new Error(result.error || 'PDF export failed')
+    } catch (error) { setLayoutError(error instanceof Error ? error.message : 'PDF export failed') }
+    finally { setPrinting(false) }
+  }
+  const handlePrint = async () => {
+    if (!pagination || hasUnrenderedObjects || warningsBlockPrint) return
+    const frame = document.createElement('iframe')
+    frame.setAttribute('sandbox', 'allow-same-origin allow-modals')
+    frame.style.cssText = 'position:fixed;left:-100000px;top:0;width:1px;height:1px;border:0'
+    try { frame.srcdoc = measuredPrintHtml()
+    } catch (error) { setLayoutError(error instanceof Error ? error.message : 'Print assembly failed'); return }
+    setPrinting(true)
+    let timer: ReturnType<typeof setTimeout>
+    const deadline = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('Print dialog timed out')), 120000) })
+    const loaded = new Promise<void>((resolve, reject) => {
+      frame.onload = () => resolve()
+      frame.onerror = () => reject(new Error('Print frame failed to load'))
+    })
+    document.body.appendChild(frame)
+    try {
+      await Promise.race([loaded, deadline])
+      const doc = frame.contentDocument, win = frame.contentWindow
+      if (!doc || !win) throw new Error('Print frame is unavailable')
+      await Promise.race([doc.fonts.ready, deadline])
+      await Promise.race([Promise.all(Array.from(doc.images).map(image => image.complete ? Promise.resolve() :
+        new Promise<void>(resolve => { image.onload = () => resolve(); image.onerror = () => resolve() }))), deadline])
+      const finished = new Promise<void>((resolve) => win.addEventListener('afterprint', () => resolve(), { once: true }))
+      win.print()
+      await Promise.race([finished, deadline])
+    } catch (error) {
+      setLayoutError(error instanceof Error ? error.message : 'Printing failed')
+    } finally { clearTimeout(timer!); frame.remove(); setPrinting(false) }
   }
 
   const handleSaveHF = () => {
+    if (storyDraft) {
+      const state = useAppStore.getState(), editor = state.editor
+      if (!editor || state.getActiveDocumentId() !== storyBase.current?.documentId ||
+        JSON.stringify(editor.getJSON().attrs?.wordStories ?? null) !== storyBase.current.json) {
+        setLayoutError('Header/footer draft is stale. Reopen its settings.'); return
+      }
+      editor.view.dispatch(editor.state.tr.setDocAttribute('wordStories', storyDraft))
+      setHfDialogOpen(false); return
+    }
     useAppStore.getState().setPageHeaderFooter(localHF)
     setHfDialogOpen(false)
   }
 
-  if (!printPreviewOpen) return null
-
   // Render all pages
   const pages = []
-  for (let p = 1; p <= totalPages; p++) {
+  for (let p = currentPage; pagination && p <= currentPage; p++) {
+    const presentation = presentOoxmlPage(pagination, p - 1)
+    const { width, height, left, right, top, bottom, header: headerOffset, footer: footerOffset } = presentation.geometryPx
     pages.push(
       <Box key={p} sx={{
-        width: PAGE_WIDTH, height: PAGE_HEIGHT, bgcolor: 'white', color: '#111',
+        width, height, bgcolor: 'white', color: '#111',
         mx: 'auto', mb: 2, display: 'flex', flexDirection: 'column',
         boxShadow: 2, overflow: 'hidden', position: 'relative',
         '@media print': { boxShadow: 'none', margin: 0 }
       }}>
-        {renderHeader()}
-        <Box sx={{ flex: 1, overflow: 'hidden', px: `${MARGIN_LEFT / PAGE_WIDTH * 100}%`, py: 1, fontSize: 11, lineHeight: 1.5, fontFamily: 'Georgia, serif' }}>
-          {p === 1 && <div className="tiptap" dangerouslySetInnerHTML={{ __html: safeContent || '<p></p>' }} style={{ fontSize: 11 }} />}
-          {p > 1 && <Typography variant="caption" color="text.secondary">[Page {p} content continues]</Typography>}
-        </Box>
-        {renderFooter(p)}
+        {!presentation.blank && <>
+          <Box sx={{ position: 'absolute', top: headerOffset, left, right }}>{renderHeader()}</Box>
+          <Box className="lexicon-page-content" sx={{ position: 'absolute', left, top, width: presentation.contentBox.width,
+            height: presentation.contentBox.height - presentation.noteAreaHeightPx, overflow: 'hidden' }}>
+            <div dangerouslySetInnerHTML={{ __html: `<div class="lexicon-page-flow" style="${presentation.contentStyle}">${presentation.contentHtml}</div>` }} />
+          </Box>
+          {!!presentation.notes.length && <Box className="lexicon-page-notes" sx={{ position: 'absolute', left, right, bottom,
+            height: presentation.noteAreaHeightPx, overflow: 'hidden' }}>
+            {presentation.notes.map((note, index) => <div key={`${note.id}:${index}`}
+              data-note-id={note.id} data-note-continuation={note.continuation || undefined}
+              dangerouslySetInnerHTML={{ __html: note.html }} />)}
+          </Box>}
+          <Box sx={{ position: 'absolute', bottom: footerOffset, left, right }}>{renderFooter(presentation.pageNumber)}</Box>
+        </>}
       </Box>
     )
   }
 
   return (
-    <Box sx={{ position: 'fixed', inset: 0, zIndex: 200, bgcolor: 'grey.300', display: 'flex', flexDirection: 'column' }}>
+    <Box id="lexicon-print-preview" sx={{ position: 'fixed', inset: 0, zIndex: 200, bgcolor: 'grey.300', display: 'flex', flexDirection: 'column' }}>
       {/* Toolbar */}
       <Paper sx={{ display: 'flex', alignItems: 'center', gap: 2, px: 2, py: 1, zIndex: 201, background: 'linear-gradient(135deg, #1a1a2e 0%, #16213e 100%)', boxShadow: 4 }}>
         <Typography variant="h6" sx={{ fontWeight: 700, letterSpacing: '0.5px', color: '#fff', display: 'flex', alignItems: 'center', gap: 1 }}>
@@ -144,30 +335,100 @@ export const PrintPreview: FC = () => {
           Print Preview
         </Typography>
         <Chip label={`${currentPage} / ${totalPages}`} size="small" sx={{ fontSize: 10, height: 24, fontWeight: 600, bgcolor: 'primary.main', color: 'white' }} />
-        <IconButton size="small" onClick={() => setCurrentPage(Math.max(1, currentPage - 1))} disabled={currentPage <= 1} sx={{ color: '#fff', '&:hover': { bgcolor: 'rgba(255,255,255,0.1)' } }}>
+        <IconButton aria-label="Previous page" size="small" onClick={() => setCurrentPage(Math.max(1, currentPage - 1))} disabled={currentPage <= 1} sx={{ color: '#fff', '&:hover': { bgcolor: 'rgba(255,255,255,0.1)' } }}>
           <NavigateBeforeIcon sx={{ fontSize: 20 }} />
         </IconButton>
-        <IconButton size="small" onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))} disabled={currentPage >= totalPages} sx={{ color: '#fff', '&:hover': { bgcolor: 'rgba(255,255,255,0.1)' } }}>
+        <IconButton aria-label="Next page" size="small" onClick={() => setCurrentPage(Math.min(totalPages, currentPage + 1))} disabled={currentPage >= totalPages} sx={{ color: '#fff', '&:hover': { bgcolor: 'rgba(255,255,255,0.1)' } }}>
           <NavigateNextIcon sx={{ fontSize: 20 }} />
         </IconButton>
         <Box sx={{ flex: 1 }} />
         <Tooltip title="Header / Footer Settings">
-          <IconButton size="small" onClick={() => setHfDialogOpen(true)} sx={{ color: '#fff', '&:hover': { bgcolor: 'rgba(255,255,255,0.1)' } }}><SettingsIcon sx={{ fontSize: 20 }} /></IconButton>
+          <IconButton aria-label="Header / Footer Settings" size="small" onClick={() => {
+            const state = useAppStore.getState()
+            setStoryDraft(stories ? structuredClone(stories) : null)
+            storyBase.current = stories ? { documentId: state.getActiveDocumentId(), json: JSON.stringify(stories) } : null
+            setHfDialogOpen(true)
+          }} sx={{ color: '#fff', '&:hover': { bgcolor: 'rgba(255,255,255,0.1)' } }}><SettingsIcon sx={{ fontSize: 20 }} /></IconButton>
         </Tooltip>
-        <Button size="small" variant="contained" startIcon={<PrintIcon />} onClick={handlePrint} sx={{ fontWeight: 600, bgcolor: '#4CAF50', '&:hover': { bgcolor: '#45a049' } }}>Print</Button>
+        <Button disabled={!pagination || !!layoutError || hasUnrenderedObjects || warningsBlockPrint || printing} size="small" variant="contained" startIcon={<PrintIcon />} onClick={handlePrint} sx={{ fontWeight: 600, bgcolor: '#4CAF50', '&:hover': { bgcolor: '#45a049' } }}>Print</Button>
+        <Button disabled={!pagination || !!layoutError || hasUnrenderedObjects || warningsBlockPrint || printing} size="small" variant="contained" onClick={handlePdf}>Export PDF</Button>
         <Tooltip title="Close (Esc)">
-          <IconButton size="small" onClick={() => setPrintPreviewOpen(false)} sx={{ color: '#ff6b6b', fontSize: 24, '&:hover': { bgcolor: 'rgba(255,107,107,0.2)' } }}><CloseIcon sx={{ fontSize: 22 }} /></IconButton>
+          <IconButton size="small" onClick={() => useAppStore.getState().setPrintPreviewOpen(false)} sx={{ color: '#ff6b6b', fontSize: 24, '&:hover': { bgcolor: 'rgba(255,107,107,0.2)' } }}><CloseIcon sx={{ fontSize: 22 }} /></IconButton>
         </Tooltip>
       </Paper>
 
       {/* Page(s) */}
-      <Box sx={{ flex: 1, overflow: 'auto', py: 3, px: 2 }} ref={previewRef}>
+      <Box id="lexicon-print-pages" sx={{ flex: 1, overflow: 'auto', py: 3, px: 2 }} ref={previewRef}>
+        {layoutWarnings.map((warning, index) => <Typography key={index} color="warning.main">{warning.message}</Typography>)}
+        <style>{DOCUMENT_PREVIEW_CSS}</style>
+        {!pagination && <Typography>{layoutError || 'Calculating pages…'}</Typography>}
+        <Typography variant="caption">Browser layout preview. Complex Word objects and substituted fonts may differ from Word.</Typography>
+        {hasUnrenderedObjects && <Typography color="error">Printing is unavailable while this document contains unrendered Word objects.</Typography>}
         {pages}
       </Box>
 
+      <Button disabled={!sectionCatalog || !sectionCatalog.sections[pagination?.pages[currentPage - 1]?.sectionIndex ?? 0]?.layout}
+        onClick={openSectionSettings}>Section settings</Button>
+      <Button disabled={!activeAttrs?.wordAnnotations && !activeAttrs?.wordFields} onClick={() => setCatalogDialogOpen(true)}>Native Word annotations</Button>
+      <NativeWordCatalogDialog open={catalogDialogOpen} onClose={() => setCatalogDialogOpen(false)} />
+      <Button disabled={!activeAttrs?.wordStyles} onClick={() => setStyleDialogOpen(true)}>Word styles…</Button>
+      <NativeWordStyleDialog open={styleDialogOpen} onClose={() => setStyleDialogOpen(false)} />
+      <Dialog open={sectionDialogOpen} onClose={() => setSectionDialogOpen(false)} fullWidth maxWidth="sm">
+        <DialogTitle>Section {(sectionDraft?.index ?? 0) + 1} settings</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" sx={{ mb: 2 }}>Edit page geometry, section start and columns. Story references and boundary paragraphs stay unchanged.</Typography>
+          {sectionDraft && <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 2 }}>
+            {(['width', 'height', 'top', 'bottom', 'left', 'right'] as const).map(key =>
+              <TextField key={key} label={`${key[0].toUpperCase() + key.slice(1)} (twips)`} type="number"
+                value={sectionDraft.layout[key]} onChange={event => setSectionDraft({
+                  ...sectionDraft, layout: { ...sectionDraft.layout, [key]: Number(event.target.value) }
+                })} />)}
+            <FormControl><InputLabel>First-page stories</InputLabel><Select label="First-page stories" value={String(sectionDraft.titlePage)}
+              onChange={event => setSectionDraft({ ...sectionDraft, titlePage: event.target.value === 'true' })}>
+              <MenuItem value="false">Use default</MenuItem><MenuItem value="true">Use first-page variant</MenuItem>
+            </Select></FormControl>
+            <FormControl><InputLabel>Section start</InputLabel><Select label="Section start" value={sectionDraft.breakType}
+              onChange={event => setSectionDraft({ ...sectionDraft, breakType: event.target.value as WordSectionBreakType })}>
+              <MenuItem value="nextPage">Next page</MenuItem><MenuItem value="continuous">Continuous</MenuItem>
+              <MenuItem value="oddPage">Odd page</MenuItem><MenuItem value="evenPage">Even page</MenuItem>
+            </Select></FormControl>
+            <TextField label="Column count" type="number" value={sectionDraft.columns.count}
+              disabled={sectionDraft.columns.equalWidth === false}
+              onChange={event => setSectionDraft({ ...sectionDraft, columns: { ...sectionDraft.columns, count: Number(event.target.value) } })} />
+            <TextField label="Column gap (twips)" type="number" value={sectionDraft.columns.space ?? 720}
+              disabled={sectionDraft.columns.equalWidth === false}
+              onChange={event => setSectionDraft({ ...sectionDraft, columns: { ...sectionDraft.columns, space: Number(event.target.value) } })} />
+            {sectionDraft.columns.equalWidth === false && <Typography variant="caption">Captured unequal-width columns are retained. Preview approximates equal widths and blocks printing.</Typography>}
+          </Box>}
+        </DialogContent>
+        <DialogActions><Button onClick={() => setSectionDialogOpen(false)}>Cancel</Button><Button onClick={applySectionSettings}>Apply section settings</Button></DialogActions>
+      </Dialog>
       <Dialog open={hfDialogOpen} onClose={() => setHfDialogOpen(false)} fullWidth sx={{ maxWidth: "sm" }}>
         <DialogTitle>Header &amp; Footer Settings</DialogTitle>
         <DialogContent sx={{ display: 'flex', flexDirection: 'column', gap: 1.5, pt: 2 }}>
+          {!storyDraft && <Button onClick={() => {
+            const state = useAppStore.getState(), editor = state.editor
+            if (!editor) return
+            storyBase.current = { documentId: state.getActiveDocumentId(), json: JSON.stringify(editor.state.doc.attrs.wordStories ?? null) }
+            setStoryDraft({ version: 1, stories: [] })
+          }}>Create document-owned header/footer</Button>}
+          {storyDraft && <Box>
+            {(['header', 'footer'] as const).map(kind => (['default', 'first', 'even'] as const).map(variant =>
+              <Button key={`${kind}-${variant}`} disabled={storyDraft.stories.some(story => story.kind === kind && story.variant === variant)}
+                onClick={() => setStoryDraft({ ...storyDraft, stories: [...storyDraft.stories, {
+                  kind, variant, model: { type: 'doc', content: [{ type: 'paragraph', attrs: { blockId: crypto.randomUUID() }, content: [] }] }
+                }] })}>Add {variant} {kind}</Button>))}
+          </Box>}
+          {storyDraft ? storyDraft.stories.map((story, storyIndex) => <Box key={story.partName || `${story.kind}-${story.variant}`}>
+            <Typography>{story.kind} ({story.variant})</Typography>
+            {story.model ? (story.model.content as Array<{ content?: Array<{ type: string; text?: string }> }>).map((paragraph, paragraphIndex) =>
+              <TextField key={paragraphIndex} fullWidth multiline size="small" label={`${story.kind} ${story.variant} paragraph ${paragraphIndex + 1}`}
+                value={(paragraph.content || []).map(node => node.type === 'hardBreak' ? '\n' : node.text || '').join('')}
+                onChange={event => {
+                  const editor = useAppStore.getState().editor
+                  if (editor) setStoryDraft(editStoryParagraph(storyDraft, storyIndex, paragraphIndex, event.target.value, editor.schema))
+                }} />) : <Typography variant="caption">Preserved complex story, read-only.</Typography>}
+          </Box>) : <>
           <Typography variant="caption" color="text.secondary">Use {`{n}`} for page number, {`{N}`} for total pages, {`{date}`} for today's date</Typography>
           <TextField label="Header Left" size="small" value={localHF.headerLeft} onChange={(e) => setLocalHF({ ...localHF, headerLeft: e.target.value })} />
           <TextField label="Header Center" size="small" value={localHF.headerCenter} onChange={(e) => setLocalHF({ ...localHF, headerCenter: e.target.value })} />
@@ -175,6 +436,7 @@ export const PrintPreview: FC = () => {
           <TextField label="Footer Left" size="small" value={localHF.footerLeft} onChange={(e) => setLocalHF({ ...localHF, footerLeft: e.target.value })} />
           <TextField label="Footer Center" size="small" value={localHF.footerCenter} onChange={(e) => setLocalHF({ ...localHF, footerCenter: e.target.value })} placeholder="Page {n} of {N}" />
           <TextField label="Footer Right" size="small" value={localHF.footerRight} onChange={(e) => setLocalHF({ ...localHF, footerRight: e.target.value })} />
+          </>}
         </DialogContent>
         <DialogActions>
           <Button onClick={() => setHfDialogOpen(false)}>Cancel</Button>

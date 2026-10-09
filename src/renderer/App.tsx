@@ -59,7 +59,6 @@ import { throwIfIpcError } from './utils'
 import { captureVcsDocument, assertVcsDocument } from './utils/vcs-document-scope'
 import { saveDocumentFile } from './utils/document-persistence'
 import { applySmartFormatting } from './utils/smart-formatter'
-import { preparePdfContent, type PdfExportOptions } from './utils/pdf-export'
 import { convertToEpub, convertToLatex, convertToRtf, convertToCSV } from './utils/multi-format-export'
 
 import type { ExportFormat } from './components/ExportDialog'
@@ -459,7 +458,7 @@ export const App: React.FC = () => {
     })
 
     on('file-export-pdf', () => {
-      useAppStore.getState().setExportDialogOpen(true)
+      useAppStore.getState().setPrintPreviewOpen(true)
     })
 
     on('export-markdown', async (args: ExportMarkdownEvent) => {
@@ -692,17 +691,7 @@ export const App: React.FC = () => {
   }
 
   const handleExportPdf = async () => {
-    const filePath = await window.wordapp?.file.saveAsDialog([
-      { name: 'PDF', extensions: ['pdf'] }
-    ])
-    if (filePath) {
-      const result = await window.wordapp?.file.exportPdf(filePath)
-      if (result?.success) {
-        useAppStore.getState().addToast('success', 'PDF exported successfully')
-      } else {
-        useAppStore.getState().addToast('error', `PDF export failed: ${result?.error || 'unknown error'}`)
-      }
-    }
+    useAppStore.getState().setPrintPreviewOpen(true)
   }
 
   const handleExport = async (format: ExportFormat, options: Record<string, unknown>) => {
@@ -716,18 +705,9 @@ export const App: React.FC = () => {
 
       switch (format) {
         case 'pdf': {
-          const pdfOptions = options as unknown as PdfExportOptions
-          const { html } = preparePdfContent(state.documentContent, pdfOptions)
-          // PDF export would be handled by electron backend
-          const filePath = await window.wordapp?.file.saveAsDialog([{ name: 'PDF', extensions: ['pdf'] }])
-          if (filePath) {
-            const result = await window.wordapp?.file.exportPdf(filePath)
-            if (result?.success) {
-              useAppStore.getState().addToast('success', 'PDF exported successfully')
-            } else {
-              useAppStore.getState().addToast('error', `Export failed: ${result?.error}`)
-            }
-          }
+          state.setExportDialogOpen(false)
+          state.setPrintPreviewOpen(true)
+          state.addToast('info', 'Export PDF from measured Print Preview. Export-dialog options, including security options, are not applied.')
           return
         }
 

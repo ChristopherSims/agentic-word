@@ -23,8 +23,10 @@ export const PageBreak = Node.create({
   group: 'block',
   atom: true,
   parseHTML() { return [{ tag: 'div[data-page-break]' }] },
-  renderHTML() {
-    return ['div', { 'data-page-break': 'true', style: 'page-break-after: always', contenteditable: 'false' }, '--- Page Break ---']
+  renderHTML({ HTMLAttributes }) {
+    // Preserve the historical projection for unbound v2 page breaks.
+    const source = HTMLAttributes['data-word-block'] !== undefined ? HTMLAttributes : {}
+    return ['div', mergeAttributes(source, { 'data-page-break': 'true', style: 'page-break-after: always', contenteditable: 'false' }), '--- Page Break ---']
   },
 
   addCommands() {

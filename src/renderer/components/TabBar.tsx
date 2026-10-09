@@ -5,11 +5,18 @@ import CloseIcon from '@mui/icons-material/Close'
 import FiberManualRecordIcon from '@mui/icons-material/FiberManualRecord'
 import FolderOpenIcon from '@mui/icons-material/FolderOpen'
 import { useAppStore } from '../store/app-store'
+import { useShallow } from 'zustand/react/shallow'
 
 type CloseMode = 'single' | 'others' | 'right' | 'all'
 
 export const TabBar: FC = () => {
-  const { docTabs, activeTabId, switchDocTab, closeDocTab, addDocTab, reorderDocTabs } = useAppStore()
+  useAppStore(state => JSON.stringify(state.docTabs.map(tab =>
+    [tab.id, tab.title, tab.isDirty, tab.type, tab.filePath])))
+  const docTabs = useAppStore.getState().docTabs
+  const { activeTabId, switchDocTab, closeDocTab, addDocTab, reorderDocTabs } = useAppStore(useShallow(state => ({
+    activeTabId: state.activeTabId, switchDocTab: state.switchDocTab,
+    closeDocTab: state.closeDocTab, addDocTab: state.addDocTab, reorderDocTabs: state.reorderDocTabs
+  })))
   const [draggedTabId, setDraggedTabId] = useState<string | null>(null)
   const [dragOverTabId, setDragOverTabId] = useState<string | null>(null)
   const [hoveredTabId, setHoveredTabId] = useState<string | null>(null)

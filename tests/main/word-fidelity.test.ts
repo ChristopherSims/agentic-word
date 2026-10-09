@@ -38,10 +38,10 @@ describe('source-bound lossless Word body editing', () => {
     }
     expect(body(output)).toContain('<w:sectPr><w:pgSz w:w="12240"/></w:sectPr>')
   })
-  it('refuses deletion, reordered references, opaque edits and incompatible format boundaries', () => {
+  it('authors combined text/format replacements but refuses preserved object deletion and mutation', () => {
     const bytes = document('<w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Before</w:t></w:r><w:r><w:t> end</w:t></w:r></w:p><w:tbl/>')
     const model = importWordFidelity(bytes)
-    expect(() => exportWordFidelity(bytes, model, change(model, 'replacement'))).toThrow('incompatible')
+    expect(body(exportWordFidelity(bytes, model, change(model, 'replacement')))).toContain('replacement')
     const deleted = structuredClone(model) as any
     deleted.content.pop()
     expect(() => exportWordFidelity(bytes, model, deleted)).toThrow('structure')
@@ -89,7 +89,9 @@ describe('source-bound lossless Word body editing', () => {
     const partial = structuredClone(baseline) as any
     const run = partial.content[0].content[0]
     partial.content[0].content = [{ ...run, text: 'Befo' }, { ...run, text: 're', marks: [{ type: 'bold' }] }]
-    expect(() => exportWordFidelity(bytes, baseline, partial)).toThrow('run splitting')
+    const split = exportWordFidelity(bytes, baseline, partial)
+    expect(body(split)).toContain('<w:u w:val="none"/>')
+    expect(canonicalModelHTML(importWordFidelity(split))).toContain('Befo')
     const removed = structuredClone(baseline) as any
     removed.content[0].content[0].marks = [{ type: 'underline' }]
     expect(body(exportWordFidelity(bytes, baseline, removed))).toContain('<w:b w:val="0"/>')

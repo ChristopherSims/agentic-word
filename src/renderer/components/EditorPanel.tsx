@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState, useRef } from 'react'
 import DOMPurify from 'dompurify'
+import { replaceEditorContent } from '../utils/canonical-editor-content'
 import { throwIfIpcError } from '../utils'
 import { useEditor, EditorContent } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Underline from '@tiptap/extension-underline'
 import Placeholder from '@tiptap/extension-placeholder'
 import Link from '@tiptap/extension-link'
-import Image from '@tiptap/extension-image'
+import { CanonicalImage as Image, CanonicalInlineImage, CanonicalAnchoredInlineImage, WordRunMark } from '../../shared/ooxml-image'
 import { PortableTable as Table } from '../../shared/portable-table'
 import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'
@@ -14,7 +15,8 @@ import TableHeader from '@tiptap/extension-table-header'
 import TextStyle from '@tiptap/extension-text-style'
 import Color from '@tiptap/extension-color'
 import FontFamily from '@tiptap/extension-font-family'
-import Highlight from '@tiptap/extension-highlight'
+import { WordHighlight as Highlight } from '../../shared/ooxml-run-highlight'
+import { WordRunLanguageMark } from '../../shared/ooxml-run-language'
 import TextAlign from '@tiptap/extension-text-align'
 import Collaboration from '@tiptap/extension-collaboration'
 import { Toolbar } from './Toolbar'
@@ -39,10 +41,11 @@ import { applyAgentOperation } from '../utils/agent-operations'
 import { RevisionHistory, readRevisions } from '../extensions/revision-history'
 import { BlockIdentities, ensureBlockIdentities } from '../../shared/block-identities'
 import { CanonicalSchemaExtensions } from '../../shared/canonical-schema'
-import { WordSourceReferences, WordPreservedBlock } from '../../shared/word-fidelity'
+import { WordSourceReferences, WordPreservedBlock, WordNoteBody } from '../../shared/word-fidelity'
 import { publishEditorTransaction } from '../utils/transaction-recovery'
 import { selectionProposalHTML } from '../utils/selection-proposal'
 import { hashDocumentContent } from '../../shared/document-hash'
+import { createHtmlSerializationCache } from '../utils/editor-html-cache'
 import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
 
 // ─── Timing Constants (ms) ───
@@ -79,8 +82,11 @@ export const EditorPanel: React.FC = () => {
   const activePendingChangeId = useAppStore((s) => s.activePendingChangeId)
   const pendingEditorOperations = useAppStore((s) => s.pendingEditorOperations)
 
-  // documentContent needs to be reactive for editor content sync
-  const documentContent = useAppStore((s) => s.documentContent)
+  // documentContent is intentionally NOT a reactive subscription: it changes
+  // on every keystroke and re-rendering the whole panel per keystroke caused
+  // the typing-latency regression. External content changes (file open, tab
+  // switch, AI edits) are picked up via an imperative store subscription
+  // below, gated by the sentContent cache.
   // currentBranch shown in footer
   const currentBranch = useAppStore((s) => s.currentBranch)
   // Autocorrect settings need to be reactive for extension reconfiguration
@@ -95,6 +101,9 @@ export const EditorPanel: React.FC = () => {
   const spellCorrectionRef = useRef(false)
   const editorElRef = useRef<HTMLElement | null>(null)
   const updateRafRef = useRef<number | null>(null)
+  // One full-document HTML serialization per dispatched transaction, shared by
+  // onTransaction (durable projection), onUpdate and the rAF-batched pass.
+  const htmlCacheRef = useRef(createHtmlSerializationCache())
 
   const timers = useDebounceManager()
   const sentContent = useCachedValue<string>()
@@ -112,7 +121,7 @@ export const EditorPanel: React.FC = () => {
   // Throttled update handler — runs at most once per animation frame (~16ms).
   // When holding a key, the OS fires 30-50+ repeat events/sec; this batches
   // them so timer creation/cancellation and pattern matching only runs once per frame.
-  const handleEditorUpdate = (editor: Editor) => {
+  const handleEditorUpdate = (editor: Editor, html: string) => {
     // Clear all pending timers and reschedule
     timers.cancel('contentSync')
     timers.cancel('stats')
@@ -126,7 +135,6 @@ export const EditorPanel: React.FC = () => {
       updateCursorContext(editor)
     }, DEBOUNCE_SELECTION)
 
-    const html = editor.getHTML()
     htmlForStats.update(html)
 
       // Update outline headings only if content changed (cache optimization)
@@ -249,9 +257,14 @@ export const EditorPanel: React.FC = () => {
       FontFamily,
       FontSize,
       Highlight.configure({ multicolor: true }),
+      WordRunLanguageMark,
       TextAlign.configure({ types: ['heading', 'paragraph'] }),
       FootnoteReference,
       FootnoteContent,
+      WordNoteBody,
+      CanonicalInlineImage,
+      CanonicalAnchoredInlineImage,
+      WordRunMark,
       PageBreak,
       CommentMark,
       BlockIdentities,
@@ -266,7 +279,7 @@ export const EditorPanel: React.FC = () => {
       // Add Collaboration extension when Y.Doc exists (collab connected)
       ...(getYDoc() ? [Collaboration.configure({ document: getYDoc()! })] : [])
     ],
-    content: useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model ?? (documentContent || '<p></p>'),
+    content: useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model ?? (useAppStore.getState().documentContent || '<p></p>'),
     onCreate: ({ editor }) => {
       const state = useAppStore.getState()
       if (state.activeTabId !== activeTabId) return
@@ -279,7 +292,10 @@ export const EditorPanel: React.FC = () => {
       if (transaction.docChanged && !settingContentRef.current && !transaction.getMeta('block-identities-normalize')) {
         const state = useAppStore.getState()
         if (state.activeTabId !== activeTabId) return
-        const html = editor.getHTML()
+        // Durable path — runs for every document-changing transaction so
+        // save, structured tool reads and crash recovery always see the
+        // latest authoritative model. Never debounce or coalesce this.
+        const html = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
         sentContent.update(html)
         state.setDocumentContent(html, editor.getJSON())
         publishEditorTransaction(editor, activeTabId)
@@ -290,7 +306,9 @@ export const EditorPanel: React.FC = () => {
       if (settingContentRef.current) return
       // Persistence must observe every transaction before save or tab navigation.
       // Only derived statistics and spellcheck work may be delayed.
-      const html = editor.getHTML()
+      // Reuse the serialization onTransaction just produced for this same
+      // document instead of walking the whole doc a second time.
+      const html = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
       sentContent.update(html)
       htmlForStats.update(html)
       useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
@@ -302,7 +320,10 @@ export const EditorPanel: React.FC = () => {
       if (updateRafRef.current !== null) return
       updateRafRef.current = requestAnimationFrame(() => {
         updateRafRef.current = null
-        handleEditorUpdate(editor)
+        // Read the serialization at frame time so a burst of keystrokes only
+        // pays for the latest document state, not every intermediate one.
+        const frameHtml = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
+        handleEditorUpdate(editor, frameHtml)
       })
     },  // end onUpdate
 
@@ -540,28 +561,39 @@ export const EditorPanel: React.FC = () => {
   }, [editor, inlineSuggestionsEnabled])
 
   // Sync documentContent to the editor only for external changes (file open, tab switch, AI edits)
-  // Skip when content came from the editor itself (tracked via sentContent)
+  // Skip when content came from the editor itself (tracked via sentContent).
+  // This is an imperative store subscription rather than a reactive selector
+  // so the panel does not re-render on every keystroke; the sentContent gate
+  // makes the keystroke case a cheap no-op.
   useEffect(() => {
-    if (editor && sentContent.hasChanged(documentContent)) {
-      // Clear any pending debounced save from a previous tab
-      timers.cancel('contentSync')
-      settingContentRef.current = true
-      sentContent.update(documentContent)
-      const pos = editor.state.selection.from
-      const model = useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model
-      editor.commands.setContent(model ?? (documentContent || '<p></p>'))
-      const html = editor.getHTML()
-      sentContent.update(html)
-      useAppStore.getState().syncDocumentProjection(html, editor.getJSON())
-      if (useAppStore.getState().isDirty) publishEditorTransaction(editor, activeTabId)
-      useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
-      // Content came from outside the editor (file open, tab switch, template,
-      // import) — count words now instead of showing 0 until the first keystroke
-      useAppStore.getState().updateDocumentStats(documentContent)
-      try { editor.commands.setTextSelection(Math.min(pos, editor.state.doc.content.size)) } catch { /* position may be out of range after content update */ }
-      settingContentRef.current = false
-    }
-  }, [documentContent, editor])
+    if (!editor) return
+    return useAppStore.subscribe(
+      (state) => state.documentContent,
+      (documentContent) => {
+        if (!sentContent.hasChanged(documentContent)) return
+        // Clear any pending debounced save from a previous tab
+        timers.cancel('contentSync')
+        settingContentRef.current = true
+        try {
+          sentContent.update(documentContent)
+          const pos = editor.state.selection.from
+          const model = useAppStore.getState().docTabs.find(tab => tab.id === useAppStore.getState().activeTabId)?.model
+          replaceEditorContent(editor, model ?? (documentContent || '<p></p>'))
+          const html = htmlCacheRef.current.serialize(editor.state.doc, () => editor.getHTML())
+          sentContent.update(html)
+          useAppStore.getState().syncDocumentProjection(html, editor.getJSON())
+          if (useAppStore.getState().isDirty) publishEditorTransaction(editor, activeTabId)
+          useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
+          // Content came from outside the editor (file open, tab switch, template,
+          // import) — count words now instead of showing 0 until the first keystroke
+          useAppStore.getState().updateDocumentStats(documentContent)
+          try { editor.commands.setTextSelection(Math.min(pos, editor.state.doc.content.size)) } catch { /* position may be out of range after content update */ }
+        } finally {
+          settingContentRef.current = false
+        }
+      }
+    )
+  }, [editor])
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -835,7 +867,7 @@ export const EditorPanel: React.FC = () => {
       if (result) {
         const name = result.filePath.split(/[\\/]/).pop()
         if (!name) throw new Error(`Invalid file path: ${result.filePath}`)
-        editor?.commands.setContent(result.content)
+        if (editor) replaceEditorContent(editor, result.model ?? result.content)
         useAppStore.getState().setDocumentContent(result.content, result.model)
         useAppStore.getState().setDocumentTitle(name)
         useAppStore.getState().setCurrentFilePath(result.filePath)
@@ -854,7 +886,7 @@ export const EditorPanel: React.FC = () => {
     const newContent = (defaultFont || defaultSize)
       ? `<p><span${defaultFont ? ` style="font-family: ${defaultFont}"` : ''}${defaultSize ? ` style="font-size: ${defaultSize}"` : ''}></span></p>`
       : '<p></p>'
-    editor?.commands.setContent(newContent)
+    if (editor) replaceEditorContent(editor, newContent)
     useAppStore.getState().setDocumentContent(newContent)
     useAppStore.getState().setDocumentTitle('Untitled')
     useAppStore.getState().setCurrentFilePath(null)
@@ -966,12 +998,21 @@ export const EditorPanel: React.FC = () => {
   const collabCursors = useAppStore((s) => s.collabCursors)
   const splitViewOpen = useAppStore((s) => s.splitViewOpen)
   const splitViewRightTabId = useAppStore((s) => s.splitViewRightTabId)
-  const docTabs = useAppStore((s) => s.docTabs)
+  // Subscribe to structural tab metadata only. docTabs content/model entries
+  // change on every keystroke; subscribing to the array re-rendered the whole
+  // panel per keystroke. Full records are read imperatively at render time and
+  // stay correct because any structural change flips this key.
+  useAppStore((s) => s.docTabs.map((t) => `${t.id}${t.title}${t.isDirty}${t.type ?? ''}${t.parentFilePath ?? ''}`).join(''))
+  // The split-view right pane shows another tab's content — subscribe to just
+  // that string so its updates re-render without pulling in the active tab's
+  // per-keystroke content churn.
+  const rightTabContent = useAppStore((s) => s.docTabs.find((t) => t.id === s.splitViewRightTabId)?.content ?? null)
   const setSplitViewRightTab = useAppStore((s) => s.setSplitViewRightTab)
   const focusMode = useAppStore((s) => s.focusMode)
 
   const pageCount = pageBreakCount + 1
-  
+
+  const docTabs = useAppStore.getState().docTabs
   // Get the right pane tab content
   const rightTab = docTabs.find((t) => t.id === splitViewRightTabId)
 
@@ -1026,7 +1067,7 @@ export const EditorPanel: React.FC = () => {
               </div>
               {rightTab && (
                 <div style={{ margin: `${documentMarginTop}px ${documentMarginRight}px ${documentMarginBottom}px ${documentMarginLeft}px`, flex: 1, overflow: 'auto' }}>
-                  <div className="tiptap" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(rightTab.content || '<p></p>') }} style={{ pointerEvents: 'none' }} />
+                  <div className="tiptap" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(rightTabContent || '<p></p>') }} style={{ pointerEvents: 'none' }} />
                 </div>
               )}
             </div>

@@ -1,3 +1,14 @@
+.tiptap .word-note-body {
+  border-top: 1px solid var(--ui-text-muted);
+  margin-top: 1em;
+  padding-top: .5em;
+  font-size: .85em;
+}
+.tiptap p[data-word-numbering]::before {
+  content: attr(data-numbering-label);
+  display: inline-block;
+  margin-right: .5em;
+}
 :root {
   /* Pre-hydration fallbacks. The appearance resolver overwrites these at
      runtime; keep them aligned with the Graphite reference theme. */

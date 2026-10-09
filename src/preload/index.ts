@@ -33,6 +33,13 @@ const api = {
     context: () => invokeDocument('backend-plan-context'),
     coverage: (runId: string) => invokeDocument('backend-action-coverage', runId)
   },
+  ooxmlMutation: {
+    prepare: (request: import('../shared/ooxml-mutation').OoxmlMutationDomainRequest) =>
+      invokeDocument('ooxml-mutation-prepare', request) as Promise<import('../shared/ooxml-mutation').OoxmlMutationPrepareResult>,
+    apply: (targetPath: string) =>
+      invokeDocument('ooxml-mutation-apply', targetPath) as Promise<import('../shared/ooxml-mutation').OoxmlMutationApplyResult>,
+    cancel: () => invokeDocument('ooxml-mutation-cancel') as Promise<import('../shared/ooxml-mutation').OoxmlMutationCancelResult>
+  },
   recovery: {
     diagnose: () => ipcRenderer.invoke('recovery-diagnose'),
     repair: (action: import('../shared/document-recovery').RecoveryRepairAction) => ipcRenderer.invoke('recovery-repair', action),
@@ -241,7 +248,7 @@ const api = {
     saveAsDialog: (formats?: Array<{ name: string; extensions: string[] }>) => ipcRenderer.invoke('dialog-save-as', formats),
     importDocx: (filePath: string) => ipcRenderer.invoke('docx-import', filePath),
     saveFile: (filePath: string, content: string, snapshot?: import('../shared/document-sidecar').DocumentSnapshot) => ipcRenderer.invoke('docx-save', filePath, content, snapshot),
-    exportPdf: (filePath: string) => ipcRenderer.invoke('export-pdf', filePath),
+    exportPdf: (filePath: string, measuredPrintHtml?: string) => ipcRenderer.invoke('export-pdf', filePath, measuredPrintHtml),
     exportMarkdown: (filePath: string, htmlContent: string) => ipcRenderer.invoke('export-markdown', filePath, htmlContent),
     exportEpub: (filePath: string, htmlContent: string) => ipcRenderer.invoke('export-epub', filePath, htmlContent),
     openImageDialog: () => ipcRenderer.invoke('open-image-dialog')

@@ -3,16 +3,23 @@ import { existsSync } from 'fs'
 import { join, dirname, resolve } from 'path'
 import { atomicWriteFile } from './atomic-file'
 import { exportDocx } from './docx-export'
-import { loadSidecar, saveWithSidecar } from './document-sidecar'
+import { loadSidecar, saveWithSidecar, prepareSidecarPublication } from './document-sidecar'
 import { canonicalModelHTML } from './canonical-model'
 import { analyzeDocxPackage } from './ooxml-preservation'
-import { createHash } from 'crypto'
-import { importWordFidelity, exportWordFidelity } from './word-fidelity'
+import { createHash, randomUUID } from 'crypto'
+import { importWordFidelity, exportWordFidelity, type WordDerivedPublication } from './word-fidelity'
+import { isWordDerivedPublication } from './ooxml/derived-publication'
+import { exportCanonicalDocx } from './ooxml/canonical-export'
 import { verifyCanonicalAssets, type AssetReadOptions } from './asset-verification'
 import type { CanonicalNode } from '../shared/structured-backend-tools'
 import type { DocumentSnapshot, OpenedDocument } from '../shared/document-sidecar'
+import { OoxmlPackage } from './ooxml/package-store'
+import { PublicationJournal } from './ooxml/publication-journal'
+import { hashBytes, hashJson, type PublicationReceipt } from './ooxml/publication-receipt'
+import { PackageBindingStore } from './ooxml/package-binding-store'
+import type { PreparedMutationStore } from './ooxml/prepared-mutation-store'
 
-const writes = new Map<string, Promise<void>>()
+const writes = new Map<string, Promise<PublicationReceipt | undefined>>()
 
 // ─── Template definitions (memoized module-level, {DATE} substituted at call time) ───
 
@@ -82,8 +89,14 @@ const TEMPLATE_DEFINITIONS: Record<string, string> = {
 }
 
 export class DocumentStore {
+  private readonly bindings?: PackageBindingStore
+  private readonly prepared?: PreparedMutationStore
+  constructor(options: { bindingDirectory?: string; preparedMutations?: PreparedMutationStore } = {}) {
+    if (options.bindingDirectory) this.bindings = new PackageBindingStore(options.bindingDirectory)
+    this.prepared = options.preparedMutations
+  }
   private currentFilePath: string | null = null
-  private wordSources = new Map<string, { hash: string; baseline: Record<string, unknown> }>()
+  private wordSources = new Map<string, { hash: string; baseline: Record<string, unknown>; derived?: WordDerivedPublication }>()
   private pathKey(path: string): string { return process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path) }
   private assertWordCapacity(path: string, baseline: Record<string, unknown>): void {
     const key = this.pathKey(path)
@@ -91,9 +104,13 @@ export class DocumentStore {
     this.wordSources.forEach((source, sourceKey) => { if (sourceKey !== key) bytes += Buffer.byteLength(JSON.stringify(source.baseline)) })
     if ((!this.wordSources.has(key) && this.wordSources.size >= 32) || bytes > 64 * 1024 * 1024) throw new Error('Word source capacity exceeded')
   }
-  private retainWordSource(path: string, hash: string, baseline: Record<string, unknown>): void {
+  private retainWordSource(path: string, hash: string, baseline: Record<string, unknown>, derived?: WordDerivedPublication): void {
     this.assertWordCapacity(path, baseline)
-    this.wordSources.set(this.pathKey(path), { hash, baseline: structuredClone(baseline) })
+    const key = this.pathKey(path)
+    // Derived publication state survives re-opens of the same package bytes;
+    // a different package invalidates it (provenance is re-established on save).
+    const retained = derived ?? (this.wordSources.get(key)?.hash === hash ? this.wordSources.get(key)!.derived : undefined)
+    this.wordSources.set(key, { hash, baseline: structuredClone(baseline), ...(retained ? { derived: structuredClone(retained) } : {}) })
   }
   async openedWordSource(filePath: string): Promise<{ bytes: Buffer; baseline: Record<string, unknown> } | null> {
     const source = this.wordSources.get(this.pathKey(filePath))
@@ -103,18 +120,48 @@ export class DocumentStore {
     return { bytes, baseline: structuredClone(source.baseline) }
   }
 
+  /**
+   * Trusted captured baseline for the prepared-mutation pipeline: the exact
+   * canonical model bound to the selected physical source hash, plus its
+   * derived publication bindings. Never renderer-manufactured. Cloned.
+   */
+  capturedWordBaseline(filePath: string): { hash: string; baseline: Record<string, unknown>; derived?: WordDerivedPublication } | undefined {
+    const source = this.wordSources.get(this.pathKey(filePath))
+    if (!source) return undefined
+    return { hash: source.hash, baseline: structuredClone(source.baseline),
+      ...(source.derived ? { derived: structuredClone(source.derived) } : {}) }
+  }
+
   async openFile(filePath: string): Promise<OpenedDocument> {
     const ext = filePath.split('.').pop()?.toLowerCase()
+    const recoveryWarnings: string[] = []
+    if (ext === 'docx' && existsSync(`${filePath}.publish`)) {
+      const recovered = await new PublicationJournal(filePath).recover()
+      if (recovered.status === 'needs-sidecar') throw new Error('Interrupted Word publication restored package bytes but needs its canonical metadata restored before editing.')
+      if (recovered.status === 'quarantined') recoveryWarnings.push('Word publication recovery quarantined inconsistent metadata; the document bytes remain available.')
+    }
+    // Recovery may publish a missing or newer staged package. Never continue
+    // with bytes read before the journal selected the authoritative package.
     const bytes = await readFile(filePath)
     const { sidecar, warnings } = ['docx', 'html', 'htm', 'md'].includes(ext || '')
       ? await loadSidecar(filePath, bytes) : { sidecar: undefined, warnings: [] }
+    warnings.push(...recoveryWarnings)
     if (ext === 'docx') {
       const analysis = analyzeDocxPackage(bytes)
       if (!this.wordSources.has(this.pathKey(filePath)) && this.wordSources.size >= 32) throw new Error('Word source capacity exceeded')
       const baseline = sidecar?.version === 2 && sidecar.model ? structuredClone(sidecar.model) : importWordFidelity(bytes)
       this.retainWordSource(filePath, analysis.sha256, baseline)
+      if (this.bindings && sidecar?.documentId) {
+        // Re-capture only when the package or exact model changed, so an open
+        // never rewrites a record that still holds valid derived bindings.
+        const modelHash = hashBytes(JSON.stringify(baseline))
+        const existing = await this.bindings.load(sidecar.documentId).catch(() => undefined)
+        if (!existing || existing.packageHash !== analysis.sha256 || existing.modelHash !== modelHash) {
+          await this.bindings.capture(sidecar.documentId, new OoxmlPackage(bytes), baseline, analysis.sha256)
+        }
+      }
       warnings.push(...analysis.warnings)
-      warnings.push('Original Word objects and formatting are preserved. Source-bound blocks currently support text-only edits; unsupported objects remain read-only. Save to a new filename.')
+      warnings.push('Original Word objects are preserved. Paragraph text, run marks, paragraph ordering and explicit page breaks support native OOXML edits; unsupported objects remain read-only. Save to a new filename.')
       if (analysis.features.macros) warnings.push('Macro-bearing Word packages cannot be exported.')
       if (!sidecar) {
         this.currentFilePath = filePath
@@ -137,7 +184,7 @@ export class DocumentStore {
     return { content, filePath, warnings }
   }
 
-  async saveFile(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<void> {
+  async saveFile(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<PublicationReceipt | undefined> {
     snapshot = snapshot ? structuredClone(snapshot) : undefined
     const key = /\.docx$/i.test(filePath) ? 'word-package-publication' : this.pathKey(filePath)
     const previous = writes.get(key) || Promise.resolve()
@@ -145,10 +192,34 @@ export class DocumentStore {
     writes.set(key, write)
     const cleanup = () => { if (writes.get(key) === write) writes.delete(key) }
     void write.then(cleanup, cleanup)
-    await write
+    return await write
   }
 
-  private async saveFileNow(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<void> {
+  private async publishWord(filePath: string, bytes: Buffer, html: string, snapshot: DocumentSnapshot | undefined,
+    sourcePackageHash: string, derived?: WordDerivedPublication): Promise<PublicationReceipt | undefined> {
+    if (!snapshot?.model) {
+      await saveWithSidecar(filePath, bytes, html, snapshot, () => atomicWriteFile(filePath, bytes, true))
+      return
+    }
+    const publication = { ...snapshot, documentId: snapshot.documentId || randomUUID() }
+    await prepareSidecarPublication(filePath, bytes, html, publication)
+    const receipt = await new PublicationJournal(filePath).publish({
+      documentId: publication.documentId, pkg: new OoxmlPackage(bytes),
+      modelHash: hashJson(publication.model), sourcePackageHash,
+      publishSidecar: () => saveWithSidecar(filePath, bytes, html, publication, async () => {})
+    })
+    if (this.bindings) {
+      try {
+        // The exact authored model is captured unchanged; derived publication
+        // bindings travel as a separately hashed blob on the same record.
+        await this.bindings.capture(publication.documentId, new OoxmlPackage(bytes), publication.model, sourcePackageHash,
+          derived ? { derived } : {})
+      } catch { throw new Error('Word package and canonical metadata were published, but restart binding capture failed. Reopen the saved document before editing further.') }
+    }
+    return receipt
+  }
+
+  private async saveFileNow(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<PublicationReceipt | undefined> {
     if (snapshot?.model) {
       await verifyCanonicalAssets(snapshot.model, { ...assets, basePath: snapshot.sourceFilePath || filePath })
       htmlContent = canonicalModelHTML(snapshot.model)
@@ -159,7 +230,21 @@ export class DocumentStore {
       // Conversion cannot preserve arbitrary OOXML. Never silently destroy an
       // existing package, including a destination chosen through Save As.
       const sourcePath = snapshot?.sourceFilePath?.toLowerCase().endsWith('.docx') ? snapshot.sourceFilePath : filePath
-      const source = this.wordSources.get(this.pathKey(sourcePath))
+      let source = this.wordSources.get(this.pathKey(sourcePath))
+      if (!source && this.bindings && snapshot?.documentId && snapshot?.sourceFilePath?.toLowerCase().endsWith('.docx')) {
+        const selectedBytes = await readFile(sourcePath)
+        const recovered = await this.bindings.resolve(snapshot.documentId, {
+          packageHash: createHash('sha256').update(selectedBytes).digest('hex')
+        })
+        // Restart rebinding: the main-owned baseline plus any verified derived
+        // publication bindings resolve together by the selected source hash.
+        if (recovered.derived !== undefined && !isWordDerivedPublication(recovered.derived)) {
+          throw new Error('Package binding derived publication is invalid; reopen the Word source before saving')
+        }
+        this.retainWordSource(sourcePath, recovered.binding.packageHash, recovered.model,
+          recovered.derived as WordDerivedPublication | undefined)
+        source = this.wordSources.get(this.pathKey(sourcePath))
+      }
       if (source) {
         if (!this.wordSources.has(this.pathKey(filePath)) && this.wordSources.size >= 32) throw new Error('Word source capacity exceeded')
         if (!snapshot?.model) throw new Error('Word preservation requires a canonical model')
@@ -169,21 +254,61 @@ export class DocumentStore {
         if (createHash('sha256').update(original).digest('hex') !== source.hash) throw new Error('Original Word package changed since opening; reopen before saving')
         const analysis = analyzeDocxPackage(original)
         if (analysis.features.macros) throw new Error('Macro-bearing Word packages cannot be exported')
-        const bytes = exportWordFidelity(original, source.baseline, snapshot.model)
-        await saveWithSidecar(filePath, bytes, htmlContent, snapshot, () => atomicWriteFile(filePath, bytes, true))
-        this.retainWordSource(filePath, createHash('sha256').update(bytes).digest('hex'), snapshot.model)
+        // Reviewed prepared mutations stage an internal candidate package for
+        // this document. The candidate never replaces the physical source pin
+        // (re-verified above): it is only the logical baseline for exports,
+        // and only when it is bound to this exact source path and hash.
+        const staged = snapshot.documentId && this.prepared ? this.prepared.accepted(snapshot.documentId) : undefined
+        const usable = staged && staged.physicalHash === source.hash &&
+          this.pathKey(staged.sourcePath) === this.pathKey(sourcePath) ? staged : undefined
+        if (staged && !usable) await this.prepared!.purge(snapshot.documentId!)
+        if (usable && (createHash('sha256').update(usable.candidateBytes).digest('hex') !== usable.candidateHash ||
+            hashJson(usable.targetModel) !== usable.targetModelHash)) {
+          await this.prepared!.purge(snapshot.documentId!)
+          throw new Error('Staged Word mutation provenance is corrupt; prepare the mutation again')
+        }
+        const exportBytes = usable ? usable.candidateBytes : original
+        const exportBaseline = usable ? usable.targetModel : source.baseline
+        const priorDerived = usable ? (usable.derived ?? source.derived) : source.derived
+        let derivedOut: WordDerivedPublication | undefined
+        // Exact no-op against the acknowledged target publishes the candidate
+        // verbatim; any further edits export through the fidelity diff.
+        const bytes = usable && hashJson(snapshot.model) === usable.targetModelHash
+          ? Buffer.from(usable.candidateBytes)
+          : exportWordFidelity(exportBytes, exportBaseline, snapshot.model, {
+            ...(priorDerived ? { priorDerived } : {}),
+            captureDerived: derived => { derivedOut = derived }
+          })
+        const effectiveDerived = derivedOut ?? priorDerived
+        const receipt = await this.publishWord(filePath, bytes, htmlContent, snapshot, source.hash, effectiveDerived)
+        // The editor model is retained byte-exact; derived state travels apart.
+        this.retainWordSource(filePath, createHash('sha256').update(bytes).digest('hex'), snapshot.model, effectiveDerived)
+        // The published file becomes the document's source; the staged
+        // candidate and its provenance are consumed.
+        if (usable) await this.prepared!.purge(snapshot.documentId!)
         this.currentFilePath = filePath
-        return
+        return receipt
       }
       if (snapshot?.sourceFilePath?.toLowerCase().endsWith('.docx')) throw new Error('Original Word source is no longer captured; reopen before saving')
       const sourceBound = (node: CanonicalNode): boolean =>
-        node.type === 'wordPreservedBlock' || node.attrs?.wordBlock != null || !!node.content?.some(sourceBound)
+        node.type === 'wordPreservedBlock' || node.attrs?.wordBlock != null ||
+        !!(node.attrs?.wordStories as { stories?: Array<{ partName?: string }> } | undefined)?.stories?.some(story => story.partName) || !!node.content?.some(sourceBound)
       if (snapshot?.model && sourceBound(snapshot.model as unknown as CanonicalNode)) throw new Error('Preserved Word blocks require their original captured package; reopen the Word source')
       if (existsSync(filePath)) {
         throw new Error('DOCX conversion cannot safely overwrite an existing Word document. Save to a new filename or use HTML to preserve editable content.')
       }
-      const buffer = Buffer.from(await exportDocx(htmlContent))
-      await saveWithSidecar(filePath, buffer, htmlContent, snapshot, () => atomicWriteFile(filePath, buffer, true))
+      const buffer = Buffer.from(snapshot?.model ? await exportCanonicalDocx(snapshot.model) : await exportDocx(htmlContent))
+      const publishedBaseline = importWordFidelity(buffer)
+      this.assertWordCapacity(filePath, publishedBaseline)
+      const receipt = await this.publishWord(filePath, buffer, htmlContent, snapshot, createHash('sha256').update(buffer).digest('hex'))
+      // New authoring models may contain nested lists/notes that are not yet
+      // source-editable. Reopen supplies their preservation model/sidecar.
+      if (snapshot?.model && (snapshot.model.content as Array<{ type: string }> | undefined)?.every(node =>
+        ['paragraph', 'pageBreak', 'assetManifest'].includes(node.type))) {
+        this.retainWordSource(filePath, createHash('sha256').update(buffer).digest('hex'), snapshot.model)
+      }
+      this.currentFilePath = filePath
+      return receipt
     } else if (ext === 'md') {
       const md = this.htmlToMarkdown(htmlContent)
       await mkdir(dirname(filePath), { recursive: true })
