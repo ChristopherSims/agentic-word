@@ -196,7 +196,7 @@ export class DocumentStore {
   }
 
   private async publishWord(filePath: string, bytes: Buffer, html: string, snapshot: DocumentSnapshot | undefined,
-    sourcePackageHash: string, derived?: WordDerivedPublication): Promise<PublicationReceipt | undefined> {
+    sourcePackageHash: string, derived?: WordDerivedPublication, expectedDestinationHash?: string): Promise<PublicationReceipt | undefined> {
     if (!snapshot?.model) {
       await saveWithSidecar(filePath, bytes, html, snapshot, () => atomicWriteFile(filePath, bytes, true))
       return
@@ -206,6 +206,7 @@ export class DocumentStore {
     const receipt = await new PublicationJournal(filePath).publish({
       documentId: publication.documentId, pkg: new OoxmlPackage(bytes),
       modelHash: hashJson(publication.model), sourcePackageHash,
+      ...(expectedDestinationHash ? { exclusiveDestination: false, expectedDestinationHash } : {}),
       publishSidecar: () => saveWithSidecar(filePath, bytes, html, publication, async () => {})
     })
     if (this.bindings) {
@@ -249,7 +250,8 @@ export class DocumentStore {
         if (!this.wordSources.has(this.pathKey(filePath)) && this.wordSources.size >= 32) throw new Error('Word source capacity exceeded')
         if (!snapshot?.model) throw new Error('Word preservation requires a canonical model')
         this.assertWordCapacity(filePath, snapshot.model)
-        if (existsSync(filePath)) throw new Error('Word preservation cannot safely overwrite an existing document. Save to a new filename.')
+        const replacesSource = this.pathKey(filePath) === this.pathKey(sourcePath)
+        if (existsSync(filePath) && !replacesSource) throw new Error('Word preservation cannot safely overwrite an existing document. Save to a new filename.')
         const original = await readFile(sourcePath)
         if (createHash('sha256').update(original).digest('hex') !== source.hash) throw new Error('Original Word package changed since opening; reopen before saving')
         const analysis = analyzeDocxPackage(original)
@@ -280,7 +282,8 @@ export class DocumentStore {
             captureDerived: derived => { derivedOut = derived }
           })
         const effectiveDerived = derivedOut ?? priorDerived
-        const receipt = await this.publishWord(filePath, bytes, htmlContent, snapshot, source.hash, effectiveDerived)
+        const receipt = await this.publishWord(filePath, bytes, htmlContent, snapshot, source.hash, effectiveDerived,
+          replacesSource ? source.hash : undefined)
         // The editor model is retained byte-exact; derived state travels apart.
         this.retainWordSource(filePath, createHash('sha256').update(bytes).digest('hex'), snapshot.model, effectiveDerived)
         // The published file becomes the document's source; the staged

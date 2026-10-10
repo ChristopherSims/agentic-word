@@ -46,6 +46,44 @@ const publish = (path: string, pkg: OoxmlPackage, onStage?: (stage: PublicationS
   })
 
 describe('recoverable package publication', () => {
+  it('recovers an interrupted verified replacement of the current destination', async () => {
+    const path = await destination(), old = fixturePackage('old'), next = fixturePackage('next')
+    await publish(path, old)
+    const input = { documentId: 'document-a', pkg: next, modelHash, sourcePackageHash: old.hash,
+      exclusiveDestination: false, expectedDestinationHash: old.hash, publishSidecar: sidecarPublisher(path, next) }
+    await expect(new PublicationJournal(path).publish({ ...input, onStage: stage => {
+      if (stage === 'package-staged') throw new Error('replacement crash')
+    } })).rejects.toThrow('replacement crash')
+    expect(await readFile(path)).toEqual(old.original())
+    expect((await new PublicationJournal(path).recover('document-a')).status).toBe('needs-sidecar')
+    expect(await readFile(path)).toEqual(next.original())
+    const receipt = await new PublicationJournal(path).publish(input)
+    expect(receipt.journalSequence).toBe(2)
+  })
+  it('refuses a destination changed between replacement preparation and publication', async () => {
+    const path = await destination(), old = fixturePackage('old'), next = fixturePackage('next'), foreign = fixturePackage('foreign')
+    await publish(path, old)
+    await expect(new PublicationJournal(path).publish({
+      documentId: 'document-a', pkg: next, modelHash, sourcePackageHash: old.hash,
+      exclusiveDestination: false, expectedDestinationHash: old.hash, publishSidecar: sidecarPublisher(path, next),
+      onStage: async stage => { if (stage === 'package-staged') await writeFile(path, foreign.original()) }
+    })).rejects.toThrow('changed since opening')
+    expect(await readFile(path)).toEqual(foreign.original())
+    expect((await new PublicationJournal(path).recover('document-a')).status).toBe('quarantined')
+    expect(await readFile(path)).toEqual(foreign.original())
+  })
+  it('promotes verified replacement metadata over the previous sidecar after a crash', async () => {
+    const path = await destination(), old = fixturePackage('old'), next = fixturePackage('next')
+    await publish(path, old)
+    await expect(new PublicationJournal(path).publish({
+      documentId: 'document-a', pkg: next, modelHash, sourcePackageHash: old.hash,
+      exclusiveDestination: false, expectedDestinationHash: old.hash,
+      publishSidecar: () => saveWithSidecar(path, next.original(), canonicalModelHTML(model),
+        { documentId: 'document-a', model }, async () => { throw new Error('sidecar replacement crash') })
+    })).rejects.toThrow('sidecar replacement crash')
+    expect((await new PublicationJournal(path).recover('document-a')).status).toBe('committed')
+    expect((await new DocumentStore().openFile(path)).model).toEqual(model)
+  })
   it('publishes package and sidecar with a durable receipt holding separate hashes', async () => {
     const path = await destination()
     const pkg = fixturePackage('published')

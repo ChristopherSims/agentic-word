@@ -45,6 +45,8 @@ export interface JournalRecord {
   packageHash: string
   modelHash: string
   sourcePackageHash: string
+  /** Verified previous destination, present only for same-document replacement. */
+  expectedDestinationHash?: string
   stage: PublicationStage
   startedAt: string
   updatedAt: string
@@ -86,6 +88,10 @@ function validateCore(value: unknown): JournalCore {
       throw new CorruptPublicationError(`Publication journal has an invalid ${field}`)
     }
   }
+  if (record.expectedDestinationHash !== undefined &&
+      (typeof record.expectedDestinationHash !== 'string' || !HASH.test(record.expectedDestinationHash))) {
+    throw new CorruptPublicationError('Publication journal has an invalid expected destination hash')
+  }
   if (!Number.isSafeInteger(record.sequence) || (record.sequence as number) < 1) {
     throw new CorruptPublicationError('Publication journal has an invalid sequence')
   }
@@ -105,6 +111,7 @@ function validateCore(value: unknown): JournalCore {
     packageHash: record.packageHash as string,
     modelHash: record.modelHash as string,
     sourcePackageHash: record.sourcePackageHash as string,
+    ...(record.expectedDestinationHash !== undefined ? { expectedDestinationHash: record.expectedDestinationHash } : {}),
     stage: record.stage as PublicationStage,
     startedAt: record.startedAt as string,
     updatedAt: record.updatedAt as string
@@ -139,6 +146,7 @@ export interface PublishInput {
   publishSidecar: () => Promise<void>
   /** Refuse to replace an existing destination (Word preservation default: true). */
   exclusiveDestination?: boolean
+  expectedDestinationHash?: string
   /** Test/diagnostics hook invoked after each stage is durably recorded. */
   onStage?: (stage: PublicationStage, record: JournalRecord) => void | Promise<void>
 }
@@ -302,6 +310,10 @@ export class PublicationJournal {
     if (!HASH.test(input.modelHash) || !HASH.test(input.sourcePackageHash)) {
       throw new Error('Publication requires exact model and source package hashes')
     }
+    if (input.expectedDestinationHash !== undefined &&
+        (typeof input.expectedDestinationHash !== 'string' || !HASH.test(input.expectedDestinationHash))) {
+      throw new Error('Publication requires an exact previous destination hash')
+    }
     const bytes = input.pkg.original()
     const packageHash = input.pkg.hash
     if (packageHash !== hashBytes(bytes)) throw new Error('Published package hash does not match its bytes')
@@ -326,9 +338,11 @@ export class PublicationJournal {
         return this.committedReceipt(existing)
       }
       if (existing.sequence >= Number.MAX_SAFE_INTEGER - 1) throw new Error('Publication journal sequence exhausted')
+      await this.verifyCommittedState(existing)
     }
-    if (existing && (existing.packageHash !== packageHash ||
-        existing.modelHash !== input.modelHash || existing.sourcePackageHash !== input.sourcePackageHash)) {
+    if (existing && existing.stage !== 'committed' && (existing.packageHash !== packageHash ||
+        existing.modelHash !== input.modelHash || existing.sourcePackageHash !== input.sourcePackageHash ||
+        existing.expectedDestinationHash !== input.expectedDestinationHash)) {
       await this.quarantine('stale-attempt')
       throw new CorruptPublicationError('An interrupted publication no longer matches the save being attempted; it was quarantined')
     }
@@ -342,12 +356,13 @@ export class PublicationJournal {
         sequence: existing ? existing.sequence + 1 : 1,
         documentId: input.documentId, destinationHash: destinationKey(this.destination),
         packageHash, modelHash: input.modelHash, sourcePackageHash: input.sourcePackageHash,
+        ...(input.expectedDestinationHash ? { expectedDestinationHash: input.expectedDestinationHash } : {}),
         stage: 'package-staged' as PublicationStage,
         startedAt: new Date().toISOString(), updatedAt: new Date().toISOString()
       })
       await atomicWriteFile(this.stagedPath, bytes, !(await this.entryExists(this.stagedPath)))
       if (input.onStage) await input.onStage('package-staged', record)
-      await this.publishStagedPackage(bytes, packageHash, exclusive)
+      await this.publishStagedPackage(bytes, packageHash, exclusive, input.expectedDestinationHash)
       record = await this.advance(record, 'package-published', input)
     }
     await input.publishSidecar()
@@ -376,7 +391,7 @@ export class PublicationJournal {
   }
 
   /** Publish the already-verified staged bytes to the destination. */
-  private async publishStagedPackage(bytes: Buffer, packageHash: string, exclusive: boolean): Promise<void> {
+  private async publishStagedPackage(bytes: Buffer, packageHash: string, exclusive: boolean, expectedDestinationHash?: string): Promise<void> {
     const onDisk = await this.readDestination()
     if (onDisk !== undefined) {
       const onDiskHash = hashBytes(onDisk)
@@ -384,7 +399,11 @@ export class PublicationJournal {
         throw new ForeignPublicationError('Destination already contains a different package; refusing to overwrite it')
       }
       if (onDiskHash === packageHash) return // Idempotent resume: destination already holds these exact bytes.
+      if (expectedDestinationHash && onDiskHash !== expectedDestinationHash) {
+        throw new ForeignPublicationError('Word destination changed since opening; refusing to overwrite it')
+      }
     }
+    if (expectedDestinationHash && onDisk === undefined) throw new ForeignPublicationError('Word destination disappeared before saving')
     await atomicWriteFile(this.destination, bytes, exclusive)
   }
 
@@ -397,7 +416,7 @@ export class PublicationJournal {
         await this.quarantine('corrupt-staged-package')
         throw new CorruptPublicationError('Staged package no longer matches the journal; it was quarantined')
       }
-      await this.publishStagedPackage(staged, packageHash, exclusive)
+      await this.publishStagedPackage(staged, packageHash, exclusive, record.expectedDestinationHash)
       return this.writeRecord({ ...record, stage: 'package-published', updatedAt: new Date().toISOString() })
     }
     return record
@@ -517,11 +536,17 @@ export class PublicationJournal {
       const quarantinePath = await this.quarantine('unsafe-destination')
       return { status: 'quarantined', reason: (error as Error).message, quarantinePath }
     }
-    if (destination && hashBytes(destination) !== record.packageHash) {
+    if (destination && hashBytes(destination) !== record.packageHash &&
+        hashBytes(destination) !== record.expectedDestinationHash) {
       const quarantinePath = await this.quarantine('foreign-destination')
       return { status: 'quarantined', reason: 'Destination contains a different package than the interrupted publication', quarantinePath }
     }
+    if (!destination && record.expectedDestinationHash) {
+      const quarantinePath = await this.quarantine('missing-replacement-destination')
+      return { status: 'quarantined', reason: 'Replacement destination disappeared', quarantinePath }
+    }
     if (!destination) await atomicWriteFile(this.destination, staged, true)
+    else if (hashBytes(destination) !== record.packageHash) await atomicWriteFile(this.destination, staged)
     record = await this.writeRecord({ ...record, stage: 'package-published', updatedAt: new Date().toISOString() })
     // Finish the sidecar stage from the sidecar's own staged `.pending` record.
     const completed = await this.completeSidecar(record)
@@ -549,12 +574,18 @@ export class PublicationJournal {
    */
   private async completeSidecar(record: JournalRecord): Promise<boolean | 'refused'> {
     const finalPath = sidecarPath(this.destination)
+    let replacingPrevious = false
     const finalRaw = await this.readBounded(finalPath, MAX_SIDECAR_BYTES, 'Unsafe existing sidecar')
       .catch(() => 'unsafe' as const)
     if (finalRaw !== undefined && finalRaw !== 'unsafe') {
       try {
-        if (sidecarMatchesRecord(validateSidecar(finalRaw.toString('utf8')), record)) return true
-        return 'refused' // Fully valid but belongs to another document/package.
+        const sidecar = validateSidecar(finalRaw.toString('utf8'))
+        if (sidecarMatchesRecord(sidecar, record)) return true
+        if (!record.expectedDestinationHash || sidecar.documentId !== record.documentId ||
+            sidecar.fileHash !== record.expectedDestinationHash) return 'refused'
+        replacingPrevious = true
+        // A verified previous sidecar can stay until the replacement's pending
+        // metadata is available. It must not be treated as the new receipt.
       } catch {
         return 'refused' // Unreadable, unrecognized or future-version bytes: keep them.
       }
@@ -570,10 +601,14 @@ export class PublicationJournal {
     } catch {
       return 'refused' // A corrupt staged sidecar cannot prove this publication.
     }
-    if (!sidecarMatchesRecord(sidecar, record)) return 'refused'
+    if (!sidecarMatchesRecord(sidecar, record)) {
+      if (record.expectedDestinationHash && sidecar.documentId === record.documentId &&
+          sidecar.fileHash === record.expectedDestinationHash) return false
+      return 'refused'
+    }
     // Promote the exact verified bytes; never reserialize, never overwrite an
     // existing final sidecar (the branch above already returned for one).
-    await atomicWriteFile(finalPath, pendingRaw, true)
+    await atomicWriteFile(finalPath, pendingRaw, !replacingPrevious)
     return true
   }
 }
