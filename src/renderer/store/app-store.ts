@@ -184,8 +184,11 @@ interface AppState {
   focusMode: boolean
   /** Docked agent workspace rail (ui-updates.md §4.6, agent-only by decision). */
   inspectorOpen: boolean
-  /** Docked rail width as a percentage of the window. */
+  /** Docked rail width as a percentage of the window (legacy; superseded by inspectorSizePx). */
   inspectorSize: number
+  /** Docked rail width in pixels — resizing the window keeps this absolute
+      width, so the editor pane absorbs the difference dynamically. */
+  inspectorSizePx: number
   wordCount: number
   charCount: number
 
@@ -616,6 +619,7 @@ interface AppState {
   toggleFocusMode: () => void
   setInspectorOpen: (open: boolean) => void
   setInspectorSize: (size: number) => void
+  setInspectorSizePx: (sizePx: number) => void
   setWordCount: (count: number) => void
   setCharCount: (count: number) => void
   addChatMessage: (msg: ChatMessage) => void
@@ -1089,6 +1093,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   focusMode: false,
   inspectorOpen: true,
   inspectorSize: 27,
+  inspectorSizePx: 420,
   wordCount: 0,
   charCount: 0,
 
@@ -1594,6 +1599,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   toggleFocusMode: () => set((s) => ({ focusMode: !s.focusMode })),
   setInspectorOpen: (open) => set({ inspectorOpen: open, chatSidebarOpen: open }),
   setInspectorSize: (size) => set({ inspectorSize: size }),
+  setInspectorSizePx: (sizePx) => set({ inspectorSizePx: Math.max(300, Math.round(sizePx)) }),
   setWordCount: (count) => set({ wordCount: count }),
   setCharCount: (count) => set({ charCount: count }),
   addChatMessage: (msg) => set((s) => ({ chatMessages: [...s.chatMessages, msg] })),

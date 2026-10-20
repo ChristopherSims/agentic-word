@@ -1,4 +1,4 @@
-import React, { useEffect, lazy, Suspense } from 'react'
+import React, { useEffect, lazy, useState, Suspense } from 'react'
 import { Box, Drawer, useMediaQuery } from '@mui/material'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { EnhancedEditorPanel } from './components/EnhancedEditorPanel'
@@ -104,12 +104,31 @@ export const App: React.FC = () => {
   const setFocusMode = useAppStore((s) => s.setFocusMode)
   const inspectorOpen = useAppStore((s) => s.inspectorOpen)
   const setInspectorOpen = useAppStore((s) => s.setInspectorOpen)
-  const inspectorSize = useAppStore((s) => s.inspectorSize)
-  const setInspectorSize = useAppStore((s) => s.setInspectorSize)
   const vcsPanelOpen = useAppStore((s) => s.vcsPanelOpen)
   const outlineOpen = useAppStore((s) => s.outlineOpen)
   const docStatsPanelOpen = useAppStore((s) => s.docStatsPanelOpen)
   const isNarrow = useMediaQuery('(max-width: 1099px)')
+  // Workspace width persists in PIXELS: resizing the window keeps the
+  // workspace's absolute width and the editor pane picks up the difference.
+  // The initial value is frozen (react-resizable-panels re-applies a changed
+  // defaultSize during drag, which fights the user's resize); remount picks
+  // up the persisted px value.
+  const [inspectorWidthPx] = useState(useAppStore.getState().inspectorSizePx)
+  const setInspectorSizePx = useAppStore((s) => s.setInspectorSizePx)
+  // Cap the workspace expansion at "document sheet (816px) + a 24px desk gap
+  // on each side", so expanding it removes the gray desk around the document
+  // but stops before clipping or crowding the sheet.
+  const [windowWidth, setWindowWidth] = useState(window.innerWidth)
+  // Whether the workspace was sized flush against that cap: if so, window
+  // resizes keep it flush (the document stays gap-tight) instead of leaving
+  // a growing desk gap.
+  const [inspectorPinnedToCap, setInspectorPinned] = useState(false)
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth)
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+  const inspectorMaxPx = Math.max(300, windowWidth - (816 + 48))
 
   // Publish unsaved state to the main process so closing the app can warn
   // (and offer to save) only when an open document has unsaved changes.
@@ -885,8 +904,19 @@ export const App: React.FC = () => {
             </Drawer>
           </div>
         ) : (
-          <Group orientation="horizontal" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-            <Panel minSize={480}>
+          <Group
+            orientation="horizontal"
+            style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}
+            onLayoutChanged={(layout, meta) => {
+              // Only user drags change the pin; resizes keep it.
+              if (meta.isUserInteraction) {
+                setInspectorSizePx(Math.round((layout['agent-dock'] ?? 0) / 100 * windowWidth))
+                setInspectorPinned(layout['agent-dock'] !== undefined &&
+                  inspectorMaxPx - (layout['agent-dock'] / 100) * windowWidth <= 2)
+              }
+            }}
+          >
+            <Panel id="editor-main" minSize={480}>
               <div style={{ height: '100%', display: 'flex', flexDirection: 'column', overflow: 'hidden' }}>
                 <EnhancedEditorPanel />
                 {!focusMode && <MdPreview />}
@@ -896,10 +926,14 @@ export const App: React.FC = () => {
               <>
                 <Separator className="inspector-resize-handle" />
                 <Panel
-                  defaultSize={`${inspectorSize}%`}
-                  minSize={300}
-                  maxSize={560}
-                  onResize={(size) => setInspectorSize(size.asPercentage)}
+                  id="agent-dock"
+                  defaultSize={inspectorWidthPx}
+                  // Pin desk-flush: when the user dragged to the cap, min=max
+                  // locks the dock to the (window-following) cap so the sheet
+                  // keeps its small desk gap across window resizes.
+                  minSize={inspectorPinnedToCap ? inspectorMaxPx : 300}
+                  maxSize={inspectorMaxPx}
+                  onResize={(size) => setInspectorSizePx(size.inPixels)}
                 >
                   <div style={{ height: '100%', minWidth: 0 }}>
                     <Suspense fallback={<div />}><Inspector /></Suspense>

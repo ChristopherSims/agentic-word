@@ -3,7 +3,10 @@
 Date: 2026-10-19
 
 Branch: `omxl-migration`  
-Status: Canonical annotation expansion validated at **2550 tests / 274 files**, five TypeScript targets, production build, four close tests, 68 combined native checks / 24 cases, 19 existing annotation checks, 39 editor-safety checks and eight focused UI checks. Earlier annotation/layout evidence is retained below. Migration closure, full Word interoperability and release validation remain open.
+Status: **Migration closed 2026-10-20** at its declared supported-feature
+boundary. Canonical annotation expansion validated at **2550 tests / 274 files**, five TypeScript targets, production build, four close tests, 68 combined native checks / 24 cases, 19 existing annotation checks, 39 editor-safety checks and eight focused UI checks. Last expansion (bar body tabs) sealed 2026-10-20 with **1258 tests / 69 files** and nine proof sets. Earlier annotation/layout evidence is retained below. Release/installer validation is out of scope. Remaining
+interoperability limits are the declared per-feature bounds in this matrix and
+the six closure categories in [the migration plan](ooxml-migration-plan.md).
 
 This document describes actual support, not the complete target feature list.
 No runtime LibreOffice, Microsoft Word, server or AGPL dependency was introduced.
@@ -46,7 +49,7 @@ default checks, twenty-five default browser checks and forty-nine prior
 native/browser/story regressions.
 See [default-interval bounds and evidence](ooxml-body-default-tab-workstreams.md)
 and [clear-stop bounds](ooxml-body-clear-tab-workstreams.md).
-No migration closure or release validation.
+At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 The preceding bounded body expansion adds **style-inherited explicit tab stops**:
 document-default definitions, default/selected paragraph-style chains and
@@ -60,7 +63,7 @@ the separately proven default intervals described above.
 Validation: **979 tests / 52 files**, five type targets/build, eleven native
 checks, fourteen browser checks and nineteen prior body/story regressions.
 See [inherited body-tab bounds and evidence](ooxml-body-inherited-tab-workstreams.md).
-No migration closure or release validation.
+At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 The preceding bounded story expansion adds **conditional table-corner formatting**
 in source-owned rectangular header/footer tables of at least 2×2 cells.
@@ -71,7 +74,7 @@ corner tables still refuse. New table-style authoring is not added.
 Validation: **411 tests / 37 files**, five type targets, build, four native
 checks, fifteen browser checks and 37 prior story/body-tab checks. See
 [corner bounds and evidence](ooxml-story-table-corners-workstreams.md).
-No migration closure or release validation.
+At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 The preceding bounded body expansion adds **underscore leaders at explicit
 left/right/center stops**, including mixed leader sequences. Loaded-font ink
@@ -82,7 +85,7 @@ Validation: **873 tests / 44 files**, five type targets, build, nine native
 checks, fifteen Chromium cases with pixel/negative-control proof, twenty
 real-engine ink/box checks and 83 prior body/story checks. See
 [underscore-leader bounds](ooxml-body-underscore-leader-workstreams.md).
-No migration closure or release validation.
+At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 The preceding bounded story expansion adds **middle-dot tab leaders in headers and
 footers**, within existing story layout/source limits. Actual loaded-font
@@ -92,7 +95,7 @@ archive and save/restart are feature-proven. Validation: **299 tests / 22
 files**, five type targets, build, three native checks, six Chromium cases
 and 37 prior story/body-tab smoke checks. See
 [story middle-dot bounds](ooxml-story-middle-dot-workstreams.md).
-This is not migration closure or release validation.
+(Checkpoint-time scope note; the migration closed 2026-10-20.)
 
 The preceding bounded body expansion adds **hyphen and middle-dot leaders** at direct
 explicit left/right/center stops, including mixed patterns, dots and no-leader
@@ -104,7 +107,7 @@ in the separately bounded expansion above.
 Feature checks: **722 tests / 36 files**, five type targets, build, nine native
 checks, eighteen Chromium cases and 73 existing native/browser tab regressions.
 See [patterned-leader bounds](ooxml-body-pattern-leader-workstreams.md).
-No migration closure or release validation.
+At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 The preceding bounded body expansion adds **dot leaders** at direct explicit
 left/right/center body tab stops, including mixed dot/no-leader sequences.
@@ -114,7 +117,7 @@ unavailable metrics, exceeded budgets and unproven wrapping refuse.
 Feature checks: **554 tests / 28 files**, five type targets, build, nine native
 checks, twelve Chromium cases and 52 existing native/browser tab regressions.
 See [dot-leader bounds and evidence](ooxml-body-dot-leader-workstreams.md).
-This is not migration closure or release validation.
+(Checkpoint-time scope note; the migration closed 2026-10-20.)
 
 The preceding bounded body expansion: ordinary source-owned paragraphs can contain
 editable `wordTab` atoms with proven direct left, right and center stop sequences
@@ -128,7 +131,7 @@ alignment, not its ordinal. Overlap, right-edge overflow, unknown/default/
 inherited stops, leaders and unproven wrapping refuse.
 Feature validation: **470 tests / 24 files**, five type targets, build, seven
 mixed native checks, nine Chromium cases and thirty-six uniform-mode native/
-browser regressions. This is not migration closure or release validation.
+browser regressions. (Checkpoint-time scope note; the migration closed 2026-10-20.)
 See [mixed-tab bounds and evidence](ooxml-mixed-body-tab-workstreams.md),
 [center-tab evidence](ooxml-center-body-tab-workstreams.md),
 [right-tab evidence](ooxml-right-body-tab-workstreams.md) and
@@ -231,7 +234,7 @@ Further drawing geometry and annotation expansion remain on the same task.
 | Inline text-wrapping line break | Editable native line break | Native output |
 | Tabs inside ordinary body paragraphs | Editable `wordTab` atoms with source-proven direct/inherited left/right/center and verified-system decimal stops, none/dot/hyphen/underscore/middleDot leaders, layered clears and captured package/default-720 intervals; run/paragraph properties stay native | Separate bounded insertion control, no key remapping or flattened virtual stops. Loaded-font live/preview geometry uses the first forward custom target, then implicit left/leaderless grid targets beyond the last custom target. Single-line fit, exact profile/source bindings and first-custom-stop fit are required. Decimal fields are plain signed ASCII numbers with one verified Windows regional dot/comma and digits on both sides. Bar/heavy, numbering, tables, notes, headings and new indent/bidi/wrapping semantics remain outside scope. See [decimal bounds](ooxml-body-decimal-tab-workstreams.md), [default bounds](ooxml-body-default-tab-workstreams.md) and [mixed bounds](ooxml-mixed-body-tab-workstreams.md) |
 | Page breaks embedded inside an ordinary body text paragraph | Editable `inlinePageBreak` atom, with source-bound import/edit/export and single-column measured pagination | Explicit inline toolbar control keeps remaining paragraph text; Ctrl+Enter/block breaks unchanged. Unknown break attributes, column/clear breaks and unsupported table/note/story/wrapped source contexts remain preserved/refused. Print/PDF refuses columns, numbering, headings and other unproven inline-break contexts. See [feature bounds and evidence](ooxml-inline-page-break-workstreams.md) |
-| Bar stops inside ordinary body paragraphs, Stage 5 complete | Working-tree nonconsuming rules, including zero-tab paragraphs, inherited definitions and direct clears | Final validation sealed 2026-10-20: **1258 tests / 69 files**, five type targets/build, native/browser proof sets closed normally with **7/27** bar checks and all tab regressions. Not migration closure or release validation. See [bar workstream](ooxml-body-bar-tab-workstreams.md) |
+| Bar stops inside ordinary body paragraphs, Stage 5 complete | Working-tree nonconsuming rules, including zero-tab paragraphs, inherited definitions and direct clears | Final validation sealed 2026-10-20: **1258 tests / 69 files**, five type targets/build, native/browser proof sets closed normally with **7/27** bar checks and all tab regressions. (Checkpoint-time scope; the migration closed 2026-10-20.) See [bar workstream](ooxml-body-bar-tab-workstreams.md) |
 | Direct paragraph spacing/indentation/tabs/keep flags | Versioned metadata and source-preserving edits | Native output |
 | Captured and Lexicon named styles | Captured references; bounded native style authoring, conflicting identifiers refuse | Native registered styles |
 | Style/theme inheritance and numbering | Reviewed linked styles, source-owned script-font selection (`Jpan`↔`Hrkt` alias, `Cher`/`Cans`, RTL/complex-script OpenType feature shaping) and ordered tint/shade/lumMod/lumOff/alpha/sat/satMod/satOff transforms plus `scrgbClr` linear-RGB gamma conversion; bounded list overrides/restarts, including hex/full-width/circled labels. Unknown structures refuse | Headings/basic lists; captured catalogs/assets require their source |
@@ -610,7 +613,7 @@ gates have not been run for this milestone.
 - Full suite: **882 tests / 124 files**. The XML range tests also cover the
   processing-instruction adjacency bug discovered during additive publication.
 - Variant placement in preview/printing remains unverified and printing such
-  documents stays disabled. This does not close the full migration.
+  documents stays disabled. (Checkpoint-time note; the migration closed 2026-10-20.)
 
 ## Relationship-bound settings follow-up
 

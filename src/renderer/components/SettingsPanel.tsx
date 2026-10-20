@@ -87,7 +87,7 @@ export const SettingsPanel: FC = () => {
         <IconButton
           onClick={handleClose}
           aria-label="Close settings"
-          sx={{ width: 36, height: 36, '& .MuiSvgIcon-root': { fontSize: 20 } }}
+          sx={{ width: 44, height: 44, mr: -1, '& .MuiSvgIcon-root': { fontSize: 22 } }}
         ><CloseIcon /></IconButton>
       </DialogTitle>
 

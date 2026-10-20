@@ -348,8 +348,10 @@ html, body, #root {
 }
 
 /* Docked inspector resize handle (react-resizable-panels).
-   Zero width and fully transparent — no gap or seam. The overhanging ::after
-   supplies a comfortable, invisible resize hit area. */
+   Zero width and fully transparent at rest — no gap or seam. The overhanging
+   ::after supplies a generous, mostly-invisible resize hit area; the handle
+   stacks above the workspace pane's inner content so the full hit area is
+   actually grabbable, and a faint hover/focus affordance shows where to drag. */
 .inspector-resize-handle {
   flex: 0 0 0px;
   width: 0;
@@ -358,18 +360,28 @@ html, body, #root {
   border: none !important;
   box-shadow: none !important;
   position: relative;
+  /* Above sibling pane content so the overhang stays grabbable. */
+  z-index: 20;
 }
 .inspector-resize-handle::after {
   content: '';
   position: absolute;
-  inset: 0 -4px;
+  inset: 0 -6px;
   cursor: col-resize;
+}
+/* Visible 4px grab strip while hovering (or keyboard-focusing) the handle. */
+.inspector-resize-handle:hover::after,
+.inspector-resize-handle:focus-visible::after,
+.inspector-resize-handle[data-resize-handle-active]::after {
+  background: color-mix(in oklab, var(--ui-accent, #2563eb) 45%, transparent);
+  inset: 0 -2px;
+  border-radius: 2px;
 }
 
 /* Full-height writing surface: the document fills the available editor
    space even when empty, without implying pagination. */
 .editor-document-wrapper {
-  flex: 1 0 auto;
+  flex: 1 0 100%;
   display: flex;
   flex-direction: column;
   min-height: 0;

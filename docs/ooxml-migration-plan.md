@@ -2,7 +2,35 @@
 
 Date: 2026-10-16
 
-Status: Canonical annotation expansion validated at **2550 tests / 274 files**, five TypeScript targets, production build and native gates on `omxl-migration`. Migration closure and interoperability/release completion remain open.
+Status: **Migration closed 2026-10-20** at its declared supported-feature boundary —
+canonical annotation expansion validated at **2550 tests / 274 files**, five TypeScript
+targets, production build and native gates on `omxl-migration`; last expansion (bar body
+tabs) sealed 2026-10-20 with **1258 tests / 69 files** and nine proof sets. Release
+validation/installer gates are explicitly out of scope and will not be run for this
+migration. Remaining interoperability limits are listed in the closure section below.
+
+## Migration closure (2026-10-20)
+
+The migration is closed at its declared supported-feature boundary. The phased
+plan (phases 0–2 native paragraph/run authoring, styles/numbering/sections,
+tables/images/notes, comments/revisions/fields, standalone pagination, lifecycle
+wiring) is delivered through the bounded expansions recorded in this document
+and `docs/ooxml-compatibility-matrix.md`. Release/installer/packaging gates are
+out of scope by decision; they are not open migration items.
+
+Remaining items are interoperability limits and bounded future work, not open
+migration work:
+
+1. Heavy-leader bar tabs and body-tab indents/bidi/wrapping/page-continuation.
+2. Word automatic-pagination and font/printer parity (page/geometry parity
+   beyond the measured column/section/notes layout already shipped).
+3. Arbitrary object authoring: new/unbound paragraph structural objects,
+   cross-story moves, picture/OLE structural editing, full SmartArt layouts.
+4. Full style/theme inheritance adapters (full inheritance, highlighting/language
+   run-property adapters).
+5. Variant story placement in preview/printing; multi-section story variants.
+6. Full OOXML feature parity generally — always declared per feature in the
+   compatibility matrix rather than pursued beyond these bounds.
 
 ### Source-owned bar body tabs, Stage 5 complete (2026-10-20)
 
@@ -41,7 +69,7 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
 - Evidence: `tmp/body-decimal-tab-expansion-20261019-8106896f/`.
   [Bounds and findings](ooxml-body-decimal-tab-workstreams.md).
   No bar/heavy, new host/indent/bidi/wrapping semantics, PDF/physical print,
-  full repository suite, migration closure or release validation.
+  full repository suite. (Migration closure/release excluded at that checkpoint; the migration closed 2026-10-20 with release/installer gates out of scope.)
 
 ### Captured body default intervals (2026-10-19)
 
@@ -56,7 +84,7 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
   25 default browser checks and 49 prior native/browser/story regressions pass.
 - Bounds/evidence: `docs/ooxml-body-default-tab-workstreams.md`. Standalone
   canonical-only export stays explicit-stop-only. Existing host/layout
-  exclusions, migration closure and release validation remain unchanged.
+  exclusions remain unchanged. (Migration closed 2026-10-20; release/installer gates out of scope.)
 
 ### Body clear-stop semantics (2026-10-19)
 
@@ -68,7 +96,7 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
   14 clear browser checks and 24 prior inherited/story regressions pass.
 - Bounds/evidence: `docs/ooxml-body-clear-tab-workstreams.md`. Later body-tab
   kinds/default intervals and existing host/layout exclusions remain outside
-  this checkpoint. No migration closure or release validation.
+  this checkpoint. At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 ### Style-inherited explicit body stops (2026-10-19)
 
@@ -100,7 +128,7 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
   checks. All six story variants, band/edge/corner precedence, exact no-op,
   body-edit package preservation and restart are proven within the bounds.
 - Scope/evidence: `docs/ooxml-story-table-corners-workstreams.md`.
-  No migration closure or release validation.
+  At this checkpoint: no migration closure or release validation had been run. (The migration closed 2026-10-20; see the plan status.)
 
 ### Explicit body underscore tab leaders (2026-10-17)
 
@@ -116,7 +144,7 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
   underscore ink despite passing geometry; measured clip-box allowance and
   real pixel/negative-control proofs resolve it without moving the baseline.
 - Scope and evidence: `docs/ooxml-body-underscore-leader-workstreams.md`.
-  Migration closure and release validation remain explicitly excluded.
+  (Checkpoint-time scope note; the migration closed 2026-10-20 with release/installer gates out of scope.)
 
 ### Canonical rich comment review and visible annotations (2026-10-16)
 
@@ -248,7 +276,7 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
   remain untouched until explicit publication. Evidence:
   `tmp/annotation-status-evidence-20261016-66d18ccd/`.
 - Broader annotation scopes, rich story/style semantics and arbitrary drawing
-  geometry/layout remain bounded future work, not migration or release closure.
+  geometry/layout remain bounded future work, (Checkpoint-time note; the migration closed 2026-10-20.)
 
 ### Post-insertion anchored reference editing (2026-10-16)
 

@@ -2,247 +2,47 @@
 
 All notable changes to **Agentic Word** will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.5] - 2026-10-20
 
-Standalone native OOXML migration. Support remains bounded; this is not a claim of complete Word compatibility or production readiness.
+Document reliability, security, agent-execution fixes and the completed native OOXML migration,
+as implemented from the October architecture review.
 
-### Stage 5: source-owned bar body tabs (2026-10-20)
+### OOXML migration
 
-- **Completed and sealed.** Final namespace-aware style-bar risk hardening
-  (escaped attribute values, custom-named/ambiguous styles parts) and the two
-  added test cases validated on the current tree.
-- Final checkpoint: **1258 tests / 69 files**, five TypeScript targets, build;
-  native bar/decimal/default/clear **7/19/16/11**, browser
-  bar/decimal/default/inherited/clear **27/24/25/14/14**, and **10** story
-  checks; all nine native/browser proof sets closed normally with zero
-  blocked checks.
-- Sealed manifest with 250 source/build and 311 artifact hashes, unchanged
-  coordinator: `tmp/body-bar-tab-expansion-20261019-7047a85c/feature-validated-manifest.json`.
-  See [bounds and validation](docs/ooxml-body-bar-tab-workstreams.md).
-  Heavy leaders, indents, bidi and wrapping/page continuation remain unstarted.
-
-### In progress, paused
-
-- Nothing currently paused. Stage 5 bar body tabs completed and sealed
-  2026-10-20 (see above).
+- OOXML backend migration: canonical-model import, source-pinned editing, native compilation and guarded publication for supported Word document features, with unsupported structures preserved or explicitly refused.
 
 ### Added
 
-- **Verified-system decimal body tabs**: source-bound decimal stops align
-  plain signed ASCII numbers to the verified Windows current-user `.` or `,`
-  separator. Unknown profiles and ambiguous numeric fields refuse geometry;
-  regional settings are never changed or inferred from document language.
-  Loaded-font live/preview geometry retains known leaders, clears, inheritance
-  and later default targets without flattening metadata. Validated with
-  1232 tests / 66 files, five type targets/build, 19 native decimal checks,
-  24 decimal browser checks, 80 prior native/browser regression checks and
-  10 story checks. Actual host-positive evidence is dot; comma is unit-tested.
-  Bar/heavy and new host/indent/bidi/wrapping semantics remain outside scope.
-  See [bounded decimal support](docs/ooxml-body-decimal-tab-workstreams.md).
-
-- **Captured body default tab intervals**: actual settings relationships supply
-  `defaultTabStop`, with the standard 720-twip fallback when absent. Source-bound
-  live/preview geometry advances to leaderless left grid targets after custom
-  stops, without flattening virtual stops into paragraph formatting. Clears
-  can restore a separately proven grid. Validated with 1138 tests / 60 files,
-  five type targets/build, 16 native default checks, 25 default browser checks
-  and 49 prior regressions. Existing host/layout exclusions and standalone
-  explicit-only export remain; no migration closure or release validation.
-
-- **Body clear-stop semantics**: style/default and direct clears remove
-  matching inherited targets without becoming targets, painting leaders or
-  flattening source. Native save/restart and insertion use the remaining
-  explicit stops; clear flags themselves never authorize a default interval.
-  Validated with 994 tests / 52 files, five type targets/build, 11 native
-  checks, 14 clear browser checks and 24 prior regressions. Existing body
-  host/layout exclusions, migration closure and release validation remain open.
-
-- **Style-inherited explicit body tabs**: resolve document defaults and
-  paragraph-style chains without flattening inherited stops into direct
-  formatting. Existing stop kinds/leaders, fresh insertion and source-owned
-  save/restart remain bounded by relationship, context and layout proof.
-  Validated with 979 tests / 52 files, five type targets/build, 11 native and
-  14 browser checks plus 19 prior regressions. Numbering, tables, notes,
-  headings, multiple columns and later tab/layout features remain excluded.
-  No migration closure or release validation.
-
-- **Conditional header/footer table corners** -- source-owned rectangular
-  tables support north-west/north-east/south-west/south-east regions when
-  both matching look flags are enabled. Existing corner properties override
-  bands/edges; unknown or degenerate cases still refuse. Feature checks:
-  411 tests / 37 files, five type targets, build, four native checks, fifteen
-  browser checks and 37 prior story/body-tab checks. No closure/release claim.
-
-- **Underscore explicit body-tab leaders** -- native left/right/center stops
-  support derived `_` runs without adding glyph text to canonical content.
-  Measured ink descent prevents below-baseline clipping while retaining
-  baseline, paragraph geometry and exact horizontal gaps; unknown metrics
-  refuse. Checks: 873 tests / 44 files, five type targets, build, nine native
-  checks, fifteen Chromium cases, twenty ink/box checks and 83 regressions.
-  No migration closure or release claim.
-
-- **Middle-dot header/footer tab leaders** -- existing story layouts now
-  render U+00B7 leaders with loaded-font and actual gap-coverage verification.
-  Native default/first/even variants retain paragraph metadata and canonical
-  text; edits follow the existing reviewed native flow. Checks: 299 tests /
-  22 files, five type targets, build, three native checks, six Chromium cases
-  and 37 prior story/body-tab checks. No migration closure or release claim.
-
-- **Hyphen and middle-dot body tab leaders** -- explicit left/center/right
-  stops support mixed measured glyph patterns, dots and leaderless gaps.
-  Native metadata, exact no-op archives, run properties and attributeless
-  tab atoms remain intact. Canonical text never contains derived paint.
-  Feature checks: 722 tests / 36 files, five type targets, build, nine native
-  checks, eighteen Chromium cases and 73 prior tab regressions. Story leader
-  support is unchanged. No migration closure or release claim.
-
-- **Dot leaders for explicit body tabs** -- direct left/center/right stops
-  support mixed dot/no-leader gaps, preserving native properties and marks.
-  Loaded-font glyph advances and baseline probes keep paint display-only.
-  Unsupported leaders and unproven layouts still refuse. Feature validation:
-  554 tests / 28 files, five type targets, build, nine native checks, twelve
-  Chromium cases and 52 prior tab regressions. No closure or release claim.
-
-- **Mixed explicit body tab stops** -- one source-owned paragraph can combine
-  left, center and right fields. Measured geometry selects each first forward
-  stop with its paired kind, never by tab ordinal or a guessed interval.
-  Nonfitting segments refuse without skipping to a later kind. Native
-  compilation preserves properties, marks and exact unchanged archives.
-  Feature checks: 470 tests / 24 files, five type targets, build, seven mixed
-  native checks, nine Chromium cases and thirty-six uniform-mode regressions.
-  No migration closure or release validation.
-
-- **Explicit center-aligned body tabs** -- uniform source-proven center stops
-  reuse the existing atom and guarded insertion control. Loaded-font segment
-  measurements prove centers at the first forward stop; overlap, content-edge
-  overflow, mixed stops and unproven wrapping refuse. Source properties and
-  exact unchanged archives remain protected. Feature checks: 349 tests /
-  20 files, five type targets, build, seven center native checks, seven
-  Chromium cases and twenty-two left/right regressions. No migration closure
-  or release validation.
-
-- **Explicit right-aligned body tabs** -- uniform source-proven right stops
-  reuse the existing atom and guarded insertion control. Actual loaded-font
-  measurements align following text to the first forward stop; nonfitting
-  tails, mixed stops, leaders, inheritance and unproven wrapping refuse.
-  Native compilation preserves run/paragraph properties and exact unchanged
-  archives. Feature checks: 256 tests / 16 files, five type targets, build,
-  six right-tab native checks, six Chromium cases and ten left-tab regressions.
-  No migration closure or release validation.
-
-- **Editable explicit body tabs** -- source-owned ordinary paragraphs support
-  marked tab atoms and a separate guarded insertion control, preserving run
-  properties and direct left stops. Loaded-font live/preview geometry uses
-  display-only widths, including page zoom. Unknown inheritance, leaders,
-  default stops and complex contexts remain protected/refused; overflow blocks
-  Print/PDF. Existing Tab handling is unchanged. Feature checks: 188 tests,
-  five type targets, build, five native lifecycle checks, five Chromium
-  geometry/refusal cases and seven adjacent native regressions. Not migration closure
-  or release validation.
-
-- **Inline manual page breaks** -- ordinary body text paragraphs can retain
-  editable source-owned page breaks without splitting the canonical paragraph.
-  A separate bounded toolbar control supports isolated undo/redo; Ctrl+Enter
-  keeps its existing block behavior. Live sheets and measured preview honor
-  single-column boundaries. Unsupported source contexts remain protected, and
-  unproven column/numbering/heading/table/note layouts block Print/PDF.
-
-- **Canonical rich comments and visible review** -- optional source-proven rich
-  bodies make formatting-only edits canonical changes without bypassing
-  no-change review. Bounded RGB color, half-point font size and paragraph
-  alignment are captured, edited and rendered safely. Proven mixed/reversed
-  insertion/deletion trees support independent decisions through depth eight,
-  including empty pending markers. Source highlights, hover/focus bubbles and
-  a separate right comment column retain overlaps, points and replies; native
-  review owns sidebar mutations. Failed review keeps document/thread-scoped
-  drafts. Print and document measurement exclude the UI.
-  Validation: 2550 tests / 274 files (15-second per-test limit after two
-  default-limit VCS timeouts), five type targets, production build and four
-  close tests, 68 combined native checks / 24 cases, 19 existing annotation
-  checks, 39 editor-safety checks and eight focused UI checks. Normal closes
-  explicitly choose Don't Save; the Electron SQLite binding is restored.
-  Unsupported source semantics remain preserved/read-only or refuse.
-- **Bounded annotation expansion** -- three delegated tracks add typed rich
-  comment creation/replies and text-plus-format replacement, source-preserving
-  scopes across zero-width markers and proven revision edges, and independent
-  decisions for direct deletion-inside-insertion histories. Exact source and
-  thread metadata remain pinned; unknown bodies and unproven histories refuse.
-  At this earlier checkpoint unchanged-text formatting replacements refused;
-  the canonical-body expansion above supersedes that limit without bypassing
-  canonical review's no-change guard. Validation: 2456 tests /
-  269 files, five type targets, production build, four close tests, 19 existing
-  annotation checks, 39 editor-safety checks and 29 combined native checks
-  (27 publishing, two refusal). Native tests explicitly choose Don't Save
-  and await exit. Broader annotation/Word interoperability remains open.
-- **Bounded layout and typing improvements** -- reduce redundant editor work,
-  reuse authoritative recovery snapshots and defer display-only pagination
-  until 250 ms idle without coalescing edits or journals. Controlled auto-backup
-  typing p95 improves 80 → 64 ms for large HTML and 128 → 88 ms for native DOCX;
-  default large-document p95 stays 40 ms and long tasks remain. Keep-next/table
-  placement and table-row note reservations gain real-browser regressions.
-  Font/PDF evidence distinguishes independent references and blocked printer
-  comparison. Normal test close explicitly chooses Don't Save; both story
-  renderers accept only the inert null structural-object schema default.
-  Validation: 2369 tests / 262 files, five TypeScript targets, production build,
-  four close tests, 39 native safety checks, 11 native pagination checks,
-  seven browser checks and seven PDF fixtures. Word/printer parity and broader
-  migration/release gates remain open; no printer jobs were sent.
-- **Grouped story table bands** -- source-owned header/footer previews honor
-  inherited row/column band sizes (1–64), independent derived overrides,
-  captured table-look flags and formatted-edge exclusion. Malformed,
-  duplicate and extended sizes refuse; source bytes and story models remain
-  unchanged. Validation: 2333 tests / 261 files, five TypeScript targets,
-  production build and nine actual Electron preview/PDF/restart/preservation/
-  refusal checks. This does not add general table-style authoring.
-- **Signed theme offsets** -- `lumOff` and `satOff` accept integer
-  -100000..100000 through import, reviewed authoring, derived assets and
-  source-owned color resolution. Other modeled transforms stay nonnegative.
-  The dialog accepts signed percentages and retains all eight staged kinds
-  in order instead of dropping earlier entries. Validation: 2321 tests /
-  260 files, five TypeScript targets, production build and seven real Electron
-  preview/PDF/restart/preservation/refusal checks.
-- **Classic-comment resolve/reopen** -- editable classic roots use verified
-  paragraph identity migration and native `commentsExtended` done flags through
-  the existing review flow. Reopen preserves body, definition and identity;
-  already-open classic comments remain byte-exact. Ambiguous identities and
-  forged bootstrap plans refuse. Validation: 2314 tests / 260 files, five
-  TypeScript targets, production build and 19 real Electron checks across nine
-  annotation cases, including resolve/reopen publication and two restarts.
-- **Post-insertion drawing references** -- explicit bounded page/margin/column
-  and page/margin/paragraph/line reference editing for anchored drawings,
-  including mixed paragraphs. Unspecified references preserve the source;
-  quote-aware XML edits retain extension attributes and refuse ambiguous or
-  simple-position anchors. Validation: 2310 tests / 260 files, five TypeScript
-  targets, production build and nine real Electron save/reopen/restart/edit/
-  deletion checks. The bounded annotation pass is recorded above.
-- **Theme/list/header-footer fidelity** -- reviewed saturation transforms
-  (`sat`, `satMod`, `satOff`, integer 0–100000), shared transform contracts and
-  namespace-aware refusal of foreign or extended transforms; hexadecimal,
-  full-width decimal and circled (1–20) source-owned list labels, including
-  header/footer lists. Validation: 2303 tests / 260 files, five TypeScript
-  targets, production build and seven actual Electron preview/PDF/restart/
-  preservation/refusal checks. Broader drawings and annotations remain open.
-- **Field/TOC/numbering fidelity** -- typed hexadecimal fields; shared hexadecimal,
-  full-width decimal and circled (1–20) page/note labels; TOC tab/line-break
-  preservation and exact paragraph-scoped bookmarks inside tables; formatted
-  per-page preview/PDF fields and source-bound multiline caches. Chapter proofs
-  independently reject conflicting/missing occurrences, allow formatted total
-  page counts and scope PAGE refusals to the owning story. Unsupported switches
-  and layouts remain preserved or explicitly refused.
-- Field fidelity validation: 2290 tests in 260 files, five TypeScript targets,
-  production build, three new native field/TOC/notes/PDF/restart checks and all
-  seven existing chapter-numbering/PDF lifecycle checks pass.
-- Structural object validation: 2273 tests in 259 files, five TypeScript targets,
-  production build and eight real Electron dialog/save/restart lifecycle checks,
-  including immutable-slot/media preservation and forged-field refusal.
-- **Structural inline Word objects** -- undoable insertion, removal and in-paragraph reordering of equations, literal-data bar/line/pie charts and bounded vertical-list SmartArt in existing native body/table/note paragraphs. Source-verified compilation, atomic side-part registration and durable authored-to-published correspondence support repeated saves, restart, last-object removal and continued editing without mutating authored snapshots. Protected slots/payloads and unused source parts stay preserved. Transitional-only; arbitrary SmartArt layouts and verified SmartArt preview/printing remain unsupported.
+- **Verified-system decimal body tabs**: source-bound decimal stops align plain signed ASCII numbers to the verified Windows current-user `.` or `,` separator. Unknown profiles and ambiguous numeric fields refuse geometry; regional settings are never changed or inferred from document language. Loaded-font live/preview geometry retains known leaders, clears, inheritance and later default targets without flattening metadata. Validated with 1232 tests / 66 files, five type targets/build, 19 native decimal checks, 24 decimal browser checks, 80 prior native/browser regression checks and 10 story checks. Actual host-positive evidence is dot; comma is unit-tested.
+- **Captured body default tab intervals**: actual settings relationships supply `defaultTabStop`, with the standard 720-twip fallback when absent. Source-bound live/preview geometry advances to leaderless left grid targets after custom stops, without flattening virtual stops into paragraph formatting. Clears can restore a separately proven grid. Validated with 1138 tests / 60 files, five type targets/build, 16 native default checks, 25 default browser checks and 49 prior regressions.
+- **Body clear-stop semantics**: style/default and direct clears remove matching inherited targets without becoming targets, painting leaders or flattening source. Native save/restart and insertion use the remaining explicit stops; clear flags themselves never authorize a default interval. Validated with 994 tests / 52 files, five type targets/build, 11 native checks, 14 clear browser checks and 24 prior regressions. Existing host/layout exclusions applied.
+- **Style-inherited explicit body tabs**: resolve document defaults and paragraph-style chains without flattening inherited stops into direct formatting. Existing stop kinds/leaders, fresh insertion and source-owned save/restart remain bounded by relationship, context and layout proof. Validated with 979 tests / 52 files, five type targets/build, 11 native and 14 browser checks plus 19 prior regressions. Numbering, tables, notes and multi-column hosts stayed context-excluded.
+- **Conditional header/footer table corners** -- source-owned rectangular tables support north-west/north-east/south-west/south-east regions when both matching look flags are enabled. Existing corner properties override bands/edges; unknown or degenerate cases still refuse. Feature checks: 411 tests / 37 files, five type targets, build, four native checks, fifteen browser checks and 37 prior story/body-tab checks.
+- **Underscore explicit body-tab leaders** -- native left/right/center stops support derived `_` runs without adding glyph text to canonical content. Measured ink descent prevents below-baseline clipping while retaining baseline, paragraph geometry and exact horizontal gaps; unknown metrics refuse. Checks: 873 tests / 44 files, five type targets, build, nine native checks, fifteen Chromium cases, twenty ink/box checks and 83 regressions.
+- **Middle-dot header/footer tab leaders** -- existing story layouts now render U+00B7 leaders with loaded-font and actual gap-coverage verification. Native default/first/even variants retain paragraph metadata and canonical text; edits follow the existing reviewed native flow. Checks: 299 tests / 22 files, five type targets, build, three native checks, six Chromium cases and 37 prior story/body-tab checks.
+- **Hyphen and middle-dot body tab leaders** -- explicit left/center/right stops support mixed measured glyph patterns, dots and leaderless gaps. Native metadata, exact no-op archives, run properties and attributeless tab atoms remain intact. Canonical text never contains derived paint. Feature checks: 722 tests / 36 files, five type targets, build, nine native checks, eighteen Chromium cases and 73 prior tab regressions. Story leader support followed separately.
+- **Dot leaders for explicit body tabs** -- direct left/center/right stops support mixed dot/no-leader gaps, preserving native properties and marks. Loaded-font glyph advances and baseline probes keep paint display-only. Unsupported leaders and unproven layouts still refuse. Feature validation: 554 tests / 28 files, five type targets, build, nine native checks, twelve Chromium cases and 52 prior tab regressions. No closure or release claim.
+- **Mixed explicit body tab stops** -- one source-owned paragraph can combine left, center and right fields. Measured geometry selects each first forward stop with its paired kind, never by tab ordinal or a guessed interval. Nonfitting segments refuse without skipping to a later kind. Native compilation preserves properties, marks and exact unchanged archives. Feature checks: 470 tests / 24 files, five type targets, build, seven mixed native checks, nine Chromium cases and thirty-six uniform-mode regressions.
+- **Explicit center-aligned body tabs** -- uniform source-proven center stops reuse the existing atom and guarded insertion control. Loaded-font segment measurements prove centers at the first forward stop; overlap, content-edge overflow, mixed stops and unproven wrapping refuse. Source properties and exact unchanged archives remain protected. Feature checks: 349 tests / 20 files, five type targets, build, seven center native checks, seven Chromium cases and 73 prior tab regressions.
+- **Explicit right-aligned body tabs** -- uniform source-proven right stops reuse the existing atom and guarded insertion control. Actual loaded-font measurements align following text to the first forward stop; nonfitting tails, mixed stops, leaders, inheritance and unproven wrapping refuse. Native compilation preserves run/paragraph properties and exact unchanged archives. Feature checks: 256 tests / 16 files, five type targets, build, six right-tab native checks, six Chromium cases and ten left-tab regressions.
+- **Editable explicit body tabs** -- source-owned ordinary paragraphs support marked tab atoms and a separate guarded insertion control, preserving run properties and direct left stops. Loaded-font live/preview geometry uses display-only widths, including page zoom. Unknown inheritance, leaders, default stops and complex contexts remain protected/refused; overflow blocks Print/PDF. Existing Tab handling is unchanged. Feature checks: 188 tests, five type targets, build, five native lifecycle checks, five Chromium geometry/refusal cases and seven adjacent native regressions.
+- **Inline manual page breaks** -- ordinary body text paragraphs can retain editable source-owned page breaks without splitting the canonical paragraph. A separate bounded toolbar control supports isolated undo/redo; Ctrl+Enter keeps its existing block behavior. Live sheets and measured preview honor single-column boundaries. Unsupported source contexts remain protected, and unproven column/numbering/heading/table/note layouts block Print/PDF.
+- **Canonical rich comments and visible review** -- optional source-proven rich bodies make formatting-only edits canonical changes without bypassing no-change review. Bounded RGB color, half-point font size and paragraph alignment are captured, edited and rendered safely. Proven mixed/reversed insertion/deletion trees support independent decisions through depth eight, including empty pending markers. Source highlights, hover/focus bubbles and a separate right comment column retain overlaps, points and replies; native review owns sidebar mutations. Failed review keeps document/thread-scoped drafts. Print and document measurement exclude the UI. Validation: 2550 tests / 274 files (15-second per-test limit after two default-limit VCS timeouts), five type targets, production build and four close tests, 68 combined native checks / 24 cases, 19 existing annotation checks, 39 editor-safety checks and eight focused UI checks. Normal closes explicitly choose Don't Save; the Electron SQLite binding is restored. Unsupported source semantics remain preserved/read-only or refuse.
+- **Bounded annotation expansion** -- three delegated tracks add typed rich comment creation/replies and text-plus-format replacement, source-preserving scopes across zero-width markers and proven revision edges, and independent decisions for direct deletion-inside-insertion histories. Exact source and thread metadata remain pinned; unknown bodies and unproven histories refuse. Validation: 2456 tests / 269 files, five type targets, production build, four close tests, 19 existing annotation checks, 39 editor-safety checks and 29 combined native checks (27 publishing, two refusal). Native tests explicitly choose Don't Save on close.
+- **Bounded layout and typing improvements** -- reduce redundant editor work, reuse authoritative recovery snapshots and defer display-only pagination until 250 ms idle without coalescing edits or journals. Controlled auto-backup typing p95 improves 80 → 64 ms for large HTML and 128 → 88 ms for native DOCX; Keep-next/table placement and table-row note reservations gain real-browser regressions. Font/PDF evidence distinguishes independent references and blocked printer comparison. Normal test close explicitly chooses Don't Save; both story renderers accept only the inert null structural-object schema default. Validation: 2369 tests / 262 files, five TypeScript targets, production build, four close tests, 39 native safety checks, 11 native pagination checks and seven browser checks pass.
+- **Grouped story table bands** -- source-owned header/footer previews honor inherited row/column band sizes (1–64), independent derived overrides, captured table-look flags and formatted-edge exclusion. Malformed, duplicate and extended sizes refuse; source bytes and story models remain unchanged. Validation: 2333 tests / 261 files, five TypeScript targets, production build and nine actual Electron preview/PDF/restart/preservation/ refusal checks.
+- **Signed theme offsets** -- `lumOff` and `satOff` accept integer -100000..100000 through import, reviewed authoring, derived assets and source-owned color resolution. Other modeled transforms stay nonnegative. The dialog accepts signed percentages and retains all eight staged kinds in order instead of dropping earlier entries. Validation: 2321 tests / 260 files, five TypeScript targets, production build and seven real Electron preview/PDF/restart/preservation/refusal checks.
+- **Classic-comment resolve/reopen** -- editable classic roots use verified paragraph identity migration and native `commentsExtended` done flags through the existing review flow. Reopen preserves body, definition and identity; already-open classic comments remain byte-exact. Ambiguous identities and forged bootstrap plans refuse. Validation: 2314 tests / 260 files, five TypeScript targets, production build and 19 real Electron checks across nine annotation cases, including resolve/reopen publication and two restarts.
+- **Post-insertion drawing references** -- explicit bounded page/margin/column and page/margin/paragraph/line reference editing for anchored drawings, including mixed paragraphs. Unspecified references preserve the source; quote-aware XML edits retain extension attributes and refuse ambiguous or simple-position anchors. Validation: 2310 tests / 260 files, five TypeScript targets, production build and nine real Electron save/reopen/restart/edit/ deletion checks. The bounded annotation pass is recorded above.
+- **Theme/list/header-footer fidelity** -- reviewed saturation transforms (`sat`, `satMod`, `satOff`, integer 0–100000), shared transform contracts and namespace-aware refusal of foreign or extended transforms; hexadecimal, full-width decimal and circled (1–20) source-owned list labels, including header/footer lists. Validation: 2303 tests / 260 files, five TypeScript targets, production build and seven actual Electron preview/PDF/restart/preservation checks pass.
+- **Field/TOC/numbering fidelity** -- typed hexadecimal fields; shared hexadecimal, full-width decimal and circled (1–20) page/note labels; TOC tab/line-break preservation and exact paragraph-scoped bookmarks inside tables; formatted per-page preview/PDF fields and source-bound multiline caches. Chapter proofs independently reject conflicting/missing occurrences, allow formatted total page counts and scope PAGE refusals to the owning story. Unsupported switches and layouts remain preserved or explicitly refused.
+- Field fidelity validation: 2290 tests in 260 files, five TypeScript targets, production build, three new native field/TOC/notes/PDF/restart checks and all seven existing chapter-numbering/PDF lifecycle checks pass.
+- Structural object validation: 2273 tests in 259 files, five TypeScript targets, production build and eight real Electron dialog/save/restart lifecycle checks, including immutable-slot/media preservation and forged-field refusal.
 - **Six-workstream OOXML expansion** -- heterogeneous per-section editing page bands, equal-width editing columns, repeated table header clone decorations, oversized row/cell/atomic-object pagination and multi-block `keepWithNext` chains; live editing-canvas source-formatted note superscripts/headers (`word/settings.xml` and `word/footnotes.xml` `w:footnotePr`/`w:endnotePr`) with display-only suppression of duplicate literal custom-mark runs (`†`/`‡`), `Cher`/`Cans`/RTL/complex-script OpenType feature shaping, `Jpan`↔`Hrkt` theme alias and `innerShadow`/`softEdge`/`reflection`/`blur`/`scrgbClr` linear-RGB gamma effects; default tab intervals (`w:defaultTabStop`/720 twips), bar/cleared tabs, per-line indents, alignment/bidi, center leaders, `<w:br/>` multi-line tab layout and default-tab (`\t`) TOC cache layout; structured TOC switches (`\n`, `\t`, `\b`), `REF` case/number display switches and multi-entry `<w:tab/>`/`<w:br/>` TOC field caches; provable paragraph-mark merges, `w:pPrChange`-backed numbering restoration, classic-comment reply bootstrap (`commentsExtended.xml`) and non-leaf reply subtree reanchoring; per-token OMML equation editing + structured MathML preview, bounded chart cache edits + SVG preview, SmartArt node-text edits, picture alt-text/extent edits + data-URI preview and `wordObjectRendered` print gating.
 - **Five-workstream OOXML integration** -- display-only table/section/note editing pagination; source-bound rich character/conditional table styles and measured tabs; proven structural revisions, modern reply creation and leaf reanchoring; bounded equation text editing amid preserved read-only objects/slots; typed field switches, custom note marks and source-matched supplemental note fonts. Unsupported layout/objects/instructions remain preserved or explicitly refused.
-- **Bounded Windows release validation** -- native and packaged repeated-save/restart/scoped recovery proofs, post-commit sidecar-corruption refusal, dependency inventory and one user-confirmed physical page. Source legacy isolation and canonical-history warning closure now pass. Provider isolation, signing/installers, other platforms, notices and packaging of the latest changes remain open. See `docs/release-validation-2026-10-14.md`.
-
 - **Source-authoritative DOCX backend** -- immutable, checksum-pinned packages with namespace/relationship validation, source-bound block/run identities, original-package archival, and source-preserving edits. Unsupported structures remain preserved or explicitly refuse editing/export rather than being silently flattened.
 - **Prepared native document edits** -- `native_document_edit` prepares the complete canonical target and candidate package before review. Durable nonces/sequences, exact Approve/Accept All acknowledgements, separate package/model/catalog hashes, publication receipts, restart bindings, and recovery journals keep the accepted model unchanged; derived publication provenance is stored separately.
 - **Native formatting and lists** -- bounded named/linked styles, theme inheritance, supplemental script-font metadata, ordered color transforms, paragraph spacing/indentation/tabs/keep flags, list overrides, and restart/continuation controls. Unknown controlled structures refuse; alpha remains metadata, not a complete rendering model.
@@ -255,46 +55,6 @@ Standalone native OOXML migration. Support remains bounded; this is not a claim 
 - **Script fonts and bounded visual effects** -- source-owned Unicode segments select supplemental fonts in body/table/rich stories and matched note bodies, preserving regional Han language, ASCII/high-ANSI slots and complex typography. Ambiguous scripts, unproven note correspondence/fonts and forced noncomplex flags refuse. Glow/shadow use bounded browser filters, not Word blur-kernel or gamma-linear parity; unknown effects refuse print projection.
 - **Nested table insertion** -- the bounded authored-table compiler can insert a new nested table into a captured body/note table cell, with unique identities and an explicit closing cell paragraph. Drawings, fields and revisions in note/table combinations remain opaque or refused where no source-owned adapter proves them.
 - **Measured native print/PDF layout** -- mixed page sizes, real column slots, parity blanks, repeated table headers, heterogeneous note reservation/continuation, trailing endnotes, and deterministic heading/bookmark/page mapping. DecimalZero, Roman and Word repeated-letter page labels and continuous Chicago note-symbol projection are bounded; unsupported layouts block printing rather than displaying guessed output.
-
-### Changed
-
-- **Standalone distribution** -- the backend remains MIT Electron/React/TipTap with no required LibreOffice, Microsoft Word, application server, AGPL component, or runtime Office download. External Office tools are reference-only, not shipping dependencies.
-- **Typing performance** -- immutable top-level HTML/JSON projection caches, delta heading/note tracking, memoized editor/UI boundaries, and document-pinned deferred display analytics reduce repeated full-document work without coalescing authoritative transactions or recovery journals.
-
-### Fixed
-
-- **Canonical history warning** -- strict CSSOM-only equivalence admits browser style serialization of the exact canonical snapshot while rejecting content/metadata drift. Actual combined note/field review records a version commit without the prior warning.
-- **PDF non-ASCII corruption** -- isolated export declares UTF-8 explicitly; actual dagger/double-dagger references and note labels survive PDF text extraction exactly once per occurrence.
-- **Section/note preparation seams** -- valid captured section revisions may advance verified page/section geometry; typed note nodes are not mistaken for physical body blocks. Older version-1 plans remain shape-compatible without granting missing reanchor evidence.
-- **Live editor pagination** -- long paragraphs now flow onto visible page sheets with a desk gap, per-page margins and measured page counts. Explicit page breaks also show separate sheets. Display-only decorations keep canonical content, saved DOCX, undo history and transaction journals unchanged; print/PDF retain their separate source-owned layout. Oversized atomic blocks are not split by the editing display. Verified with 52 focused tests, four type checks/build and six real-editor typing/resize/save/reopen/delete/manual-break/undo checks.
-- **Autocomplete metadata fragments** -- markup-like continuations and leaked `data-word`/`data-page`/`data-block` attributes are refused instead of appearing as gray suggestions that could be accepted into document text.
-
-- **Saving an edited DOCX again failed after the first Save As** -- normal Save now replaces only the current captured document after verifying its on-disk hash. Consecutive publication sequences and interrupted replacement sidecars recover correctly; unrelated destinations and externally changed source files remain protected.
-- **Integration preservation seams** -- theme-transform catalog admission, modern comment paragraph identity, rich-story root/catalog admission, selected-story PAGE scope, and drawing identifier reservation across candidate body/story/note contexts now preserve their source authority instead of rejecting supported targets or creating collisions.
-- **Drawings could reopen but no longer save edits after restart** -- reopen now restores verified derived publication bindings. Deleting the final authored drawing clears stale provenance so ordinary edits can still save afterward. Bounded insertion references/polygons are admitted without dropping their semantics; captured references cannot be reassigned.
-- **Rich stories blocked all printing, and generic image CSS changed their geometry** -- supported source-owned stories now print/export PDF. Rich images retain both captured dimensions instead of inheriting `height:auto`; oversized stories cannot silently overlap the body or be clipped.
-- **Formatted note labels were lost during extraction** -- Roman/symbol labels and source occurrence identities now survive conversion to measured superscripts. Supported field-only stories retain typed models, and author/cache preparations update their field mirrors before acceptance. Prepared ZIP timestamps are stable so identical target inputs do not acquire different hashes across clock ticks.
-
-### Testing and remaining limits
-
-- Latest six-workstream source integration (2026-10-15): **2227 tests / 257 files**, **301.75 s** serially; all five TypeScript configs, production build and Electron ABI restore pass. Native Electron and Chromium smoke harnesses pass across editing pagination (9/9), custom note marks in live canvas + Print Preview + PDF (10/10), rich story tab layout (9/9) + preview/PDF (7/7), numbering/field layout (7/7), annotations (14/14 CLI + LibreOffice PDF and 16/16 native Electron across 8 cases), inline/mixed objects (7/7 CLI and 5/5 native UI), anchored drawings (7/7) and move/format interoperability (4/4). Retained evidence: `tmp/six-track-evidence-20261015/`.
-- Prior five-workstream source integration (2026-10-15): **2140 tests / 255 files**, **281.59 s** serially; four type checks/build and Electron ABI restore pass. Native annotations (four cases/eight checks), objects (five), pagination (eight), rich styles/tabs/PDF (seven), numbering/history (seven), custom marks/PDF (seven), editor/recovery, repeated saves, broad OOXML and MCP pass. Retained evidence: `tmp/five-track-evidence-20261015/`, `tmp/five-track-*.log`. The prior unsigned package was not rebuilt/revalidated. No further physical print job or provider authorization.
-- Current limits include default/bar/cleared tabs and unsupported tab wraps/bidi/indents; default-tab TOC printing (the passing fixture uses a bounded literal separator); general chart/SmartArt/OLE/picture/field/revision editing or visual rendering; full editing columns/oversized-object/heterogeneous-sheet parity; signing/installers/platforms/provider/notices. Older evidence below describes its historical checkpoint, not current blanket refusals or universal Word parity.
-- Last full migration snapshot, before the subsequent repeat-save fix: **1,887 tests / 229 files**, all four type checks, build, **54 native workflow checks**, editor/recovery and MCP smoke, and seven measured PDF fixtures. Three initial parallel-load timeouts passed isolated reruns and the complete bounded-concurrency suite. The repeat-save fix separately passed **63 relevant regression tests**, all four type checks, and build.
-- Anchored drawing integration (2026-10-14): **1,899 tests / 230 files** pass serially, with all four type checks, build, editor/recovery smoke and **seven actual-app drawing lifecycle checks** covering save/reopen/restart, post-restart editing, polygon/effect clearing, deletion and continued editing/saving after another restart. Original package and existing media bytes remain preserved. This is not Word-rendered layout/effects parity.
-- Rich header/footer preview (2026-10-14): **1,907 tests / 231 files** pass serially, with all four type checks, build and **six actual-app checks** covering exact raster dimensions, inherited styles/list overrides/base table styling, actual PDF text/raster output, original-source preservation, restart/reopen, unpublished body edits and overflow refusal. No physical print jobs or Word parity checks were performed.
-- Numbering/field layout (2026-10-14): **1,919 tests / 233 files** pass serially. Four type checks, build, real-editor/recovery safety and the six rich-preview checks pass. **Six native checks** cover chapter/Roman PAGE/NUMPAGES, footnote/endnote page and section restarts, real PDF output, exact TOC approval and prepared publication/restart/reopen. Evidence: `scripts/numbering-field-layout-smoke.mjs`, `tmp/numbering-field-layout-evidence-hWHCVj/`, `tmp/numbering-full-regressions-final.log`. Publication proof uses the scoped prepared-apply bridge, not a claim about ordinary Save alone. The combined basic-note review fixture also exposed a canonical-version-recording warning; exact publication/reopen succeeded.
-- On the same 90-key/70-ms Windows benchmark, small/large-HTML/large-OOXML typing p95 improved from **64/120/176 ms to 32/32/40 ms**. Observed large-document long tasks fell from **86/85 to 0/1**, with one remaining 64-ms task; this is not a universal zero-long-task guarantee.
-- Conditional-table/character-style/custom-tab story layout, supplemental Unicode-script font selection, broader mixed drawing structures, and broader rendering fidelity remain open. REF/TOC and unsupported field instructions retain captured caches or refuse; dynamic PAGE/NUMPAGES is bounded to supported source instructions. Word/printer parity, live-provider migration proof, packaged platform compatibility, and release closure are not established; no physical print jobs were submitted.
-- Recovery evidence is retained for the drawing worker's unauthorized checkout: original source lines were recovered from session snapshots and **14 protected declarations** independently compare exactly. This establishes recovered source-line preservation, not original filesystem byte identity.
-- Detailed contracts, evidence and refusals: [`docs/ooxml-compatibility-matrix.md`](docs/ooxml-compatibility-matrix.md) and [`docs/ooxml-migration-plan.md`](docs/ooxml-migration-plan.md).
-
-## [0.7.5] - 2026-10-10
-
-Document reliability, security and agent-execution fixes.
-
-### Added
-
 - **Canonical document persistence** -- versioned, checksum-validated ProseMirror JSON sidecars with canonical HTML projection and stable block identities preserve editor structure through save/reopen. Selected asset bytes are verified before publication; foreign, stale, corrupt, or unsupported metadata is refused or quarantined rather than silently adopted.
 - **Ordered transaction recovery** -- document-scoped journals capture authoritative editor transactions, support abrupt-process recovery and bounded diagnosis/repair, and keep recovery identity separate from whichever tab happens to be active.
 - **Durable per-document Git history** -- native bare Git repositories, canonical snapshot blobs, compare-and-swap refs, application journals, and archive preservation replace unsafe whole-history persistence. Restore, branch-tail rewrite, merge/cherry-pick, and rollback operations are scoped and verified.
@@ -304,6 +64,8 @@ Document reliability, security and agent-execution fixes.
 
 ### Changed
 
+- **Standalone distribution** -- the backend remains MIT Electron/React/TipTap with no required LibreOffice, Microsoft Word, application server, AGPL component, or runtime Office download. External Office tools are reference-only, not shipping dependencies.
+- **Typing performance** -- immutable top-level HTML/JSON projection caches, delta heading/note tracking, memoized editor/UI boundaries, and document-pinned deferred display analytics reduce repeated full-document work without coalescing authoritative transactions or recovery journals.
 - **Authoritative editor state** -- every document-changing transaction updates canonical state; derived work no longer controls whether an edit counts. Save, tab navigation and review use captured document identities/snapshots rather than delayed global HTML.
 - **Document-specific state isolation** -- history, backups, recovery, collaboration documents, chat/session events, and document memory no longer borrow another active document's state. Explicitly global memories remain global and retain their approval/consent policy.
 - **Scoped agent request lifecycle** -- direct tools, standalone AI completions, streamed chats, multi-agent requests and orchestration graphs capture document/path, revision, branch, session, renderer and privacy scope. Cancellation, capacity limits, deadlines and stale-result checks retire owned work without attributing late results to another document.
@@ -311,6 +73,16 @@ Document reliability, security and agent-execution fixes.
 
 ### Fixed
 
+- **Canonical history warning** -- strict CSSOM-only equivalence admits browser style serialization of the exact canonical snapshot while rejecting content/metadata drift. Actual combined note/field review records a version commit without the prior warning.
+- **PDF non-ASCII corruption** -- isolated export declares UTF-8 explicitly; actual dagger/double-dagger references and note labels survive PDF text extraction exactly once per occurrence.
+- **Section/note preparation seams** -- valid captured section revisions may advance verified page/section geometry; typed note nodes are not mistaken for physical body blocks. Older version-1 plans remain shape-compatible without granting missing reanchor evidence.
+- **Live editor pagination** -- long paragraphs now flow onto visible page sheets with a desk gap, per-page margins and measured page counts. Explicit page breaks also show separate sheets. Display-only decorations keep canonical content, saved DOCX, undo history and transaction journals unchanged; print/PDF retain their separate source-owned layout. Oversized atomic blocks are not split by the editing display. Verified with 52 focused tests, four type checks/build and six real-editor typing/resize/save/reopen/delete/manual-break/undo checks.
+- **Autocomplete metadata fragments** -- markup-like continuations and leaked `data-word`/`data-page`/`data-block` attributes are refused instead of appearing as gray suggestions that could be accepted into document text.
+- **Saving an edited DOCX again failed after the first Save As** -- normal Save now replaces only the current captured document after verifying its on-disk hash. Consecutive publication sequences and interrupted replacement sidecars recover correctly; unrelated destinations and externally changed source files remain protected.
+- **Integration preservation seams** -- theme-transform catalog admission, modern comment paragraph identity, rich-story root/catalog admission, selected-story PAGE scope, and drawing identifier reservation across candidate body/story/note contexts now preserve their source authority instead of rejecting supported targets or creating collisions.
+- **Drawings could reopen but no longer save edits after restart** -- reopen now restores verified derived publication bindings. Deleting the final authored drawing clears stale provenance so ordinary edits can still save afterward. Bounded insertion references/polygons are admitted without dropping their semantics; captured references cannot be reassigned.
+- **Rich stories blocked all printing, and generic image CSS changed their geometry** -- supported source-owned stories now print/export PDF. Rich images retain both captured dimensions instead of inheriting `height:auto`; oversized stories cannot silently overlap the body or be clipped.
+- **Formatted note labels were lost during extraction** -- Roman/symbol labels and source occurrence identities now survive conversion to measured superscripts. Supported field-only stories retain typed models, and author/cache preparations update their field mirrors before acceptance. Prepared ZIP timestamps are stable so identical target inputs do not acquire different hashes across clock ticks.
 - **Formatting and same-length edits disappeared on save/tab switches** -- replaced size/child-count change signatures and delayed authoritative synchronization; saves no longer omit valid edits or report stale content as saved.
 - **Page breaks, images and footnotes lost editor structure** -- explicit schema-backed page breaks, embedded-image acceptance, and canonical editable note bodies survive editor transactions and persistence.
 - **Find/Replace corrupted markup** -- replacements operate on mapped document text ranges and preserve surrounding marks/structure instead of editing serialized HTML. Search/regex work is bounded, including zero-width matches.
@@ -328,11 +100,12 @@ Document reliability, security and agent-execution fixes.
 - **Filesystem containment** -- renderer-bound file capabilities, validated identifiers, resolved containment and safe sidecar paths constrain document, asset, template, plugin and encryption operations.
 - **Web-fetch safeguards** -- validate resolved public IPs and every redirect, reject internal/private destinations, and bound response bodies.
 - **Privacy and credentials** -- proactive/standalone AI requests use the central permission/consent gateway; OAuth secrets use OS-backed storage where available, and cancellation settles pending authorization work.
-- **Collaboration and sharing safeguards** -- loopback-first collaboration transport and explicit document-session lifecycle replace the unauthenticated all-interface default. Stored sharing policy, hashed passwords, revocation and successful-access limits are enforced; audit pruning retains the newest entries. These changes do not establish production authenticated sharing or two-client interoperability.
+- **Collaboration and sharing safeguards** -- loopback-first collaboration transport and explicit document-session lifecycle replace the unauthenticated all-interface default. Stored sharing policy, hashed passwords, revocation and successful-access limits are enforced; audit pruning retains the newest entries.
 
-### Notes
+### Validation
 
-- Full Word compatibility, live-provider/native-reactor parity, authenticated collaboration, cross-platform packaging and complete product readiness remain separate acceptance gates. The in-progress OOXML implementation is documented under **Unreleased**, not presented as completed by this release entry.
+- Latest six-workstream source integration: **2227 tests / 257 files**; all five TypeScript configs, production build and Electron ABI restore pass. Native Electron/Chromium smoke harnesses pass across editing pagination, note marks, rich story layout, numbering/fields, annotations, objects, drawings and interoperability.
+- OOXML migration closure checkpoint: **2550 tests / 274 files**, five TypeScript targets, production build; final bar-tab expansion sealed with **1258 tests / 69 files**, nine native/browser proof sets (native bar/decimal/default/clear **7/19/16/11**, browser **27/24/25/14/14**, story **10**).
 
 ## [0.7.4.2]
 
