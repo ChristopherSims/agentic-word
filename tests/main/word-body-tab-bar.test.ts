@@ -99,7 +99,9 @@ describe('native source bar body tabs', () => {
       ? { ...part, name: 'word/custom.xml' }
       : part.name === 'word/_rels/document.xml.rels' ? { ...part, data: Buffer.from(part.data.toString()
         .replace('Target="styles.xml"', 'Target="custom.xml"')
-        .replace('</Relationships>', '<Relationship Id="otherStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="other.xml"/></Relationships>')) } : part)
+        .replace('</Relationships>', '<Relationship Id="otherStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="other.xml"/></Relationships>')) }
+      : part)
+    parts.splice(2, 0, { name: 'word/other.xml', data: Buffer.from(`<w:styles xmlns:w="${NS}"></w:styles>`) })
     expect(importModel(writeZipParts(parts)).content![0].type).toBe('wordPreservedBlock')
   })
 })

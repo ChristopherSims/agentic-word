@@ -64,6 +64,7 @@ export const SettingsPanel: FC = () => {
       open={settingsPanelOpen}
       onClose={handleClose}
       fullWidth
+      maxWidth={false}
       scroll="paper"
       sx={{
         '& .MuiDialog-container': { height: '100%', alignItems: 'flex-start' },
@@ -74,14 +75,20 @@ export const SettingsPanel: FC = () => {
           mx: 2,
           mt: 2,
           display: 'flex',
-          flexDirection: 'column'
-        },
-        maxWidth: 'md'
+          flexDirection: 'column',
+          // Wide by default; shrink only when the window would clip it.
+          width: 'min(1100px, calc(100vw - 16px))',
+          maxWidth: 'calc(100vw - 16px)'
+        }
       }}
     >
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, py: 1, px: 2 }}>
         <Typography variant="subtitle1" sx={{ fontWeight: 600, mr: 'auto' }}>Settings</Typography>
-        <IconButton onClick={handleClose} aria-label="Close settings"><CloseIcon /></IconButton>
+        <IconButton
+          onClick={handleClose}
+          aria-label="Close settings"
+          sx={{ width: 36, height: 36, '& .MuiSvgIcon-root': { fontSize: 20 } }}
+        ><CloseIcon /></IconButton>
       </DialogTitle>
 
       <Box sx={{ flex: 1, display: 'flex', minHeight: 0 }}>

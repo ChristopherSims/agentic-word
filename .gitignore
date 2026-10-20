@@ -80,3 +80,4 @@ docs/*
 # Generated, isolated Word reference-render evidence (not application source).
 /tmp/word-authoring-render-*/
 /tmp/ooxml-package-*/
+/tmp/

@@ -147,12 +147,12 @@ const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
       <Divider orientation="vertical" flexItem sx={{ mx: 0.5, opacity: 0.5, height: '60%' }} />
 
       {/* Font family */}
-      <FormControl size="small" sx={{ minWidth: 90 }}>
+      <FormControl size="small" sx={{ minWidth: 90, display: 'flex', alignItems: 'center' }}>
         <Select
           value={currentFontFamily}
           displayEmpty
           onChange={(e) => { if (e.target.value) editor.chain().focus().setFontFamily(e.target.value).run(); else editor.chain().focus().unsetFontFamily().run() }}
-          sx={{ height: 28, fontSize: 11, '& .MuiSelect-select': { py: 0.5, px: 1 } }}
+          sx={{ height: 28, fontSize: 11, alignSelf: 'center', '& .MuiSelect-select': { py: 0.5, px: 1, display: 'flex', alignItems: 'center' } }}
         >
           <MenuItem value="" sx={{ fontSize: 11 }}>Font</MenuItem>
           {FONT_FAMILIES.map((f) => <MenuItem key={f} value={f} sx={{ fontSize: 11, fontFamily: f }}>{f}</MenuItem>)}
@@ -160,12 +160,12 @@ const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
       </FormControl>
 
       {/* Font size */}
-      <FormControl size="small" sx={{ minWidth: 74, ml: 0.25 }}>
+      <FormControl size="small" sx={{ minWidth: 74, ml: 0.25, display: 'flex', alignItems: 'center' }}>
         <Select
           value={currentFontSize}
           displayEmpty
           onChange={(e) => { if (e.target.value) editor.chain().focus().setFontSize(e.target.value).run(); else editor.chain().focus().unsetFontSize().run() }}
-          sx={{ height: 28, fontSize: 11, '& .MuiSelect-select': { py: 0.5, px: 1 } }}
+          sx={{ height: 28, fontSize: 11, alignSelf: 'center', '& .MuiSelect-select': { py: 0.5, px: 1, display: 'flex', alignItems: 'center' } }}
         >
           <MenuItem value="" sx={{ fontSize: 11 }}>Size</MenuItem>
           {FONT_SIZES.map((s) => <MenuItem key={s} value={`${s}px`} sx={{ fontSize: 11 }}>{s}</MenuItem>)}

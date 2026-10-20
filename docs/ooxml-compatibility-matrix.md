@@ -8,13 +8,16 @@ Status: Canonical annotation expansion validated at **2550 tests / 274 files**, 
 This document describes actual support, not the complete target feature list.
 No runtime LibreOffice, Microsoft Word, server or AGPL dependency was introduced.
 
-**Stage 5 bar body tabs are paused, not final-validated.** Working-tree code
-and initial proofs exist. The last completed checkpoint passed **1256 tests /
-69 files**, five type targets/build, native bar/decimal/default/clear
-**7/19/16/11**, browser bar/decimal/default/inherited/clear **27/24/25/14/14**,
-and **10** story checks. Subsequent XML-decoding/custom-styles risk hardening
-and two added cases remain unvalidated; there is no sealed Stage 5 manifest.
-See [pause status and resume handoff](ooxml-body-bar-tab-workstreams.md).
+**Stage 5 bar body tabs are complete and sealed (2026-10-20).** The final
+namespace-aware style-bar hardening validated on the current tree. Final
+checkpoint: **1258 tests / 69 files**, five type targets/build, native
+bar/decimal/default/clear **7/19/16/11**, browser
+bar/decimal/default/inherited/clear **27/24/25/14/14**, and **10** story
+checks; all nine native/browser runs closed normally with zero blocked
+checks. Sealed manifest: `tmp/body-bar-tab-expansion-20261019-7047a85c/feature-validated-manifest.json`.
+See [Stage 5 completion and bounds](ooxml-body-bar-tab-workstreams.md).
+Heavy leaders, new hosts and new indent/bidi/wrapping
+semantics remain outside completed support.
 
 The last sealed bounded body expansion adds **verified-system decimal tabs** for
 plain signed ASCII numbers with digits on both sides of one verified
@@ -27,7 +30,7 @@ decimal/default/clear **19/16/11**, browser decimal/default/inherited/clear
 **24/25/14/14**, and **10** story regressions. All seven native/browser runs
 closed normally. Actual host evidence is dot; comma is unit-tested only.
 See [decimal bounds](ooxml-body-decimal-tab-workstreams.md). Bar support is
-paused work in progress. Heavy leaders, new hosts and new indent/bidi/wrapping
+sealed separately above. Heavy leaders, new hosts and new indent/bidi/wrapping
 semantics remain outside completed support.
 
 The previous bounded body expansion added **captured default tab intervals**. Actual
@@ -228,7 +231,7 @@ Further drawing geometry and annotation expansion remain on the same task.
 | Inline text-wrapping line break | Editable native line break | Native output |
 | Tabs inside ordinary body paragraphs | Editable `wordTab` atoms with source-proven direct/inherited left/right/center and verified-system decimal stops, none/dot/hyphen/underscore/middleDot leaders, layered clears and captured package/default-720 intervals; run/paragraph properties stay native | Separate bounded insertion control, no key remapping or flattened virtual stops. Loaded-font live/preview geometry uses the first forward custom target, then implicit left/leaderless grid targets beyond the last custom target. Single-line fit, exact profile/source bindings and first-custom-stop fit are required. Decimal fields are plain signed ASCII numbers with one verified Windows regional dot/comma and digits on both sides. Bar/heavy, numbering, tables, notes, headings and new indent/bidi/wrapping semantics remain outside scope. See [decimal bounds](ooxml-body-decimal-tab-workstreams.md), [default bounds](ooxml-body-default-tab-workstreams.md) and [mixed bounds](ooxml-mixed-body-tab-workstreams.md) |
 | Page breaks embedded inside an ordinary body text paragraph | Editable `inlinePageBreak` atom, with source-bound import/edit/export and single-column measured pagination | Explicit inline toolbar control keeps remaining paragraph text; Ctrl+Enter/block breaks unchanged. Unknown break attributes, column/clear breaks and unsupported table/note/story/wrapped source contexts remain preserved/refused. Print/PDF refuses columns, numbering, headings and other unproven inline-break contexts. See [feature bounds and evidence](ooxml-inline-page-break-workstreams.md) |
-| Bar stops inside ordinary body paragraphs, Stage 5 paused | Working-tree nonconsuming rules, including zero-tab paragraphs, inherited definitions and direct clears | Initial native/browser proofs passed; latest source-risk hardening is not final-validated or sealed. Not a completed support claim. See [bar pause status](ooxml-body-bar-tab-workstreams.md) |
+| Bar stops inside ordinary body paragraphs, Stage 5 complete | Working-tree nonconsuming rules, including zero-tab paragraphs, inherited definitions and direct clears | Final validation sealed 2026-10-20: **1258 tests / 69 files**, five type targets/build, native/browser proof sets closed normally with **7/27** bar checks and all tab regressions. Not migration closure or release validation. See [bar workstream](ooxml-body-bar-tab-workstreams.md) |
 | Direct paragraph spacing/indentation/tabs/keep flags | Versioned metadata and source-preserving edits | Native output |
 | Captured and Lexicon named styles | Captured references; bounded native style authoring, conflicting identifiers refuse | Native registered styles |
 | Style/theme inheritance and numbering | Reviewed linked styles, source-owned script-font selection (`Jpan`↔`Hrkt` alias, `Cher`/`Cans`, RTL/complex-script OpenType feature shaping) and ordered tint/shade/lumMod/lumOff/alpha/sat/satMod/satOff transforms plus `scrgbClr` linear-RGB gamma conversion; bounded list overrides/restarts, including hex/full-width/circled labels. Unknown structures refuse | Headings/basic lists; captured catalogs/assets require their source |

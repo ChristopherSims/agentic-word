@@ -9,16 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 Standalone native OOXML migration. Support remains bounded; this is not a claim of complete Word compatibility or production readiness.
 
+### Stage 5: source-owned bar body tabs (2026-10-20)
+
+- **Completed and sealed.** Final namespace-aware style-bar risk hardening
+  (escaped attribute values, custom-named/ambiguous styles parts) and the two
+  added test cases validated on the current tree.
+- Final checkpoint: **1258 tests / 69 files**, five TypeScript targets, build;
+  native bar/decimal/default/clear **7/19/16/11**, browser
+  bar/decimal/default/inherited/clear **27/24/25/14/14**, and **10** story
+  checks; all nine native/browser proof sets closed normally with zero
+  blocked checks.
+- Sealed manifest with 250 source/build and 311 artifact hashes, unchanged
+  coordinator: `tmp/body-bar-tab-expansion-20261019-7047a85c/feature-validated-manifest.json`.
+  See [bounds and validation](docs/ooxml-body-bar-tab-workstreams.md).
+  Heavy leaders, indents, bidi and wrapping/page continuation remain unstarted.
+
 ### In progress, paused
 
-- **Stage 5 bar body tabs**, paused at the user's request on 2026-10-19:
-  working-tree source-owned vertical rules do not consume tabs or anchor the
-  default grid. Initial validation passed 1256 tests / 69 files, five type
-  targets/build, native bar/decimal/default/clear 7/19/16/11, browser
-  bar/decimal/default/inherited/clear 27/24/25/14/14, and 10 story checks.
-  Later XML-decoding/custom-styles risk hardening and two added test cases
-  remain unvalidated. No final archive or completion claim.
-  See [pause status and resume handoff](docs/ooxml-body-bar-tab-workstreams.md).
+- Nothing currently paused. Stage 5 bar body tabs completed and sealed
+  2026-10-20 (see above).
 
 ### Added
 

@@ -58,6 +58,24 @@ function buildMuiTheme(appearance: ResolvedAppearance) {
       tooltip: Z_INDEX_SCALE.tooltip
     },
     components: {
+      // Outlined inputs (settings, print preview, paragraphs, dialogs) render
+      // their description as a small label ABOVE the field instead of the
+      // floating notch text inside the top border. `shrink: true` from the
+      // start suppresses the inline-placeholder state; the slot overrides
+      // move the shrunk label out of the border line and hide the legend gap.
+      MuiInputLabel: {
+        defaultProps: { shrink: true },
+        styleOverrides: {
+          outlined: {
+            transform: 'none',
+            scale: 0.85,
+            transformOrigin: 'top left',
+            position: 'static',
+            margin: '0 0 4px',
+            maxWidth: 'none'
+          }
+        }
+      },
       MuiCssBaseline: {
         styleOverrides: {
           body: {
@@ -221,10 +239,15 @@ function buildMuiTheme(appearance: ResolvedAppearance) {
         }
       },
       MuiOutlinedInput: {
+        defaultProps: { notched: false },
         styleOverrides: {
           root: {
             borderRadius: 6,
             transition: interactiveTransition,
+            '& .MuiOutlinedInput-notchedOutline': { maxWidth: 'none' },
+            '& .MuiOutlinedInput-notchedOutline legend': {
+              maxWidth: 0, height: 0, lineHeight: 0, padding: 0, visibility: 'hidden'
+            },
             '&:hover .MuiOutlinedInput-notchedOutline': { borderColor: 'var(--ui-border-control)' },
             '&.Mui-focused .MuiOutlinedInput-notchedOutline': { borderColor: 'var(--ui-accent)', borderWidth: 2 }
           },
@@ -235,7 +258,7 @@ function buildMuiTheme(appearance: ResolvedAppearance) {
         styleOverrides: { input: { fontSize: 13 } }
       },
       MuiTextField: {
-        defaultProps: { size: 'small' }
+        defaultProps: { size: 'small', slotProps: { inputLabel: { shrink: true } } }
       },
       MuiSelect: {
         defaultProps: { size: 'small' }

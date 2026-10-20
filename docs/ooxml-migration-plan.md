@@ -4,23 +4,22 @@ Date: 2026-10-16
 
 Status: Canonical annotation expansion validated at **2550 tests / 274 files**, five TypeScript targets, production build and native gates on `omxl-migration`. Migration closure and interoperability/release completion remain open.
 
-### Source-owned bar body tabs, Stage 5 paused (2026-10-19)
+### Source-owned bar body tabs, Stage 5 complete (2026-10-20)
 
-- Paused at the user's request. Working-tree support separates nonconsuming
-  one-pixel bar rules from advancing stops, including tab-free paragraphs,
-  inherited ownership and clears. This is not a completed support claim.
-- Last completed checkpoint: **1256 tests / 69 files**, five type targets/build;
+- Stage 5 sealed on 2026-10-20. Final namespace-aware style-bar risk
+  hardening and the two added test cases validated on the current tree.
+- Final checkpoint: **1258 tests / 69 files**, five type targets and build;
   native bar/decimal/default/clear **7/19/16/11**, browser
-  bar/decimal/default/inherited/clear **27/24/25/14/14**, and **10** story checks.
-  All nine initial native/browser proof sets closed normally.
-- Final XML-decoding/custom-styles risk hardening and two added test cases
-  were changed afterward. The current tree has not received a final
-  tests/types/build or native/browser rerun. Evidence is not sealed.
-- Stage 4 remains the last sealed body-tab expansion. Heavy leaders, indents,
-  bidi and wrapping/page continuation have not been started.
-- [Stage 5 bounds and pause status](ooxml-body-bar-tab-workstreams.md).
-  [Resume handoff](../tmp/body-bar-tab-expansion-20261019-7047a85c/RESUME.md).
-  Do not resume implementation or validation until the user asks.
+  bar/decimal/default/inherited/clear **27/24/25/14/14**, and **10** story
+  checks. All nine native/browser proof sets closed normally with zero
+  blocked checks; key screenshots were visually inspected.
+- Sealed manifest with 250 source/build and 311 artifact hashes,
+  unchanged coordinator and the archived proof roots:
+  `tmp/body-bar-tab-expansion-20261019-7047a85c/feature-validated-manifest.json`.
+  [Stage 5 bounds and validation](ooxml-body-bar-tab-workstreams.md).
+  Heavy leaders, indents, bidi and wrapping/page continuation remain
+  unstarted; Stage 4 decimal tabs remain the last sealed body-tab expansion
+  for those kinds.
 
 ### Verified-system decimal body tabs (2026-10-19)
 

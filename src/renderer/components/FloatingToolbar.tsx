@@ -27,7 +27,15 @@ export const FloatingToolbar: FC = () => {
       rafId = requestAnimationFrame(() => {
         rafId = null
         const selection = window.getSelection()
-        if (!selection || selection.toString().length === 0) {
+        if (!selection || selection.toString().length === 0 || selection.rangeCount === 0) {
+          setVisible(false)
+          return
+        }
+
+        // Only the document editor gets the text menu; selections elsewhere
+        // (settings dialog, sidebars, menu bar) must not trigger it.
+        const editorElement = editor?.view?.dom as HTMLElement | undefined
+        if (!editorElement || !(selection.anchorNode && editorElement.contains(selection.anchorNode))) {
           setVisible(false)
           return
         }
