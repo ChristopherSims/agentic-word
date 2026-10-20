@@ -48,7 +48,8 @@ export const WORD_THEME_SUPPLEMENTAL_SCRIPT_PRESETS = ['Jpan', 'Hang', 'Hans', '
   'Grek', 'Cyrl', 'Cher', 'Cans', 'Mong', 'Syrc'] as const
 
 export const WORD_NUMBERING_FORMATS = ['none', 'bullet', 'decimal', 'decimalZero', 'upperLetter', 'lowerLetter',
-  'upperRoman', 'lowerRoman', 'ordinal', 'cardinalText', 'ordinalText'] as const
+  'upperRoman', 'lowerRoman', 'ordinal', 'cardinalText', 'ordinalText',
+  'hex', 'decimalFullWidth', 'decimalEnclosedCircle'] as const
 export type WordNumberingFormat = (typeof WORD_NUMBERING_FORMATS)[number]
 
 export const WORD_NUMBERING_SUFFIXES = ['tab', 'space', 'nothing'] as const
@@ -91,23 +92,32 @@ export interface WordThemeColorOp {
  * The exact modeled subset of DrawingML color transforms (`CT_Color`
  * `EG_ColorTransform`) that authoring supports, in application order.
  * `tint`/`shade`/`lumMod`/`lumOff` modulate HSL luminance; `alpha` is
- * recorded metadata (it does not change the resolved RGB hex). Every other
- * DrawingML transform (satMod, hue, comp, gamma, scrgb channels, …) is
+ * recorded metadata (it does not change the resolved RGB hex).
+ * `sat`/`satMod`/`satOff` set, scale or offset HSL saturation. Every other
+ * DrawingML transform (hue, comp, gamma, scrgb channels, …) is
  * deliberately NOT in this subset: a captured slot carrying one stays
  * preserved-only and any transform edit on it refuses explicitly.
  */
-export const WORD_THEME_COLOR_TRANSFORMS = ['tint', 'shade', 'lumMod', 'lumOff', 'alpha'] as const
+export const WORD_THEME_COLOR_TRANSFORMS = ['tint', 'shade', 'lumMod', 'lumOff', 'alpha',
+  'sat', 'satMod', 'satOff'] as const
 export type WordThemeColorTransformKind = (typeof WORD_THEME_COLOR_TRANSFORMS)[number]
 
 /**
  * One modeled palette-color transform. `value` is a DrawingML `ST_Percentage`
- * in integer thousandths of a percent (0..100000, e.g. 50000 = 50%), exactly
- * as serialized in the `val` attribute.
+ * in integer thousandths of a percent (e.g. 50000 = 50%), exactly as
+ * serialized in `val`. Offsets admit -100000..100000; other kinds 0..100000.
  */
 export interface WordThemeColorTransform {
   kind: WordThemeColorTransformKind
   value: number
 }
+
+/** Bounded signed offsets; scale, alpha and absolute-value transforms stay nonnegative. */
+export const wordThemeColorTransformMinimum = (kind: WordThemeColorTransformKind): number =>
+  kind === 'lumOff' || kind === 'satOff' ? -100000 : 0
+
+export const isWordThemeColorTransformValue = (kind: WordThemeColorTransformKind, value: unknown): value is number =>
+  Number.isInteger(value) && (value as number) >= wordThemeColorTransformMinimum(kind) && (value as number) <= 100000
 
 export interface WordThemeColorTransformsOp {
   op: 'setThemeColorTransforms'
@@ -221,7 +231,7 @@ const isIndent = (value: unknown): boolean => {
   return value.left !== undefined || value.hanging !== undefined
 }
 
-/** Fail-closed validation of a modeled transform list: unique kinds, ≤5, integer ST_Percentage 0..100000. */
+/** Fail-closed validation: unique modeled kinds and bounded integer percentages. */
 export const isWordThemeColorTransformList = (value: unknown): value is WordThemeColorTransform[] => {
   if (!Array.isArray(value) || value.length > WORD_THEME_COLOR_TRANSFORMS.length) return false
   const seen = new Set<string>()
@@ -231,7 +241,7 @@ export const isWordThemeColorTransformList = (value: unknown): value is WordThem
     if (!WORD_THEME_COLOR_TRANSFORMS.includes(entry.kind as WordThemeColorTransformKind)) return false
     if (seen.has(entry.kind as string)) return false
     seen.add(entry.kind as string)
-    return Number.isInteger(entry.value) && (entry.value as number) >= 0 && (entry.value as number) <= 100000
+    return isWordThemeColorTransformValue(entry.kind as WordThemeColorTransformKind, entry.value)
   })
 }
 

@@ -469,8 +469,8 @@ export interface WordAnchorEdit {
   heightEmu?: number
   /** Null clears the alt text. */
   alt?: string | null
-  positionH?: { align?: WordAnchorAlignH; offsetEmu?: number }
-  positionV?: { align?: WordAnchorAlignV; offsetEmu?: number }
+  positionH?: { align?: WordAnchorAlignH; offsetEmu?: number; relativeFrom?: 'page' | 'margin' | 'column' }
+  positionV?: { align?: WordAnchorAlignV; offsetEmu?: number; relativeFrom?: 'page' | 'margin' | 'paragraph' | 'line' }
   /** Wrap side selection; only valid on the polygon-free wrap modes. */
   wrapText?: WordWrapText
   /** Partial wrap-distance edits (attributes of `wp:anchor`). */
@@ -499,18 +499,19 @@ export function isWordAnchorEdit(value: unknown): value is WordAnchorEdit {
   if (attrs.wrapText !== undefined && !wordWrapTexts.includes(String(attrs.wrapText) as WordWrapText)) return false
   if (attrs.distance !== undefined && !partial(attrs.distance, ['top', 'bottom', 'left', 'right'], isDistance)) return false
   if (attrs.effectExtent !== undefined && !partial(attrs.effectExtent, ['left', 'top', 'right', 'bottom'], isEffectExtent)) return false
-  const position = (entry: unknown, aligns: readonly string[]): boolean => {
+  const position = (entry: unknown, aligns: readonly string[], references: readonly string[]): boolean => {
     if (entry === undefined) return true
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return false
     const pos = entry as Record<string, unknown>
-    if (Object.keys(pos).some(key => !['align', 'offsetEmu'].includes(key))) return false
+    if (Object.keys(pos).some(key => !['align', 'offsetEmu', 'relativeFrom'].includes(key))) return false
     // Exactly one of align/offsetEmu (a position element holds one child).
     if ((pos.align === undefined) === (pos.offsetEmu === undefined)) return false
     return (pos.align === undefined || aligns.includes(String(pos.align))) &&
-      (pos.offsetEmu === undefined || isAnchorOffset(pos.offsetEmu))
+      (pos.offsetEmu === undefined || isAnchorOffset(pos.offsetEmu)) &&
+      (pos.relativeFrom === undefined || (typeof pos.relativeFrom === 'string' && references.includes(pos.relativeFrom)))
   }
-  return position(attrs.positionH, ['left', 'center', 'right', 'inside', 'outside']) &&
-    position(attrs.positionV, ['top', 'center', 'bottom', 'inside', 'outside'])
+  return position(attrs.positionH, ['left', 'center', 'right', 'inside', 'outside'], ['page', 'margin', 'column']) &&
+    position(attrs.positionV, ['top', 'center', 'bottom', 'inside', 'outside'], ['page', 'margin', 'paragraph', 'line'])
 }
 
 export type WordNoteKind = 'footnote' | 'endnote'

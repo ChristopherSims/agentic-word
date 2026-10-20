@@ -112,6 +112,26 @@ export function noteStory(ctx: NotesPackageContext, kind: WordNoteKind): NoteSto
   return { kind, partName, part, xml, root: parsedRoot, notes }
 }
 
+/** Resolve the document settings root (`word/settings.xml`) through document relationships when present. */
+export function noteSettingsRoot(ctx: NotesPackageContext): XmlNode | null {
+  const relationshipsPart = ctx.parts.find(part => part.name === ctx.relationshipsPart)
+  if (!relationshipsPart) return null
+  const root = parseXml(relationshipsPart.data.toString('utf8')).children.find(node => node.type === 'tag')
+  if (!root) return null
+  const wanted = REL_BASES.map(base => `${base}/settings`)
+  const matches = elements(root).filter(node => 'attribs' in node && wanted.includes(node.attribs.Type))
+  if (matches.length !== 1) return null
+  const relation = matches[0]
+  if (!('attribs' in relation) || relation.attribs.TargetMode === 'External') return null
+  const target = relation.attribs.Target
+  if (!target || /\\|[\u0000-\u0020]|[?#%]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || target.split('/').includes('..')) return null
+  const partName = posix.normalize(target.startsWith('/') ? target.slice(1) : posix.join('word', target))
+  if (partName === '..' || partName.startsWith('../')) return null
+  const part = ctx.parts.find(item => item.name === partName)
+  if (!part) return null
+  return parseXml(part.data.toString('utf8')).children.find(node => node.type === 'tag') ?? null
+}
+
 const rendererId = (kind: WordNoteKind, noteId: number) => `fn-word-${kind}-${noteId}`
 export const noteRendererId = rendererId
 
@@ -153,10 +173,12 @@ export function importNotes(ctx: NotesPackageContext, adapters: NoteAdapters): I
   const metadata: WordNotes = { version: 1 }
   const blocks: ModelNode[] = []
   const referenceIds: Record<WordNoteKind, Map<number, string>> = { footnote: new Map(), endnote: new Map() }
+  const settingsRoot = noteSettingsRoot(ctx)
   for (const story of stories) {
     const settings: WordNoteStorySettings = { partName: story.partName, checksum: digest(story.part.data), notes: [] }
-    const props = elements(story.root).find(node => name(node) === (story.kind === 'footnote' ? 'w:footnotePr' : 'w:endnotePr'))
-    if (props) {
+    const propTag = story.kind === 'footnote' ? 'w:footnotePr' : 'w:endnotePr'
+    for (const props of [elements(story.root).find(node => name(node) === propTag), settingsRoot && elements(settingsRoot).find(node => name(node) === propTag)]) {
+      if (!props) continue
       const fmt = elements(props).find(node => name(node) === 'w:numFmt')
       const start = elements(props).find(node => name(node) === 'w:numStart')
       const restart = elements(props).find(node => name(node) === 'w:numRestart')
@@ -193,8 +215,10 @@ export function importNotes(ctx: NotesPackageContext, adapters: NoteAdapters): I
   return { metadata, blocks, referenceIds }
 }
 
-const bodyAsParagraph = (block: ModelNode): ModelNode =>
-  ({ type: 'paragraph', attrs: { blockId: block.attrs?.id }, content: block.content })
+const bodyAsParagraph = (block: ModelNode): ModelNode => {
+  const { id, number: _number, ...rest } = (block.attrs || {}) as Record<string, unknown>
+  return { type: 'paragraph', attrs: { ...rest, blockId: id }, content: block.content }
+}
 
 /**
  * Derived durable note bindings returned by `compileNotes`. The canonical

@@ -167,9 +167,50 @@ export function buildCommentDeleteOp(id: string): WordCatalogOperation {
   return { op: 'comment-delete', id }
 }
 
+/**
+ * Reply authoring for any captured comment. A modern parent already carries
+ * its exact paragraph identity in the model; a classic parent (no captured
+ * thread) gains one through the deterministic `w14:paraId`/`commentsExtended`
+ * bootstrap in the main process (a single-paragraph classic comment is
+ * provable; anything richer refuses there). The reply carries no body
+ * anchors: its identity is the allocated paragraph identity linked to the
+ * parent thread entry.
+ */
+export function buildCommentReplyOp(input: {
+  id: string; parentId: string; author: string; initials?: string | null; date?: string | null; text: string
+}): WordCatalogOperation {
+  if (!isWordAnnotationId(input.id)) throw new Error('Comment ID must be 1-64 letters, digits, _ or -')
+  if (!isWordAnnotationId(input.parentId)) throw new Error('Unknown parent comment ID')
+  if (input.id === input.parentId) throw new Error('A reply cannot be its own parent')
+  if (!input.text.trim()) throw new Error('Reply text is required')
+  const op: WordCatalogOperation = {
+    op: 'comment-reply', id: input.id, parentId: input.parentId,
+    author: input.author.trim() || null, initials: input.initials?.trim() || null,
+    date: input.date || null, text: input.text
+  }
+  if (!isWordCatalogOperation(op)) throw new Error('Invalid native comment reply')
+  return op
+}
+
 export function buildCommentMoveOp(id: string, blockId: string, start: number, end: number): WordCatalogOperation {
   if (!isWordAnnotationId(id)) throw new Error('Unknown comment ID')
   return { op: 'comment-move', id, anchor: anchorFrom(blockId, start, end) }
+}
+
+/**
+ * Reply reanchoring for a comment whose captured modern-comment thread proves
+ * it is a reply. Only the moved reply's captured `w15:paraIdParent` linkage
+ * changes; a non-leaf reply carries its entire captured subtree along (its
+ * replies keep pointing at it), so the new parent must not hang inside the
+ * moved subtree, and uncaptured chains or cycles refuse in the main process.
+ */
+export function buildCommentReanchorOp(id: string, parentId: string): WordCatalogOperation {
+  if (!isWordAnnotationId(id)) throw new Error('Unknown reply comment ID')
+  if (!isWordAnnotationId(parentId)) throw new Error('Unknown parent comment ID')
+  if (id === parentId) throw new Error('A reply cannot be its own parent')
+  const op: WordCatalogOperation = { op: 'comment-reanchor', id, parentId }
+  if (!isWordCatalogOperation(op)) throw new Error('Invalid native comment reanchor')
+  return op
 }
 
 export function buildRevisionResolveOp(id: string, action: 'accept' | 'reject'): WordCatalogOperation {

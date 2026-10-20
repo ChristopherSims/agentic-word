@@ -1,7 +1,7 @@
 /**
  * Shared contract tests for the palette color transform authoring op
- * (`setThemeColorTransforms`): the exact modeled subset (tint, shade, lumMod,
- * lumOff, alpha), ST_Percentage integer range, fail-closed validation, the
+ * (`setThemeColorTransforms`): the modeled subset, ST_Percentage integer range,
+ * fail-closed validation, the
  * real builder and plan/request integration.
  */
 import { describe, expect, it } from 'vitest'
@@ -10,10 +10,39 @@ import {
   isWordThemeColorTransformList, WORD_THEME_COLOR_TRANSFORMS
 } from '../../src/shared/ooxml-style-authoring'
 import { isOoxmlMutationDomainRequest } from '../../src/shared/ooxml-mutation'
+import { isWordStyleAssets } from '../../src/shared/ooxml-style-assets'
 
 const CHECKSUM = 'sha256:' + 'ef'.repeat(32)
 
 describe('setThemeColorTransforms shared contract', () => {
+  it('shares bounded signed offset values across requests and derived assets', () => {
+    for (const kind of WORD_THEME_COLOR_TRANSFORMS) {
+      for (const value of [-100001, -100000, -1, 0, 100000, 100001, -0.5, NaN, Infinity]) {
+        const transforms = [{ kind, value }]
+        const expected = Number.isInteger(value) && value <= 100000 &&
+          value >= (kind === 'lumOff' || kind === 'satOff' ? -100000 : 0)
+        expect(isWordStyleAuthoringRequest({ version: 1, domain: 'styleAuthoring',
+          ops: [{ op: 'setThemeColorTransforms', slot: 'accent1', transforms }] })).toBe(expected)
+        expect(isWordStyleAssets({ version: 1, numbering: null, theme: {
+          partName: 'word/theme/theme1.xml', checksum: 'a'.repeat(64),
+          colors: { accent1: 'FF0000' }, colorTransforms: { accent1: transforms }, fonts: {}
+        } })).toBe(expected)
+      }
+    }
+  })
+
+  it('shares saturation domains with the derived asset validator', () => {
+    const transforms = ['sat', 'satMod', 'satOff'].map(kind => ({ kind, value: 50000 }))
+    const assets = { version: 1, numbering: null, theme: {
+      partName: 'word/theme/theme1.xml', checksum: 'a'.repeat(64), colors: { accent1: 'FF0000' },
+      colorTransforms: { accent1: transforms }, fonts: {}
+    } }
+    expect(isWordThemeColorTransformList(transforms)).toBe(true)
+    expect(isWordStyleAssets(assets)).toBe(true)
+    transforms[0].value = -1
+    expect(isWordStyleAssets(assets)).toBe(false)
+  })
+
   it('accepts the modeled subset with integer ST_Percentage values, including clear-all', () => {
     expect(isWordStyleAuthoringOp({ op: 'setThemeColorTransforms', slot: 'accent1', transforms: [] })).toBe(true)
     expect(isWordStyleAuthoringOp({
@@ -28,7 +57,7 @@ describe('setThemeColorTransforms shared contract', () => {
       { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind: 'tint', value: -1 }] },
       { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind: 'tint', value: 100001 }] },
       { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind: 'tint', value: 50.5 }] },
-      { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind: 'satMod', value: 50000 }] },
+      { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind: 'hueMod', value: 50000 }] },
       { op: 'setThemeColorTransforms', slot: 'accent1',
         transforms: [{ kind: 'tint', value: 50000 }, { kind: 'tint', value: 60000 }] },
       { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind: 'tint', value: 50000, extra: 1 }] },

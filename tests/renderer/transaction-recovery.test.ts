@@ -63,4 +63,56 @@ describe('opt-in transaction publication', () => {
     expect(recordEdit).toHaveBeenCalledTimes(1)
     expect(toast).toHaveBeenCalledWith('error', expect.stringContaining('Save your work manually'))
   })
+
+  it('uses the caller-supplied authoritative projection instead of re-walking the document', async () => {
+    const recordEdit = vi.fn(async edit => ({ success: true, id: edit.id, sequence: edit.ordinal }))
+    Object.defineProperty(window, 'wordapp', { configurable: true, value: { recovery: { recordEdit } } })
+    const getHTML = vi.spyOn(editor, 'getHTML')
+    const getJSON = vi.spyOn(editor, 'getJSON')
+    const model = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'projected' }] }] }
+    publishEditorTransaction(editor, 'one', { content: '<p>projected</p>', model })
+    // The typing hot path already produced this projection: the journal must not
+    // walk the whole document again (getHTML + getJSON per keystroke).
+    expect(getHTML).not.toHaveBeenCalled()
+    expect(getJSON).not.toHaveBeenCalled()
+    const published = recordEdit.mock.calls[0][0].documents[0]
+    expect(published.content).toBe('<p>projected</p>')
+    expect(published.model).toEqual(model)
+    // Still a detached clone at call time — later edits cannot reach it.
+    expect(published.model).not.toBe(model)
+    editor.commands.insertContentAt(1, 'later ')
+    expect(JSON.stringify(published.model)).not.toContain('later')
+    await Promise.resolve()
+  })
+
+  it('keeps journal ordering and per-call detachment for frozen snapshots', async () => {
+    const recordEdit = vi.fn(async edit => ({ success: true, id: edit.id, sequence: edit.ordinal }))
+    Object.defineProperty(window, 'wordapp', { configurable: true, value: { recovery: { recordEdit } } })
+    const frozenModel = Object.freeze({
+      type: 'doc',
+      attrs: Object.freeze({ wordSections: Object.freeze([{ id: 'section' }]) }),
+      content: Object.freeze([Object.freeze({ type: 'paragraph' })])
+    }) as Record<string, unknown>
+    publishEditorTransaction(editor, 'one', { content: '<p>first</p>', model: frozenModel })
+    editor.commands.insertContentAt(1, 'second ')
+    publishEditorTransaction(editor, 'one', { content: '<p>second first</p>', model: { type: 'doc', content: [] } })
+    expect(recordEdit.mock.calls.map(call => call[0].ordinal)).toEqual([1, 2])
+    expect(recordEdit.mock.calls[0][0].documents[0].content).toBe('<p>first</p>')
+    expect(recordEdit.mock.calls[1][0].documents[0].content).toBe('<p>second first</p>')
+    expect(recordEdit.mock.calls[0][0].documents[0].model).toEqual(frozenModel)
+    expect(Object.isFrozen(recordEdit.mock.calls[0][0].documents[0].model)).toBe(false)
+    await Promise.resolve()
+  })
+
+  it('falls back to live editor state when no projection is supplied', async () => {
+    const recordEdit = vi.fn(async edit => ({ success: true, id: edit.id, sequence: edit.ordinal }))
+    Object.defineProperty(window, 'wordapp', { configurable: true, value: { recovery: { recordEdit } } })
+    const getHTML = vi.spyOn(editor, 'getHTML')
+    const getJSON = vi.spyOn(editor, 'getJSON')
+    publishEditorTransaction(editor, 'one')
+    expect(getHTML).toHaveBeenCalledTimes(1)
+    expect(getJSON).toHaveBeenCalledTimes(1)
+    expect(recordEdit.mock.calls[0][0].documents[0].content).toBe(editor.getHTML())
+    await Promise.resolve()
+  })
 })

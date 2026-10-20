@@ -12,11 +12,13 @@ export const WordSourceReferences = Extension.create({
     types: ['doc'],
     attributes: { wordPageLayout: { default: null, rendered: false }, wordStories: { default: null, rendered: false },
       wordSections: { default: null, rendered: false }, wordStyles: { default: null, rendered: false },
+      wordBodyTabDefaults: { default: null, rendered: false },
+      wordBodyTabDecimalProfile: { default: null, rendered: false },
       wordNotes: { default: null, rendered: false }, wordAnnotations: { default: null, rendered: false },
       wordFields: { default: null, rendered: false }, wordStyleAssets: { default: null, rendered: false },
       wordStoryFields: { default: null, rendered: false } }
   }, {
-    types: ['paragraph', 'heading', 'pageBreak', 'table'],
+    types: ['paragraph', 'heading', 'pageBreak', 'table', 'footnoteContent'],
     attributes: {
       wordNumbering: {
         default: null,
@@ -72,6 +74,26 @@ export const WordSourceReferences = Extension.create({
       }
     }
   }, {
+    types: ['footnoteContent'],
+    attributes: {
+      textAlign: {
+        default: null,
+        parseHTML: element => element.style.textAlign || null,
+        renderHTML: attrs => ['left', 'right', 'center', 'justify'].includes(attrs.textAlign)
+          ? { style: `text-align:${attrs.textAlign}` } : {}
+      },
+      pageBreakBefore: {
+        default: null,
+        parseHTML: element => element.getAttribute('data-page-break-before') === 'true' ? true : null,
+        renderHTML: attrs => attrs.pageBreakBefore === true ? { 'data-page-break-before': 'true' } : {}
+      },
+      keepWithNext: {
+        default: null,
+        parseHTML: element => element.getAttribute('data-keep-with-next') === 'true' ? true : null,
+        renderHTML: attrs => attrs.keepWithNext === true ? { 'data-keep-with-next': 'true' } : {}
+      }
+    }
+  }, {
     // Trusted source-bound advanced image bindings. Model-only: they never
     // parse from or render to HTML, so pasted/forged markup cannot smuggle
     // bindings; the main-process validators (canonical model + adapters)
@@ -81,7 +103,14 @@ export const WordSourceReferences = Extension.create({
       /** Mixed text+drawing paragraph binding (WordImageParagraph). */
       wordImageRuns: { default: null, rendered: false },
       /** Standalone anchored-image binding (WordAnchoredImage). */
-      wordAnchorStandalone: { default: null, rendered: false }
+      wordAnchorStandalone: { default: null, rendered: false },
+      /** Explicit opt-in flag when an editor action inserts/deletes/reorders inline objects. */
+      wordObjectStructural: { default: null, rendered: false }
+    }
+  }, {
+    types: ['footnoteContent'],
+    attributes: {
+      wordObjectStructural: { default: null, rendered: false }
     }
   }, {
     // Complex table metadata: grid/layout binding on the table, repeat-header on rows.

@@ -1,5 +1,6 @@
 /** Bounded display projection, never a field instruction interpreter. */
-export const WORD_PAGE_NUMBER_FORMATS = ['decimal', 'decimalZero', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter'] as const
+export const WORD_PAGE_NUMBER_FORMATS = ['decimal', 'decimalZero', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter',
+  'hex', 'decimalFullWidth', 'decimalEnclosedCircle'] as const
 export type WordPageNumberFormat = typeof WORD_PAGE_NUMBER_FORMATS[number]
 
 export const isWordPageNumberLabel = (value: unknown): value is WordPageNumberFormat =>
@@ -10,6 +11,12 @@ export function formatWordPageNumber(value: number, format: WordPageNumberFormat
   if (format === 'decimal') return String(value)
   // Word's decimalZero pads to a two-digit minimum (01, 02, …); 0 is legal.
   if (format === 'decimalZero') return String(value).padStart(2, '0')
+  if (format === 'hex') return value.toString(16).toUpperCase()
+  if (format === 'decimalFullWidth') return String(value).replace(/[0-9]/g, digit => String.fromCharCode(0xFF10 + Number(digit)))
+  if (format === 'decimalEnclosedCircle') {
+    if (value < 1 || value > 20) throw new Error('Circled Word page-number format supports counters 1..20')
+    return String.fromCharCode(0x2460 + value - 1)
+  }
   if (value === 0) throw new Error('Nondecimal page-number formats require a positive counter')
   let label: string
   if (format === 'upperLetter' || format === 'lowerLetter') {

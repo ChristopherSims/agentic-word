@@ -1,7 +1,7 @@
 /**
  * Bounded anchored-drawing placement controls (track 4). Presentational
- * only: the parent wires the selected `anchoredImage` node in and applies
- * the emitted payloads through the native mutation bridge. Editable surface:
+ * only: the parent applies authored values through canonical editor
+ * transactions; native publication validates them against source XML. Editable surface:
  * - polygon-free wrap modes (none / square / topAndBottom), wrap side
  *   selection, behindDoc, wrap distances and effect extents → emitted as a
  *   validated `WordAnchorEdit`;
@@ -36,6 +36,8 @@ export interface AnchoredDrawingControlsProps {
   effectExtent: { left: number; top: number; right: number; bottom: number }
   /** Authored polygon wrap currently on the node (null = polygon-free). */
   polygon?: WordAuthoredPolygonWrap | null
+  /** Captured polygons are kept verbatim unless explicitly replaced/cleared. */
+  capturedPolygonWrap?: 'tight' | 'through'
   /** Bounded visual effects currently on the node (null = none). */
   effects?: WordDrawingEffects | null
   disabled?: boolean
@@ -65,6 +67,7 @@ const parsePoints = (text: string): Array<{ x: number; y: number }> | null => {
 
 export function AnchoredDrawingControls(props: AnchoredDrawingControlsProps) {
   const [wrap, setWrap] = useState<WordAnchorSafeWrap>(props.wrap)
+  const [keepCapturedPolygon, setKeepCapturedPolygon] = useState(!!props.capturedPolygonWrap)
   const [behindDoc, setBehindDoc] = useState(props.behindDoc)
   const [wrapText, setWrapText] = useState<WordWrapText>(props.wrapText)
   const [distance, setDistance] = useState({ ...props.distance })
@@ -160,7 +163,7 @@ export function AnchoredDrawingControls(props: AnchoredDrawingControlsProps) {
 
   const apply = () => {
     const edit: WordAnchorEdit = { version: 1 }
-    if (wrap !== props.wrap) edit.wrap = wrap
+    if (!keepCapturedPolygon && (wrap !== props.wrap || props.capturedPolygonWrap)) edit.wrap = wrap
     if (behindDoc !== props.behindDoc) edit.behindDoc = behindDoc
     if (wrap === 'square' && wrapText !== props.wrapText) edit.wrapText = wrapText
     const distanceEdit: Record<string, number> = {}
@@ -212,11 +215,16 @@ export function AnchoredDrawingControls(props: AnchoredDrawingControlsProps) {
 
   return (
     <section aria-label="Anchored drawing placement" style={{ fontSize: 13 }}>
+      {props.capturedPolygonWrap && <label style={rowStyle}>
+        <input type="checkbox" aria-label="Keep captured polygon wrapping" checked={keepCapturedPolygon}
+          disabled={props.disabled} onChange={event => setKeepCapturedPolygon(event.target.checked)} />
+        Keep captured {props.capturedPolygonWrap} wrapping (source polygon stays read-only)
+      </label>}
       <label style={rowStyle}>
         <span style={{ width: 110 }}>Wrap mode</span>
         <select
           aria-label="Wrap mode"
-          disabled={props.disabled || !!polygonMode}
+          disabled={props.disabled || !!polygonMode || keepCapturedPolygon}
           value={wrap}
           onChange={event => setWrap(event.target.value as WordAnchorSafeWrap)}
         >

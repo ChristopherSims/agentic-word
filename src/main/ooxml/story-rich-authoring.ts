@@ -28,7 +28,7 @@
  */
 import { createHash } from 'crypto'
 import type { OoxmlZipPart } from '../ooxml-zip'
-import { attribute, children, escapeXml, name, namespace, parseXml, text, type XmlNode } from './xml'
+import { attribute, children, escapeXml, find, name, namespace, parseXml, text, type XmlNode } from './xml'
 import { paragraphFormatChanges, importParagraphFormat } from './paragraph-format'
 import { importRunStyle, type RunMark } from './run-format'
 import { importRunHighlight } from './run-highlight'
@@ -40,13 +40,17 @@ import { readNumberingCatalog, type OoxmlNumberingCatalog } from './numbering'
 import { publishStoryPartBound, publishStoryRelationshipsPart } from './story-publication'
 import { storyRelationshipNamespace } from './sections'
 import {
+  WORD_STORY_AUTHORED_TABLE_LOOK, wordTableLookXml, parseWordTableLook, type WordTableLook
+} from './story-table-look'
+import {
   renderWordStoryRun, renderWordStoryField, wordStoryPropertyFragments, orderWordStoryProperties
 } from './story-authoring'
 import type { WordStory } from '../../shared/word-stories'
 import type { WordParagraphFormat } from '../../shared/word-formatting'
 import { isWordFields, type WordFields } from '../../shared/ooxml-annotations'
 import {
-  isWordStoryFieldNode, wordStoryFieldNodeInstruction,
+  isWordStoryFieldCaseFormat, isWordStoryFieldNode, isWordStoryFieldNumberFormat, isWordStoryFieldParams,
+  isWordStoryTocStyleMappings, wordStoryFieldNodeInstruction,
   type WordStoryFieldNodeAttrs, type WordStoryFieldParams
 } from '../../shared/word-story-fields'
 import {
@@ -96,7 +100,8 @@ const RICH_PARAGRAPH_ATTRIBUTES = [
 ]
 // Shared editor schema defaults that never author story bindings; null stays inert.
 const NULL_RICH_PARAGRAPH_DEFAULTS =
-  ['wordStyleId', 'wordNumberingLabel', 'wordStyleDisplay', 'wordSectionId', 'wordImageRuns', 'wordAnchorStandalone']
+  ['wordStyleId', 'wordNumberingLabel', 'wordStyleDisplay', 'wordSectionId', 'wordImageRuns', 'wordAnchorStandalone',
+    'wordObjectStructural']
 const ALIGNMENTS: Record<string, string> = { left: 'left', right: 'right', center: 'center', justify: 'both' }
 
 /** Trusted media entry: verified package media the story may reference by checksum. */
@@ -174,7 +179,7 @@ export function wordStoryRichContext(parts: OoxmlZipPart[], wordNamespace: strin
 
 // ─── Source-bound resolution (fail closed, read-only) ───
 
-function resolveStoryStyle(ctx: WordStoryRichContext, styleId: string, type: 'paragraph' | 'table'): void {
+function resolveStoryStyle(ctx: WordStoryRichContext, styleId: string, type: 'paragraph' | 'table' | 'character'): void {
   if (!ctx.styles) throw new Error('Word story style binding requires a package styles catalog')
   const style = ctx.styles.styles.find(entry => entry.styleId === styleId)
   if (!style) throw new Error(`Unknown Word story style: ${styleId}`)
@@ -224,6 +229,14 @@ interface RichRenderState {
    * so the captured relationship graph stays byte-intact.
    */
   fixed?: (spec: WordStoryImageSpec, mediaPartName: string) => { relationshipId: string; target: string }
+  /**
+   * Per-table `w:tblLook`, in document order. `undefined` (new-story
+   * authoring) emits the authored look; an explicit `null` entry omits the
+   * element, so a captured table without a look keeps it absent instead of
+   * gaining a look the package never had.
+   */
+  tableLooks?: Array<WordTableLook | null>
+  tableIndex: number
 }
 
 function renderStoryImageRun(spec: WordStoryImageSpec, state: RichRenderState): string {
@@ -252,12 +265,34 @@ function renderStoryImageRun(spec: WordStoryImageSpec, state: RichRenderState): 
     '</wp:inline></w:drawing></w:r>'
 }
 
+/**
+ * Resolve the run's source-bound character style from its `textStyle` mark.
+ * The mark carries the style *name*; it must resolve in the package styles
+ * catalog as a character style, so a typo or a paragraph/table style id never
+ * serializes as `w:rStyle`, and conflicting marks refuse instead of picking one.
+ */
+function resolveRunCharacterStyle(marks: RunMark[], ctx: WordStoryRichContext): string | undefined {
+  let styleId: string | undefined
+  for (const mark of marks) {
+    if (!mark || mark.type !== 'textStyle') continue
+    const declared = (mark.attrs as Record<string, unknown> | undefined)?.characterStyleId
+    if (declared === undefined || declared === null) continue
+    if (!isWordStoryStyleId(declared)) throw new Error('Invalid Word story character style reference')
+    if (styleId !== undefined && styleId !== declared) throw new Error('Conflicting Word story character style references')
+    styleId = declared
+  }
+  if (styleId === undefined) return undefined
+  resolveStoryStyle(ctx, styleId, 'character')
+  return styleId
+}
+
 function renderRichInline(inline: Array<Record<string, unknown>>, state: RichRenderState): string {
   const runs: string[] = []
-  let current: { marks: RunMark[]; value: string } | null = null
+  let current: { marks: RunMark[]; value: string; characterStyle?: string } | null = null
   const flush = (): void => {
     if (!current) return
-    runs.push(renderWordStoryRun(current.marks, current.value, state.ctx.wordNamespace))
+    runs.push(renderWordStoryRun(current.marks, current.value, state.ctx.wordNamespace,
+      current.characterStyle ? { characterStyle: current.characterStyle } : undefined))
     current = null
   }
   for (const node of inline) {
@@ -284,7 +319,8 @@ function renderRichInline(inline: Array<Record<string, unknown>>, state: RichRen
       continue
     }
     flush()
-    current = { marks, value }
+    const characterStyle = resolveRunCharacterStyle(marks, state.ctx)
+    current = { marks, value, ...(characterStyle !== undefined ? { characterStyle } : {}) }
   }
   flush()
   return runs.join('')
@@ -351,8 +387,9 @@ function renderRichTable(node: Record<string, unknown>, state: RichRenderState):
       : '<w:p/>' // A table cell always contains at least one paragraph (explicit blank).
     return `<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>${paragraphs}</w:tc>`
   }).join('') + '</w:tr>').join('')
+  const look = state.tableLooks ? state.tableLooks[state.tableIndex++] : WORD_STORY_AUTHORED_TABLE_LOOK
   return `<w:tbl><w:tblPr>${tableStyle}<w:tblW w:w="0" w:type="auto"/>` +
-    '<w:tblLook w:firstRow="1" w:lastRow="0" w:firstColumn="1" w:lastColumn="0" w:noHBand="0" w:noVBand="1"/></w:tblPr>' +
+    (look ? wordTableLookXml(look) : '') + '</w:tblPr>' +
     `${grid}${body}</w:tbl>`
 }
 
@@ -377,16 +414,28 @@ export function renderRichWordStoryPart(story: WordStory, ctx: WordStoryRichCont
  * relationships chosen by `fixed` (captured-story editing) instead of newly
  * allocated `lexicon-story-image-N` ids. The callback is authority-bound:
  * the renderer still resolves and re-verifies the media bytes itself.
+ *
+ * `options.tableLooks` supplies the exact per-table `w:tblLook` for captured
+ * tables (document order); the count must match the model's table count so a
+ * look is never reattributed to a different table by accident.
  */
 export function renderRichWordStoryPartBound(story: WordStory, ctx: WordStoryRichContext,
-  fixed?: RichRenderState['fixed']): RenderedRichWordStoryPart {
+  fixed?: RichRenderState['fixed'],
+  options?: { tableLooks?: Array<WordTableLook | null> }): RenderedRichWordStoryPart {
   if (!story || typeof story !== 'object' || (story.kind !== 'header' && story.kind !== 'footer')) {
     throw new Error('Invalid Word story kind')
   }
   if (!story.model || !isWordStoryRichModel(story.model)) throw new Error('Invalid rich Word story model')
   if (story.partName || story.relationshipId || story.checksum) throw new Error('Authored Word stories must be unbound')
-  const state: RichRenderState = { ctx, images: [], fixed }
   const content = (story.model.content || []) as Array<Record<string, unknown>>
+  if (options?.tableLooks) {
+    const tables = content.filter(block => block.type === WORD_STORY_TABLE_NODE).length
+    if (options.tableLooks.length !== tables) {
+      throw new Error('Word story table look count does not match the table set')
+    }
+  }
+  const state: RichRenderState = { ctx, images: [], fixed, tableIndex: 0,
+    ...(options?.tableLooks ? { tableLooks: options.tableLooks } : {}) }
   const blocks = content.length ? content : [null]
   const rendered = blocks.map(block => {
     if (block === null) return '<w:p/>'
@@ -426,6 +475,22 @@ export interface WordStoryRichProof {
   images: WordStoryImageProof[]
   /** Table geometries in document order. */
   tables: Array<{ rows: number; columns: number }>
+  /**
+   * `w:tblLook` per table in document order (`null` when the table has none),
+   * so a caller can verify a captured table's look survived an edit instead of
+   * being replaced by the authored default.
+   */
+  tableLooks: Array<WordTableLook | null>
+  /** Run-level character style references (`w:rStyle`) in document order. */
+  characterStyles: string[]
+  /** Tab stops per paragraph in document order (`null` when the paragraph has none). */
+  tabs: Array<Array<{ position: number; alignment: string; leader?: string }> | null>
+  /**
+   * Modeled tab characters (`w:tab`) per paragraph in document order, so a
+   * caller can prove a serialized part carries exactly the tabs its model
+   * declares instead of silently dropping them.
+   */
+  tabCharacters: number[]
   /** Re-imported field catalog; unknown instructions stay read-only. */
   fields: WordFields
   /** Concatenated `w:t` text of the part (instructions excluded). */
@@ -468,8 +533,32 @@ function storyRelationships(relationshipsXml: string): Map<string, { type: strin
   return map
 }
 
-function proveParagraphProperties(paragraph: XmlNode, styles: string[], numbering: WordStoryListBinding[]): void {
+/** Modeled tab stops of a paragraph, or `null` when it has none. */
+function storyTabs(properties: XmlNode | undefined): WordStoryRichProof['tabs'][number] {
+  const tabs = properties && children(properties).find(node => name(node) === 'w:tabs')
+  if (!tabs) return null
+  const format = importParagraphFormat(properties)
+  if (!format?.tabs) throw new Error('Unsupported Word story tab stops')
+  return format.tabs.map(tab => ({
+    position: tab.position, alignment: tab.alignment, ...(tab.leader ? { leader: tab.leader } : {})
+  }))
+}
+
+/** Tab characters of a paragraph: `w:tab` elements outside `w:tabs` stop definitions. */
+function storyTabCharacters(paragraph: XmlNode): number {
+  const count = (node: XmlNode): number => {
+    if (name(node) === 'w:tabs') return 0
+    if (name(node) === 'w:tab') return 1
+    return children(node).reduce((total, child) => total + count(child), 0)
+  }
+  return count(paragraph)
+}
+
+function proveParagraphProperties(paragraph: XmlNode, styles: string[], numbering: WordStoryListBinding[],
+  tabs: WordStoryRichProof['tabs'], tabCharacters: number[]): void {
   const properties = children(paragraph).find(node => name(node) === 'w:pPr')
+  tabs.push(storyTabs(properties))
+  tabCharacters.push(storyTabCharacters(paragraph))
   if (!properties) return
   for (const child of children(properties)) {
     const tag = name(child)
@@ -519,18 +608,31 @@ export function proveRichWordStoryPart(bytes: Buffer, kind: 'header' | 'footer',
   const styles: string[] = []
   const numbering: WordStoryListBinding[] = []
   const tables: Array<{ rows: number; columns: number }> = []
+  const tableLooks: Array<WordTableLook | null> = []
+  const tabs: WordStoryRichProof['tabs'] = []
+  const tabCharacters: number[] = []
   const walkParagraphs = (node: XmlNode): void => {
-    if (name(node) === 'w:p') proveParagraphProperties(node, styles, numbering)
+    if (name(node) === 'w:p') proveParagraphProperties(node, styles, numbering, tabs, tabCharacters)
     for (const child of children(node)) walkParagraphs(child)
   }
   for (const block of blocks) {
-    if (name(block) === 'w:p') proveParagraphProperties(block, styles, numbering)
+    if (name(block) === 'w:p') proveParagraphProperties(block, styles, numbering, tabs, tabCharacters)
     else {
       const rows = children(block).filter(node => name(node) === 'w:tr')
       const columns = rows.length ? children(rows[0]).filter(node => name(node) === 'w:tc').length : 0
       tables.push({ rows: rows.length, columns })
+      tableLooks.push(parseWordTableLook(children(block).find(node => name(node) === 'w:tblPr')))
       walkParagraphs(block)
     }
+  }
+  const characterStyles: string[] = []
+  for (const run of find(roots[0], 'w:r')) {
+    const properties = children(run).find(node => name(node) === 'w:rPr')
+    const reference = properties && children(properties).find(node => name(node) === 'w:rStyle')
+    if (!reference) continue
+    const value = attribute(reference, 'val')
+    if (!value) throw new Error('Invalid Word story character style reference')
+    characterStyles.push(value)
   }
   const blips: XmlNode[] = []
   collectBlips(roots[0], blips)
@@ -550,7 +652,8 @@ export function proveRichWordStoryPart(bytes: Buffer, kind: 'header' | 'footer',
   const text = blocks.map(proofText).join('\n')
   return {
     kind, root: expected as 'w:hdr' | 'w:ftr', blockIds: [...blockIds], blocks: blocks.length,
-    styles, numbering, images, tables, fields, text, blank: !text.replace(/\n/g, ''), checksum: sha256(bytes)
+    styles, numbering, images, tables, tableLooks, characterStyles, tabs, tabCharacters,
+    fields, text, blank: !text.replace(/\n/g, ''), checksum: sha256(bytes)
   }
 }
 
@@ -587,8 +690,9 @@ function richStoryFieldNodes(model: Record<string, unknown>): Array<{ blockId: s
  * publication flow, creates the story part's own relationships part with the
  * exact pre-allocated image relationships, then re-imports the published
  * bytes and verifies the full candidate model correspondence — block
- * identities, styles, numbering, images, table geometry and the typed field
- * catalog must match exactly, with no post-accept repair.
+ * identities, styles, numbering, images, table geometry, table looks,
+ * character styles, tab stops and the typed field catalog must match exactly,
+ * with no post-accept repair.
  */
 export function authorRichWordStoryPart(parts: OoxmlZipPart[], story: WordStory,
   ctx: WordStoryRichContext): AuthoredRichWordStoryPart {
@@ -610,6 +714,11 @@ export function authorRichWordStoryPart(parts: OoxmlZipPart[], story: WordStory,
   const blockIds = richStoryModelBlockIds(model)
   const proof = proveRichWordStoryPart(part.data, story.kind, blockIds, relationshipsXml)
   verifyRichStoryModelCorrespondence(model, proof, rendered.images)
+  verifyRichStoryCharacterStyles(proof, ctx)
+  if (proof.tableLooks.some(look => JSON.stringify(look) !== JSON.stringify(WORD_STORY_AUTHORED_TABLE_LOOK))) {
+    throw new Error('Word story table look does not match the authored table look')
+  }
+  assertRichStoryReimportEquality(model, importRichWordStoryPart(part.data, relationshipsXml, ctx))
   return {
     relationshipId: assigned.relationshipId, partName: assigned.partName, relationshipsPart,
     checksum: proof.checksum, reference: assigned.reference, bytes: rendered.bytes, proof
@@ -617,11 +726,34 @@ export function authorRichWordStoryPart(parts: OoxmlZipPart[], story: WordStory,
 }
 
 /**
+ * Tab characters a modeled paragraph declares. Field caches never carry tabs
+ * (import and render both refuse them), so only text nodes contribute.
+ */
+function modelTabCharacters(paragraph: Record<string, unknown>): number {
+  let total = 0
+  const walk = (nodes: unknown): void => {
+    if (!Array.isArray(nodes)) return
+    for (const node of nodes) {
+      if (!node || typeof node !== 'object') continue
+      const value = node as { type?: string; text?: unknown; attrs?: { cached?: unknown }; content?: unknown }
+      if (value.type === 'text' && typeof value.text === 'string') total += (value.text.match(/\t/g) || []).length
+      if (value.type === 'wordField' && typeof value.attrs?.cached === 'string') {
+        total += (value.attrs.cached.match(/\t/g) || []).length
+      }
+      walk(value.content)
+    }
+  }
+  walk(paragraph.content)
+  return total
+}
+
+/**
  * Exact full-model candidate correspondence, shared by new-story authoring
  * and captured-story editing: the proof of the serialized bytes must match
  * the candidate model's typed fields (instruction, cache, anchors), style
- * ids, list bindings, table geometry and image references in document order.
- * Any drift fails before the bytes are accepted — no post-accept repair.
+ * ids, list bindings, table geometry, tab stops, tab characters and image
+ * references in document order. Any drift fails before the bytes are
+ * accepted — no post-accept repair.
  */
 export function verifyRichStoryModelCorrespondence(model: Record<string, unknown>, proof: WordStoryRichProof,
   images: WordStoryImageBinding[]): void {
@@ -640,10 +772,12 @@ export function verifyRichStoryModelCorrespondence(model: Record<string, unknown
   const expectedStyles: string[] = []
   const expectedNumbering: WordStoryListBinding[] = []
   const expectedTables: Array<{ rows: number; columns: number }> = []
+  const expectedTabCharacters: number[] = []
   const collectBindings = (paragraph: Record<string, unknown>): void => {
     const attrs = (paragraph.attrs || {}) as Record<string, unknown>
     if (attrs.styleId != null) expectedStyles.push(attrs.styleId as string)
     if (attrs.wordNumbering != null) expectedNumbering.push(attrs.wordNumbering as WordStoryListBinding)
+    expectedTabCharacters.push(modelTabCharacters(paragraph))
   }
   for (const block of (model.content || []) as Array<Record<string, unknown>>) {
     if (block.type === 'paragraph') collectBindings(block)
@@ -664,9 +798,92 @@ export function verifyRichStoryModelCorrespondence(model: Record<string, unknown
   if (JSON.stringify(proof.tables) !== JSON.stringify(expectedTables)) {
     throw new Error('Word story table serialization does not match the authored model')
   }
+  if (JSON.stringify(proof.tabCharacters) !== JSON.stringify(expectedTabCharacters)) {
+    throw new Error('Word story tab characters do not match the authored model')
+  }
   if (JSON.stringify(proof.images) !==
     JSON.stringify(images.map(image => ({ relationshipId: image.relationshipId, target: image.target })))) {
     throw new Error('Word story image serialization does not match the authored model')
+  }
+}
+
+/** Every character style the rendered part references must resolve as a character style. */
+export function verifyRichStoryCharacterStyles(proof: WordStoryRichProof, ctx: WordStoryRichContext): void {
+  for (const styleId of proof.characterStyles) resolveStoryStyle(ctx, styleId, 'character')
+}
+
+/**
+ * Semantic model projection for round-trip comparison: block identities are
+ * dropped, run marks are compared unordered, tab stops are canonicalized to
+ * order-insensitive tuples, empty attribute objects are removed and object
+ * keys are sorted. Shared by new-story authoring and captured-story editing so
+ * a rendered part must re-read as the exact candidate model — character
+ * styles, tab stops and paragraph formatting included — before any byte is
+ * accepted.
+ */
+export function richStoryModelProjection(model: unknown): unknown {
+  const stripped = JSON.parse(JSON.stringify(model, (key, value) => {
+    if (key === 'blockId') return undefined
+    if (key === 'marks' && Array.isArray(value)) {
+      return [...value].sort((a, b) => String(a.type).localeCompare(String(b.type)))
+    }
+    if (key === 'tabs' && Array.isArray(value)) {
+      return [...value].map(tab => tab && typeof tab === 'object'
+        ? [Number((tab as Record<string, unknown>).position), String((tab as Record<string, unknown>).alignment),
+          String((tab as Record<string, unknown>).leader ?? '')]
+        : tab)
+    }
+    return value
+  }))
+  const clean = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) return node.forEach(clean)
+    const record = node as Record<string, unknown>
+    if (record.type === 'paragraph' && record.attrs && typeof record.attrs === 'object') {
+      const attrs = record.attrs as Record<string, unknown>
+      for (const key of NULL_RICH_PARAGRAPH_DEFAULTS) {
+        if (attrs[key] === null) delete attrs[key]
+      }
+    }
+    if (record.type === 'wordField' && record.attrs && typeof record.attrs === 'object') {
+      const attrs = record.attrs as Record<string, unknown>
+      for (const [key, entry] of Object.entries(attrs)) {
+        if (entry === null || (key === 'form' && entry === 'complex')) delete attrs[key]
+      }
+    }
+    if (record.attrs && typeof record.attrs === 'object' && !Object.keys(record.attrs as object).length) {
+      delete record.attrs
+    }
+    Object.values(record).forEach(clean)
+  }
+  const canonical = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(canonical)
+    if (value && typeof value === 'object') {
+      const record = value as Record<string, unknown>
+      return Object.fromEntries(Object.keys(record).sort().map(key => [key, canonical(record[key])]))
+    }
+    return value
+  }
+  clean(stripped)
+  return canonical(stripped)
+}
+
+/**
+ * The rendered part must re-read as the candidate model. A model with no
+ * blocks is the documented blank default (the renderer emits one empty
+ * paragraph), so that single shape is treated as equivalent.
+ */
+export function assertRichStoryReimportEquality(model: Record<string, unknown>, reimported: Record<string, unknown>): void {
+  const normalize = (projection: unknown): unknown => {
+    const record = projection as { content?: unknown }
+    if (record && Array.isArray(record.content) && !record.content.length) {
+      return { ...record, content: [{ type: 'paragraph' }] }
+    }
+    return projection
+  }
+  if (JSON.stringify(normalize(richStoryModelProjection(model))) !==
+    JSON.stringify(normalize(richStoryModelProjection(reimported)))) {
+    throw new Error('Word story reimport does not match the candidate model')
   }
 }
 
@@ -677,29 +894,72 @@ const BOOLEAN_OFF = new Set(['0', 'false', 'off'])
 /** Strict inverse of `wordStoryFieldInstruction`; anything else refuses. */
 function parseStoryFieldInstruction(instruction: string): WordStoryFieldParams {
   const trimmed = instruction.trim()
-  if (trimmed === 'PAGE') return { kind: 'page' }
-  if (trimmed === 'NUMPAGES') return { kind: 'numPages' }
-  let match = trimmed.match(/^REF ([^\\\s]{1,120})( \\h)?$/)
-  if (match) return { kind: 'ref', bookmark: match[1], ...(match[2] ? { hyperlink: true } : {}) }
-  match = trimmed.match(/^TOC(?: \\o "(\d{1,2})-(\d{1,2})")?( \\h)? \\z \\u$/)
+  let match = trimmed.match(/^(PAGE|NUMPAGES)(?: \\\* (\S+))?$/)
   if (match) {
-    return {
+    const params: WordStoryFieldParams = { kind: match[1] === 'PAGE' ? 'page' : 'numPages' }
+    if (match[2] !== undefined) {
+      if (!isWordStoryFieldNumberFormat(match[2])) throw new Error('Unsupported Word story field number format')
+      params.numberFormat = match[2]
+    }
+    return params
+  }
+  match = trimmed.match(/^REF ([^\\\s]{1,120})( \\h)?(?: \\\* ([A-Za-z]+))?$/)
+  if (match) {
+    const params: WordStoryFieldParams = { kind: 'ref', bookmark: match[1], ...(match[2] ? { hyperlink: true } : {}) }
+    if (match[3] !== undefined) {
+      if (isWordStoryFieldCaseFormat(match[3])) params.caseFormat = match[3]
+      else if (isWordStoryFieldNumberFormat(match[3])) params.numberFormat = match[3]
+      else throw new Error('Unsupported Word story field display format')
+    }
+    return params
+  }
+  match = trimmed.match(/^TOC(?: \\o "([1-9])-([1-9])")?( \\h)?( \\n(?: ([1-9])-([1-9]))?)?( \\p "([^"\\]{1,8})")?( \\t "([^"]{1,2048})")?( \\b ([A-Za-z_][A-Za-z0-9_]{0,39}))?( \\w)?( \\x)? \\z \\u$/)
+  if (match) {
+    const params: WordStoryFieldParams = {
       kind: 'toc',
       ...(match[1] ? { levels: { from: Number(match[1]), to: Number(match[2]) } } : {}),
-      ...(match[3] ? { hyperlink: true } : {})
+      ...(match[3] ? { hyperlink: true } : {}),
+      ...(match[4] ? (match[5] ? { omitLevels: { from: Number(match[5]), to: Number(match[6]) } } : { pageNumbers: false }) : {}),
+      ...(match[8] !== undefined ? { separator: match[8] } : {})
     }
+    if (match[10] !== undefined) {
+      const pieces = match[10].split(',')
+      if (pieces.length % 2) throw new Error('Unsupported Word story field instruction')
+      const styleMappings = []
+      for (let i = 0; i < pieces.length; i += 2) styleMappings.push({ style: pieces[i], level: Number(pieces[i + 1]) })
+      if (!isWordStoryTocStyleMappings(styleMappings)) throw new Error('Unsupported Word story field instruction')
+      params.styleMappings = styleMappings
+    }
+    if (match[12] !== undefined) params.scopeBookmark = match[12]
+    if (match[13]) params.preserveTabs = true
+    if (match[14]) params.preserveLineBreaks = true
+    if (!isWordStoryFieldParams(params)) throw new Error('Unsupported Word story field instruction')
+    return params
   }
   throw new Error('Unsupported Word story field instruction')
 }
 
-function importRunMarks(run: XmlNode): RunMark[] {
+/**
+ * Import a run's marks. `characterStyle` (when supplied) resolves each
+ * `w:rStyle` reference against the trusted package catalog, so a reimported
+ * character style is either package-owned or the import refuses — never a
+ * dangling reference the renderer would later fail on.
+ */
+function importRunMarks(run: XmlNode, characterStyle?: (styleId: string) => void): RunMark[] {
   const marks: RunMark[] = []
+  let characterStyleId: string | undefined
   const properties = children(run).find(child => name(child) === 'w:rPr')
   if (properties) {
     for (const child of children(properties)) {
       const tag = name(child)
       if (child.type === 'text' && !(child as { data: string }).data.trim()) continue
-      if (tag === 'w:b' || tag === 'w:i' || tag === 'w:strike') {
+      if (tag === 'w:rStyle') {
+        const value = attribute(child, 'val')
+        if (characterStyleId !== undefined) throw new Error('Duplicate Word story character style reference')
+        if (!value || !isWordStoryStyleId(value)) throw new Error('Invalid Word story character style reference')
+        if (characterStyle) characterStyle(value)
+        characterStyleId = value
+      } else if (tag === 'w:b' || tag === 'w:i' || tag === 'w:strike') {
         if (!BOOLEAN_OFF.has(attribute(child, 'val') || '')) {
           marks.push({ type: tag === 'w:b' ? 'bold' : tag === 'w:i' ? 'italic' : 'strike' })
         }
@@ -713,6 +973,11 @@ function importRunMarks(run: XmlNode): RunMark[] {
       }
     }
     marks.push(...importRunStyle(run), ...importRunHighlight(run), ...importRunLanguage(run))
+  }
+  if (characterStyleId !== undefined) {
+    const styled = marks.find(mark => mark.type === 'textStyle')
+    if (styled) styled.attrs = { ...(styled.attrs ?? {}), characterStyleId }
+    else marks.push({ type: 'textStyle', attrs: { characterStyleId } })
   }
   return marks
 }
@@ -753,6 +1018,19 @@ function importImageNode(run: XmlNode, relationships: Map<string, { type: string
   return { type: WORD_STORY_IMAGE_NODE, attrs: spec }
 }
 
+/** Modeled run text: `w:t` content in order, with `w:tab` as a tab character. */
+function richRunText(run: XmlNode): string {
+  return children(run).filter(child => name(child) === 'w:t' || name(child) === 'w:tab')
+    .map(child => name(child) === 'w:tab' ? '\t' : text(child)).join('')
+}
+
+/** Field-cache run text: `w:t`, `w:tab` (`\t`) and `w:br`/`w:cr` (`\n`) in document order. */
+function fieldCacheRunText(run: XmlNode): string {
+  return children(run).filter(child => ['w:t', 'w:tab', 'w:br', 'w:cr'].includes(name(child)))
+    .map(child => name(child) === 'w:tab' ? '\t' : (name(child) === 'w:br' || name(child) === 'w:cr') ? '\n' : text(child))
+    .join('')
+}
+
 function importRichInline(paragraph: XmlNode, relationships: Map<string, { type: string; target: string }>,
   ctx: WordStoryRichContext, allowFields: boolean): Array<Record<string, unknown>> {
   const content: Array<Record<string, unknown>> = []
@@ -769,8 +1047,7 @@ function importRichInline(paragraph: XmlNode, relationships: Map<string, { type:
       if (!allowFields || field) throw new Error('Unsupported Word story field position')
       const instruction = 'attribs' in node ? node.attribs['w:instr'] : undefined
       if (!instruction) throw new Error('Invalid Word story simple field')
-      const cached = children(node).filter(child => name(child) === 'w:r')
-        .map(run => children(run).filter(child => name(child) === 'w:t').map(child => text(child)).join('')).join('')
+      const cached = children(node).filter(child => name(child) === 'w:r').map(fieldCacheRunText).join('')
       content.push({ type: 'wordField', attrs: { ...parseStoryFieldInstruction(instruction), cached, form: 'simple' as const } })
       continue
     }
@@ -809,16 +1086,16 @@ function importRichInline(paragraph: XmlNode, relationships: Map<string, { type:
       content.push(importImageNode(node, relationships, ctx))
       continue
     }
+    if (field) {
+      field.cached += fieldCacheRunText(node)
+      continue
+    }
     if (breakNode) {
       content.push({ type: 'hardBreak' })
       continue
     }
-    const value = children(node).filter(child => name(child) === 'w:t').map(child => text(child)).join('')
-    if (field) {
-      field.cached += value
-      continue
-    }
-    const marks = importRunMarks(node)
+    const value = richRunText(node)
+    const marks = importRunMarks(node, styleId => resolveStoryStyle(ctx, styleId, 'character'))
     content.push(marks.length ? { type: 'text', text: value, marks } : { type: 'text', text: value })
   }
   if (field) throw new Error('Unclosed Word story field')
@@ -862,6 +1139,11 @@ function importRichParagraphNode(paragraph: XmlNode, blockId: string,
     }
     const format = importParagraphFormat(properties)
     if (format) attrs.wordParagraphFormat = format
+    // Tab stops that the modeled paragraph format cannot carry must refuse
+    // rather than being dropped (the preview/print path renders them).
+    if (children(properties).some(node => name(node) === 'w:tabs') && !format?.tabs) {
+      throw new Error('Unsupported Word story tab stops')
+    }
   }
   const content = importRichInline(paragraph, relationships, ctx, allowFields)
   return content.length ? { type: 'paragraph', attrs, content } : { type: 'paragraph', attrs }

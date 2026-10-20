@@ -1,6 +1,6 @@
 /**
- * Palette color transforms (modeled subset: tint/shade/lumMod/lumOff/alpha):
- * source-derived read projection, HSL luminance resolution semantics, bounded
+ * Palette color transforms: source-derived read projection, HSL luminance
+ * and saturation resolution semantics, bounded
  * authoring with byte-exact base-color preservation, and explicit refusal of
  * unmodeled captured transforms (preserved-only, never deleted).
  */
@@ -22,7 +22,7 @@ const A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 
 /**
  * Schema-complete theme where accent1 is a bare srgbClr, accent2 carries the
- * modeled `tint`+`alpha` transforms, and accent3 carries `satMod`, which is
+ * modeled `tint`+`alpha` transforms, and accent3 carries `hueMod`, which is
  * deliberately OUTSIDE the modeled subset (preserved-only).
  */
 const themeXml = `<a:theme xmlns:a="${A}"><a:themeElements><a:clrScheme name="Office">` +
@@ -30,7 +30,7 @@ const themeXml = `<a:theme xmlns:a="${A}"><a:themeElements><a:clrScheme name="Of
   `<a:dk2><a:srgbClr val="1F497D"/></a:dk2><a:lt2><a:srgbClr val="EEECE1"/></a:lt2>` +
   `<a:accent1><a:srgbClr val="808080"/></a:accent1>` +
   `<a:accent2><a:srgbClr val="4F81BD"><a:tint val="50000"/><a:alpha val="75000"/></a:srgbClr></a:accent2>` +
-  `<a:accent3><a:srgbClr val="9BBB59"><a:satMod val="300000"/></a:srgbClr></a:accent3>` +
+  `<a:accent3><a:srgbClr val="9BBB59"><a:hueMod val="300000"/></a:srgbClr></a:accent3>` +
   `<a:accent4><a:srgbClr val="123456"/></a:accent4>` +
   `<a:accent5><a:srgbClr val="ABCDEF"/></a:accent5><a:accent6><a:srgbClr val="FEDCBA"/></a:accent6>` +
   `<a:hlink><a:srgbClr val="0000FF"/></a:hlink><a:folHlink><a:srgbClr val="800080"/></a:folHlink></a:clrScheme>` +
@@ -71,13 +71,98 @@ const themeOf = (parts: OoxmlZipPart[]): string => parts.find(part => part.name 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 
 describe('theme color transforms: read projection and resolution', () => {
+  it('resolves negative offsets with per-step clamping and ordered saturation', () => {
+    expect(applyThemeColorTransforms('FF0000', [{ kind: 'satOff', value: -50000 }])).toBe('BF4040')
+    expect(applyThemeColorTransforms('FF0000', [{ kind: 'lumOff', value: -25000 }])).toBe('800000')
+    expect(applyThemeColorTransforms('FF0000', [{ kind: 'satOff', value: -100000 }])).toBe('808080')
+    expect(applyThemeColorTransforms('FF0000', [{ kind: 'lumOff', value: -100000 }])).toBe('000000')
+    expect(applyThemeColorTransforms('FF0000', [
+      { kind: 'satOff', value: -100000 }, { kind: 'sat', value: 50000 }
+    ])).toBe('BF4040')
+    expect(applyThemeColorTransforms('FF0000', [
+      { kind: 'sat', value: 50000 }, { kind: 'satOff', value: -100000 }
+    ])).toBe('808080')
+  })
+
+  it.each(['lumOff', 'satOff'] as const)('reads and replaces signed %s through reviewed publication', kind => {
+    const parts = packageParts()
+    parts.find(part => part.name === 'word/theme/theme1.xml')!.data = Buffer.from(
+      themeXml.replace('<a:tint val="50000"/>', `<a:${kind} val="-25000"/>`))
+    const original = parts.map(part => Buffer.from(part.data))
+    expect(readTheme(parts)!.colorTransforms!.accent2[0]).toEqual({ kind, value: -25000 })
+    const prepared = prepareStyleAuthoringMutation(parts, {
+      modelHash: 'sha256:' + 'c'.repeat(64), styles: importStyleCatalog(parts),
+      themeChecksum: sha256(themeOf(parts))
+    }, [{ op: 'setThemeColorTransforms', slot: 'accent2', transforms: [{ kind, value: -50000 }] }])
+    const reopened = roundTrip(prepared.candidateParts)
+    expect(readTheme(reopened)).toEqual(prepared.target.theme)
+    expect(themeOf(reopened)).toContain(`<a:srgbClr val="4F81BD"><a:${kind} val="-50000"/></a:srgbClr>`)
+    reopened.forEach(part => {
+      if (part.name !== 'word/theme/theme1.xml') {
+        expect(part.data).toEqual(parts.find(source => source.name === part.name)!.data)
+      }
+    })
+    parts.forEach((part, index) => expect(part.data).toEqual(original[index]))
+  })
+
+  it('resolves bounded saturation transforms in order and clamps each step', () => {
+    expect(applyThemeColorTransforms('FF0000', [{ kind: 'satMod', value: 0 }])).toBe('808080')
+    expect(applyThemeColorTransforms('FF0000', [{ kind: 'sat', value: 50000 }])).toBe('BF4040')
+    expect(applyThemeColorTransforms('BF4040', [{ kind: 'satOff', value: 100000 }])).toBe('FF0000')
+    expect(applyThemeColorTransforms('FF0000', [
+      { kind: 'satOff', value: 100000 }, { kind: 'satMod', value: 50000 }
+    ])).toBe('BF4040')
+    expect(applyThemeColorTransforms('FF0000', [
+      { kind: 'satMod', value: 50000 }, { kind: 'satOff', value: 100000 }
+    ])).toBe('FF0000')
+  })
+
+  it('preserves and refuses foreign, extended and out-of-domain saturation transforms', () => {
+    for (const fragment of [
+      '<x:satMod xmlns:x="urn:foreign" val="50000"/>',
+      '<a:satMod val="50000" xmlns:x="urn:extension" x:keep="yes"/>',
+      '<a:satMod val="50000"><!--keep--></a:satMod>',
+      '<a:satOff val="-100001"/>',
+      '<a:lumOff val="-100001"/>',
+      '<a:sat val="-1"/>',
+      '<a:satOff val="-0.5"/>',
+      '<a:satMod val="300000"/>'
+    ]) {
+      const parts = packageParts()
+      parts.find(part => part.name === 'word/theme/theme1.xml')!.data = Buffer.from(
+        themeXml.replace('<a:tint val="50000"/>', fragment))
+      const before = parts.map(part => Buffer.from(part.data))
+      expect(readTheme(parts)!.colors.accent2).toBeUndefined()
+      expect(() => setThemeColorTransforms(parts, 'accent2', [])).toThrow()
+      parts.forEach((part, index) => expect(part.data).toEqual(before[index]))
+    }
+  })
+
+  it('publishes saturation through reviewed authoring and reopens exact derived assets', () => {
+    const parts = packageParts()
+    const prepared = prepareStyleAuthoringMutation(parts, {
+      modelHash: 'sha256:' + 'c'.repeat(64), styles: importStyleCatalog(parts),
+      themeChecksum: sha256(themeOf(parts))
+    }, [{ op: 'setThemeColorTransforms', slot: 'accent2', transforms: [
+      { kind: 'sat', value: 50000 }, { kind: 'satMod', value: 50000 }, { kind: 'satOff', value: 10000 }
+    ] }])
+    const reopened = roundTrip(prepared.candidateParts)
+    expect(readTheme(reopened)).toEqual(prepared.target.theme)
+    expect(readTheme(parts)!.colorTransforms!.accent2[0].kind).toBe('tint')
+    for (const part of reopened) {
+      if (part.name !== 'word/theme/theme1.xml') {
+        expect(part.data).toEqual(parts.find(source => source.name === part.name)!.data)
+      }
+    }
+  })
+
   it('projects modeled transforms and keeps unmodeled slots honestly unresolved', () => {
     const theme = readTheme(roundTrip(packageParts()))!
     expect(theme.colors.accent1).toBe('808080')
     // Base hex stays the raw captured value; transforms are separate ordered data.
     expect(theme.colors.accent2).toBe('4F81BD')
     expect(theme.colorTransforms).toEqual({ accent2: [{ kind: 'tint', value: 50000 }, { kind: 'alpha', value: 75000 }] })
-    // satMod is outside the modeled subset: the slot is omitted from `colors`
+    // hueMod is outside the modeled subset: the slot is omitted from `colors`
     // (resolution refuses) instead of being flattened to its base color.
     expect(theme.colors.accent3).toBeUndefined()
     expect(theme.colorTransforms!.accent3).toBeUndefined()
@@ -101,7 +186,7 @@ describe('theme color transforms: read projection and resolution', () => {
     // True zero is a real value: shade 0% → black, tint 0% → white.
     expect(applyThemeColorTransforms('4F81BD', [{ kind: 'shade', value: 0 }])).toBe('000000')
     expect(applyThemeColorTransforms('4F81BD', [{ kind: 'tint', value: 0 }])).toBe('FFFFFF')
-    expect(() => applyThemeColorTransforms('808080', [{ kind: 'satMod' as never, value: 1 }]))
+    expect(() => applyThemeColorTransforms('808080', [{ kind: 'hueMod' as never, value: 1 }]))
       .toThrow(/Unsupported Word theme color transform/)
   })
 
@@ -137,8 +222,8 @@ describe('theme color transforms: bounded authoring', () => {
     const before = themeOf(parts)
     setThemeColorTransforms(parts, 'accent4', [])
     expect(themeOf(parts)).toBe(before)
-    // The unmodeled satMod slot is never touched and the region still validates.
-    expect(themeOf(parts)).toContain('<a:accent3><a:srgbClr val="9BBB59"><a:satMod val="300000"/></a:srgbClr></a:accent3>')
+    // The unmodeled hueMod slot is never touched and the region still validates.
+    expect(themeOf(parts)).toContain('<a:accent3><a:srgbClr val="9BBB59"><a:hueMod val="300000"/></a:srgbClr></a:accent3>')
     expect(validateThemeAuthoringRegion(parts, 'color')).toBeUndefined()
     // Re-read: the projection matches the authored state exactly.
     const theme = readTheme(parts)!
@@ -151,11 +236,11 @@ describe('theme color transforms: bounded authoring', () => {
 
   it('refuses preserved-only or malformed captured content instead of deleting it', () => {
     const parts = roundTrip(packageParts())
-    // The satMod slot is preserved-only: any transform edit refuses explicitly.
+    // The hueMod slot is preserved-only: any transform edit refuses explicitly.
     expect(() => setThemeColorTransforms(parts, 'accent3', [{ kind: 'tint', value: 50000 }]))
       .toThrow(/preserved-only/)
     expect(() => setThemeColorTransforms(parts, 'accent3', [])).toThrow(/preserved-only/)
-    expect(themeOf(parts)).toContain('<a:satMod val="300000"/>')
+    expect(themeOf(parts)).toContain('<a:hueMod val="300000"/>')
     // Full base-color replacement keeps refusing transformed slots (existing guard).
     expect(() => setThemeColorSlot(parts, 'accent2', 'FF0000')).toThrow(/transforms cannot be replaced/)
     // Other color choice kinds are unmodeled for transform authoring.
@@ -203,8 +288,8 @@ describe('theme color transforms: bounded authoring', () => {
     const candidateXml = prepared.candidateParts.find(part => part.name === 'word/theme/theme1.xml')!.data.toString('utf8')
     expect(candidateXml).toContain('<a:srgbClr val="808080"><a:lumMod val="60000"/></a:srgbClr>')
     expect(candidateXml).toContain('<a:accent2><a:srgbClr val="4F81BD"/></a:accent2>')
-    // The preserved-only satMod slot survives the compiled candidate untouched.
-    expect(candidateXml).toContain('<a:satMod val="300000"/>')
+    // The preserved-only hueMod slot survives the compiled candidate untouched.
+    expect(candidateXml).toContain('<a:hueMod val="300000"/>')
     expect(prepared.candidateParts.find(part => part.name === 'word/styles.xml')!.data.equals(sourceBytes.get('word/styles.xml')!)).toBe(true)
     // Planning a transform edit against a preserved-only slot refuses at apply.
     expect(() => planStyleAuthoringEdit(parts, [

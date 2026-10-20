@@ -147,6 +147,21 @@ describe('page numbering import', () => {
 })
 
 describe('page numbering rendering', () => {
+  it('imports and reauthors new formats while preserving unrelated section XML', () => {
+    for (const format of ['hex', 'decimalFullWidth', 'decimalEnclosedCircle'] as const) {
+      const xml = finalSection(`${GEOMETRY}<w:pgNumType w:start="1" w:fmt="${format}"/><w:docGrid w:linePitch="360"/>`)
+      const imported = importSections({ body: bodyOf(xml), xml, parts: [] })
+      expect(imported.sections!.sections[0].pageNumbering).toEqual({ start: 1, format })
+      expect(imported.sections!.sections[0].pageNumberingOpaque).toBeUndefined()
+      const rendered = renderSectionPr({ ...imported.sections!.sections[0], pageNumbering: { start: 2, format } },
+        imported.nodes[0], xml, W)
+      expect(rendered).toContain(`w:fmt="${format}"`)
+      expect(rendered).toContain('w:start="2"')
+      expect(rendered).toContain('<w:docGrid w:linePitch="360"/>')
+      expect(importBody(finalSection(rendered.slice(rendered.indexOf('>') + 1, rendered.lastIndexOf('</'))))
+        .sections[0].pageNumbering).toEqual({ start: 2, format })
+    }
+  })
   it('inserts managed elements at schema rank and preserves unknown native attributes byte-exactly', () => {
     const xml = finalSection(`${GEOMETRY}<w:pgNumType w:start="1" w:chapStyle="2" w:chapSep="0"/><w:cols w:num="1"/>`
       .replace('<w:cols w:num="1"/>', '') + '<w:docGrid w:linePitch="360"/>')

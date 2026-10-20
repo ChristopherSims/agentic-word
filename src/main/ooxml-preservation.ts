@@ -1,28 +1,35 @@
 /**
- * Conservative OOXML (`.docx`) package preservation.
+ * OOXML (`.docx`) package analysis and the legacy HTML round-trip merge.
  *
- * The HTML round-trip (`mammoth` import + `docx` export) only covers a subset
- * of WordprocessingML. Naively saving a converted document therefore destroys
- * headers/footers, page layout, styles, numbering definitions, media, custom
- * XML and every other part the editor never rendered.
+ * This module exposes two clearly separated APIs:
  *
- * This module implements the safe alternative: it captures the original
- * package at import time (`analyzeDocxPackage`) and, at save time, splices the
- * freshly exported body content back into the *original* package
- * (`mergeDocxPreservingPackage`). Every part the editor could not have touched
- * is carried over byte-for-byte; only `word/document.xml` body content,
- * relationships, numbering, footnotes and media are merged, each under
- * explicit constraints.
+ * 1. `analyzeDocxPackage` — ACTIVE. Captures the structural analysis of an
+ *    imported package: part inventory with digests, feature detection and the
+ *    refusal rules for constructs that cannot be safely re-authored. Native
+ *    publication code (`document-store`, `prepared-mutation-pipeline`) pins the
+ *    physical source to this digest and uses the detected features (macros,
+ *    warnings) to decide what may be edited. Its blockers are required source
+ *    validation and keep failing closed.
  *
- * It deliberately does NOT claim full fidelity:
- *  - The editable body is the mammoth/docx subset. Original body constructs
+ * 2. `mergeDocxPreservingPackage` — LEGACY, no production caller. This is the
+ *    original "splice a freshly exported body back into the captured package"
+ *    strategy from the HTML round-trip era (legacy `docx`-package HTML export
+ *    paired with the retired `mammoth` HTML import). The native pipeline
+ *    supersedes it: captured DOCX content is edited through the source-bound
+ *    WordprocessingML compiler and is never merged from an HTML export. It is
+ *    retained only for compatibility coverage in tests.
+ *
+ * For the record, the legacy merge's limits were:
+ *  - the editable body was the HTML-subset round-trip. Original body constructs
  *    that subset cannot represent (tracked changes, comment anchors, content
  *    controls, fields, bookmarks, math, text boxes, non-image drawings,
- *    multiple sections, endnote references) make the merge refuse, so the
- *    caller can fall back to the existing "never overwrite" behaviour.
- *  - Page layout (the body-level `w:sectPr`) is preserved verbatim, including
+ *    multiple sections, endnote references) made the merge refuse.
+ *  - Page layout (the body-level `w:sectPr`) was preserved verbatim, including
  *    its header/footer references.
- *  - Footnote *text* round-trips; footnote *formatting* is regenerated.
+ *  - Footnote *text* round-tripped; footnote *formatting* was regenerated.
+ *
+ * Neither API may ever silently replace a captured package with an HTML
+ * conversion.
  */
 
 import { createHash } from 'crypto'
@@ -98,7 +105,11 @@ export interface OoxmlPackageAnalysis {
   partCount: number
   parts: OoxmlPartSummary[]
   features: OoxmlPackageFeatures
-  /** True only when `mergeDocxPreservingPackage` will accept this package. */
+  /**
+   * True only when the legacy `mergeDocxPreservingPackage` would accept this
+   * package. Native publication does not consult this flag; it validates the
+   * source through the source-bound WordprocessingML compiler.
+   */
   mergeable: boolean
   /** Human-readable reasons a merge would be refused. Empty when mergeable. */
   blockers: string[]
@@ -106,6 +117,12 @@ export interface OoxmlPackageAnalysis {
   warnings: string[]
 }
 
+/**
+ * Result of the legacy HTML round-trip merge.
+ *
+ * @deprecated Legacy API. The native pipeline compiles captured DOCX content
+ * directly; nothing in production calls `mergeDocxPreservingPackage`.
+ */
 export interface OoxmlMergeResult {
   bytes: Buffer
   /** Package digest of the merged output. */
@@ -120,6 +137,11 @@ export interface OoxmlMergeResult {
   addedParts: string[]
   warnings: string[]
 }
+
+// ═══ Shared package structure checks (active analyzer + legacy merge) ════════
+// These helpers implement the required source validation: they refuse packages
+// whose body constructs cannot be safely re-authored. The active analyzer keeps
+// them failing closed for native publication.
 
 // ─── Body extraction ────────────────────────────────────────────────────────
 
@@ -262,9 +284,11 @@ function detectFeatures(parts: readonly OoxmlZipPart[], documentXml: string): Oo
 // ─── Public capture API ─────────────────────────────────────────────────────
 
 /**
- * Capture an imported `.docx` package for later preservation. Returns the
- * structural analysis; the caller keeps `bytes` (or a copy) alongside the
- * returned digest so the original parts can be re-merged at save time.
+ * ACTIVE analyzer. Capture the structural analysis of an imported `.docx`
+ * package: part inventory with digests, feature detection and the refusal
+ * rules for constructs that cannot be safely re-authored. Native publication
+ * pins the physical source to `sha256` and keeps `bytes` as the source-bound
+ * baseline for the source-preserving adapters.
  * Throws `OoxmlPreservationError` with code `invalid-package` for input that
  * is not a plausible Word package.
  */
@@ -579,10 +603,10 @@ function assertWellFormedDocument(documentXml: string): void {
   }
 }
 
-// ─── Public merge API ───────────────────────────────────────────────────────
+// ═══ Legacy API: HTML round-trip merge (no production caller) ════════════════
 
 /**
- * Merge a freshly exported document (`exportedBytes`, output of
+ * Merge a freshly exported document (`exportedBytes`, legacy output of
  * `exportDocx`) back into the original package (`originalBytes`, the exact
  * bytes captured at import time). All original parts except the regenerated
  * body and the minimal supporting parts (relationships, content types,
@@ -592,6 +616,11 @@ function assertWellFormedDocument(documentXml: string): void {
  * the original package contains constructs the merge cannot safely preserve,
  * and `merge-failed` when the exported package is inconsistent. Callers must
  * treat both as "do not overwrite the user's file".
+ *
+ * @deprecated Legacy HTML round-trip merge, retained for compatibility
+ * coverage only. Captured DOCX content is published through the native
+ * source-bound compiler, never through this merge. Do not add production
+ * callers.
  */
 export function mergeDocxPreservingPackage(originalBytes: Buffer, exportedBytes: Buffer): OoxmlMergeResult {
   let originalParts: OoxmlZipPart[]

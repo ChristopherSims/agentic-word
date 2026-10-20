@@ -4,6 +4,7 @@ import { attribute, children, escapeXml, name, namespace, parseXml, raw, WORD_NA
 import { resolveEffectiveParagraphProperties } from './style-resolution'
 import type { OoxmlZipPart } from '../ooxml-zip'
 import { formatWordPageNumber } from '../../shared/ooxml-page-number'
+import { WORD_NUMBERING_FORMATS } from '../../shared/ooxml-style-authoring'
 
 /**
  * OOXML numbering (list) adapters: multilevel abstract definitions, numbering
@@ -251,6 +252,9 @@ export function formatNumberingValue(numFmt: string, value: number): string {
     case 'none': return ''
     case 'decimal': return String(value)
     case 'decimalZero': return String(value).padStart(2, '0')
+    case 'hex':
+    case 'decimalFullWidth':
+    case 'decimalEnclosedCircle': return formatWordPageNumber(value, numFmt)
     case 'bullet': return ''
     case 'upperLetter':
     case 'lowerLetter': {
@@ -576,8 +580,7 @@ export interface OoxmlAuthoredLevel {
   indent?: { left: number; hanging?: number }
 }
 
-const AUTHORABLE_FORMATS = new Set(['bullet', 'decimal', 'decimalZero', 'upperLetter', 'lowerLetter', 'upperRoman',
-  'lowerRoman', 'ordinal', 'cardinalText', 'ordinalText', 'none'])
+const AUTHORABLE_FORMATS: ReadonlySet<string> = new Set(WORD_NUMBERING_FORMATS)
 
 const AUTHORABLE_SUFFIXES = new Set(['tab', 'space', 'nothing'])
 const STYLE_REFERENCE = /^[A-Za-z0-9_][A-Za-z0-9_ .-]{0,254}$/

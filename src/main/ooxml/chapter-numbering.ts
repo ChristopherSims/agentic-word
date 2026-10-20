@@ -45,6 +45,8 @@ import {
 import { formatWordChapterComposite, WORD_MEASURED_CHAPTER_MAX } from '../../shared/word-measured-layout'
 import { isWordSections, type WordSection, type WordSections } from '../../shared/ooxml-sections'
 import type { OoxmlZipPart } from '../ooxml-zip'
+import { readSourceBodyParagraphs } from './heading-correspondence'
+import type { WordChapterEvent } from '../../shared/word-numbering-layout'
 
 /** Maximum body blocks scanned for chapter derivation. */
 const MAX_CHAPTER_BLOCKS = 10000
@@ -192,6 +194,35 @@ export function resolveChapterPageCounters(
     if (!byStyle.has(style)) byStyle.set(style, resolveChapterHeadings(parts, sections, style))
     return byStyle.get(style)![index]
   })
+}
+
+/** Source-order events, including nested table paragraphs and intervening list items. */
+export function resolveChapterLayoutEvents(parts: readonly OoxmlZipPart[], sections: WordSections): Array<WordChapterEvent & { block: number; paragraph: number }> {
+  const styles = new Set(sections.sections.flatMap(section => section.pageNumberingChapter ? [section.pageNumberingChapter.style] : []))
+  if (!styles.size) return []
+  const paragraphs = readSourceBodyParagraphs(parts)
+  const catalog = readNumberingCatalog(parts as OoxmlZipPart[])
+  const resolved = computeInheritedNumberingLabels(parts as OoxmlZipPart[], paragraphs.map(paragraph => {
+    const properties = children(paragraph.node).find(node => name(node) === 'w:pPr')
+    const direct = readParagraphNumbering(properties)
+    if (direct === undefined) throw new Error('Word chapter paragraph numbering is unmodeled')
+    return { styleId: paragraph.styleId, direct }
+  }), catalog ? { catalog } : {})
+  const numbered = resolved.filter(item => item.numbering)
+  const values = catalog ? computeNumberingLabels(catalog, numbered.map(item => item.numbering!)) : []
+  let cursor = 0, heading = 0
+  const events: Array<WordChapterEvent & { block: number; paragraph: number }> = []
+  paragraphs.forEach((paragraph, index) => {
+    if ((paragraph.headingStyle ?? paragraph.outlineLevel) !== null && paragraph.label) heading++
+    const value = resolved[index].numbering ? values[cursor++] : undefined
+    if (paragraph.headingStyle === null || !styles.has(paragraph.headingStyle)) return
+    if (!paragraph.label || !value || value.value < 1 || value.value > WORD_MEASURED_CHAPTER_MAX) throw new Error('Word chapter heading counter is unresolved')
+    const label = formatNumberingValue(value.level.isLgl ? 'decimal' : value.level.numFmt, value.value)
+    if (!label) throw new Error('Word chapter heading has no bounded display label')
+    events.push({ anchorId: `lexicon-source-heading-${heading}`, block: paragraph.block, paragraph: paragraph.paragraph,
+      style: paragraph.headingStyle, counter: value.value, label })
+  })
+  return events
 }
 
 /**

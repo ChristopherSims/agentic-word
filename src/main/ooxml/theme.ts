@@ -1,6 +1,7 @@
 import { posix } from 'path'
-import { children, escapeXml, parseXml, type XmlNode } from './xml'
+import { children, escapeXml, namespace, parseXml, type XmlNode } from './xml'
 import type { OoxmlZipPart } from '../ooxml-zip'
+import { isWordThemeColorTransformValue, WORD_THEME_COLOR_TRANSFORMS } from '../../shared/ooxml-style-authoring'
 
 /**
  * OOXML theme (DrawingML) resolution and bounded authoring. Theme reads are
@@ -18,14 +19,15 @@ const PACKAGE_REL_NS = 'http://schemas.openxmlformats.org/package/2006/relations
 /**
  * The exact modeled subset of DrawingML palette-color transforms
  * (`EG_ColorTransform` in `CT_Color`), in application order. `tint`/`shade`/
- * `lumMod`/`lumOff` modulate HSL luminance; `alpha` is recorded metadata and
+ * `lumMod`/`lumOff` modulate HSL luminance; `sat`/`satMod`/`satOff` modify
+ * HSL saturation; `alpha` is recorded metadata and
  * does not change the resolved RGB hex. All other DrawingML transforms are
  * preservation-only: a captured slot carrying one is omitted from `colors`
  * (so resolution refuses honestly) and rejects transform authoring.
  */
-export const MODELED_COLOR_TRANSFORMS = ['tint', 'shade', 'lumMod', 'lumOff', 'alpha'] as const
+export const MODELED_COLOR_TRANSFORMS = WORD_THEME_COLOR_TRANSFORMS
 export type ThemeColorTransformKind = (typeof MODELED_COLOR_TRANSFORMS)[number]
-/** One modeled transform; `value` is ST_Percentage as integer thousandths (0..100000). */
+/** One modeled transform; integer thousandths, signed only for luminance/saturation offsets. */
 export interface ThemeColorTransform {
   kind: ThemeColorTransformKind
   value: number
@@ -62,21 +64,22 @@ export interface OoxmlTheme {
 
 const localName = (node: XmlNode): string => ('name' in node ? node.name.split(':').pop()! : '')
 function drawingNamespace(node: XmlNode): string | undefined {
-  let current: XmlNode | null = node
-  while (current) {
-    if ('attribs' in current) {
-      for (const [key, value] of Object.entries(current.attribs)) {
-        if ((key === 'xmlns' || key.startsWith('xmlns:')) && DRAWING_NAMESPACES.has(value)) return value
-      }
-    }
-    current = current.parent as XmlNode | null
-  }
-  return undefined
+  if (!('name' in node)) return undefined
+  const prefix = node.name.includes(':') ? node.name.split(':')[0] : ''
+  const uri = namespace(node, prefix)
+  return uri && DRAWING_NAMESPACES.has(uri) ? uri : undefined
 }
 const drawingChildren = (node: XmlNode, local: string): XmlNode[] =>
   children(node).filter(child => localName(child) === local && !!drawingNamespace(child))
 const drawingAttribute = (node: XmlNode, local: string): string | undefined =>
-  'attribs' in node ? Object.entries(node.attribs).find(([key]) => key.split(':').pop() === local)?.[1] : undefined
+  'attribs' in node ? node.attribs[local] : undefined
+
+/** Editing a transform must never discard extension attributes or content. */
+function isModeledTransformNode(node: XmlNode): boolean {
+  return !!drawingNamespace(node) && 'attribs' in node &&
+    Object.keys(node.attribs).every(key => key === 'val' || key === 'xmlns' || key.startsWith('xmlns:')) &&
+    children(node).every(child => child.type === 'text' && !child.data.trim())
+}
 
 /** Resolve the theme part through the main document relationships, never by filename convention. */
 export function resolveThemePartName(parts: OoxmlZipPart[]): string | null {
@@ -129,14 +132,16 @@ export function readTheme(parts: OoxmlZipPart[]): OoxmlTheme | null {
     // projected (and applied by resolveThemeColor); anything else leaves the
     // slot unresolved rather than flattening unknown DrawingML content.
     const transformNodes = choice ? children(choice).filter(node => node.type === 'tag') : []
-    if (transformNodes.some(node => !MODELED_COLOR_TRANSFORMS.includes(localName(node) as ThemeColorTransformKind))) continue
+    if (transformNodes.some(node => !isModeledTransformNode(node) ||
+      !MODELED_COLOR_TRANSFORMS.includes(localName(node) as ThemeColorTransformKind))) continue
     const transforms: ThemeColorTransform[] = []
     let malformed = false
     const seenKinds = new Set<string>()
     for (const node of transformNodes) {
       const kind = localName(node) as ThemeColorTransformKind
       const raw = drawingAttribute(node, 'val')
-      if (seenKinds.has(kind) || raw === undefined || !/^\d+$/.test(raw) || Number(raw) > 100000 ||
+      if (seenKinds.has(kind) || raw === undefined || !/^-?\d+$/.test(raw) ||
+        !isWordThemeColorTransformValue(kind, Number(raw)) ||
         children(node).some(child => child.type === 'tag')) {
         malformed = true
         break
@@ -236,7 +241,7 @@ function hslToHex(h: number, s: number, l: number): string {
 
 /**
  * Apply the modeled DrawingML palette transforms (`tint`, `shade`, `lumMod`,
- * `lumOff`, `alpha`) to a base sRGB hex, in the captured application order.
+ * `lumOff`, `alpha`, `sat`, `satMod`, `satOff`) in captured application order.
  * Semantics (ECMA-376 `EG_ColorTransform`): `shade`/`lumMod` scale HSL
  * luminance (`lum' = lum · v`), `tint` lightens towards white
  * (`lum' = lum · v + (1 − v)`), `lumOff` offsets it (`lum' = lum + v`), each
@@ -251,7 +256,7 @@ export function applyThemeColorTransforms(base: string, transforms: ThemeColorTr
     if (!MODELED_COLOR_TRANSFORMS.includes(transform.kind)) {
       throw new Error(`Unsupported Word theme color transform: ${transform.kind}`)
     }
-    if (!Number.isInteger(transform.value) || transform.value < 0 || transform.value > 100000) {
+    if (!isWordThemeColorTransformValue(transform.kind, transform.value)) {
       throw new Error('Invalid Word theme color transform value')
     }
     const v = transform.value / 100000
@@ -260,9 +265,13 @@ export function applyThemeColorTransforms(base: string, transforms: ThemeColorTr
       case 'shade':
       case 'lumMod': l = l * v; break
       case 'lumOff': l = l + v; break
+      case 'sat': s = v; break
+      case 'satMod': s *= v; break
+      case 'satOff': s += v; break
       case 'alpha': break // metadata only; the resolved RGB hex is unchanged
     }
     l = Math.max(0, Math.min(1, l))
+    s = Math.max(0, Math.min(1, s))
   }
   return hslToHex(h, s, l)
 }
@@ -300,11 +309,38 @@ export function resolveThemeColor(theme: OoxmlTheme, colorName: string, tint?: s
  * Resolve an `rFonts` theme attribute (e.g. `majorAscii`, `minorHAnsi`) to a
  * concrete theme typeface. Unknown theme attributes or absent slots refuse.
  */
-export function resolveThemeFont(theme: OoxmlTheme, themeAttribute: string): string | undefined {
+/**
+ * ISO 15924 script tags producers interchange for the same OpenType shaping
+ * coverage: kana runs are tagged `Jpan` by some producers and `Hrkt`
+ * (Katakana_Or_Hiragana) by others. Both resolve to the same supplemental
+ * font; a theme carrying both with different typefaces is ambiguous and
+ * refuses instead of picking one.
+ */
+const SUPPLEMENTAL_SCRIPT_ALIASES: Record<string, readonly string[]> = {
+  Jpan: ['Jpan', 'Hrkt'],
+  Hrkt: ['Hrkt', 'Jpan']
+}
+function resolveSupplementalScriptFont(scheme: OoxmlThemeFontCollection, script: string): string | undefined {
+  const aliases = SUPPLEMENTAL_SCRIPT_ALIASES[script] ?? [script]
+  const found = aliases.filter(alias => scheme.supplemental?.[alias] !== undefined)
+  if (found.length > 1) {
+    throw new Error(`Ambiguous Word theme supplemental font script: ${found.join('/')}`)
+  }
+  return found.length ? scheme.supplemental![found[0]] : undefined
+}
+
+export function resolveThemeFont(theme: OoxmlTheme, themeAttribute: string, script?: string): string | undefined {
   const match = themeAttribute.match(/^(major|minor)(Ascii|HAnsi|EastAsia|Bidi|Cs)$/)
   if (!match) throw new Error(`Unsupported Word theme font attribute: ${themeAttribute}`)
   const scheme = theme.fonts[match[1].toLowerCase() as 'major' | 'minor']
   if (!scheme) return undefined
+  if (script === 'Hani' && Object.keys(scheme.supplemental ?? {}).some(key => ['Hans', 'Hant', 'Jpan', 'Hang'].includes(key))) {
+    throw new Error('Han theme font selection requires a captured East Asian language')
+  }
+  if (script) {
+    const supplemental = resolveSupplementalScriptFont(scheme, script)
+    if (supplemental) return supplemental
+  }
   const kind = match[2]
   if (kind === 'EastAsia') return scheme.ea || scheme.latin
   if (kind === 'Bidi' || kind === 'Cs') return scheme.cs || scheme.latin
@@ -613,7 +649,7 @@ export function setThemeFont(parts: OoxmlZipPart[], scheme: 'major' | 'minor', s
 /**
  * Replace the ordered transform list of a palette slot's color choice with the
  * modeled subset (`tint`/`shade`/`lumMod`/`lumOff`/`alpha`, each at most once,
- * ST_Percentage 0..100000; `[]` clears all transforms). The base color choice
+ * bounded ST_Percentage (signed for lumOff/satOff); `[]` clears all transforms). The base color choice
  * (`srgbClr`/`sysClr`) keeps its own attributes byte-for-byte — including
  * `sysClr`'s `val`/`lastClr` pairing and any unknown attributes. A captured
  * slot whose choice is another DrawingML color kind (`scrgbClr`, `hslClr`,
@@ -632,7 +668,7 @@ export function setThemeColorTransforms(parts: OoxmlZipPart[], slot: ThemeColorS
   for (const transform of transforms) {
     if (!transform || typeof transform !== 'object' ||
       !MODELED_COLOR_TRANSFORMS.includes(transform.kind) || seen.has(transform.kind) ||
-      !Number.isInteger(transform.value) || transform.value < 0 || transform.value > 100000) {
+      !isWordThemeColorTransformValue(transform.kind, transform.value)) {
       throw new Error('Invalid Word theme color transform')
     }
     seen.add(transform.kind)
@@ -656,14 +692,15 @@ export function setThemeColorTransforms(parts: OoxmlZipPart[], slot: ThemeColorS
   const existingKinds = new Set<string>()
   for (const node of existing) {
     const local = localName(node)
-    if (!MODELED_COLOR_TRANSFORMS.includes(local as ThemeColorTransformKind)) {
+    if (!isModeledTransformNode(node) || !MODELED_COLOR_TRANSFORMS.includes(local as ThemeColorTransformKind)) {
       // Unknown captured transforms are never deleted by an edit.
       throw new Error(`Word theme color transform is preserved-only and cannot be edited: ${local}`)
     }
     if (existingKinds.has(local)) throw new Error(`Duplicate Word theme color transform: ${local}`)
     existingKinds.add(local)
     const rawValue = drawingAttribute(node, 'val')
-    if (rawValue === undefined || !/^\d+$/.test(rawValue) || Number(rawValue) > 100000 ||
+    if (rawValue === undefined || !/^-?\d+$/.test(rawValue) ||
+      !isWordThemeColorTransformValue(local as ThemeColorTransformKind, Number(rawValue)) ||
       children(node).some(child => child.type === 'tag')) {
       throw new Error('Malformed Word theme color transform')
     }

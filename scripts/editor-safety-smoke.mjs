@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import { spawnSync, spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import AdmZip from 'adm-zip'
+import { closeTestElectronWithoutSaving } from './test-electron-close.mjs'
 
 const root = mkdtempSync(join(tmpdir(), 'lexicon-editor-safety-'))
 // Read the existing configuration only. Isolating HOME must not synthesize an author.
@@ -1309,11 +1310,17 @@ try {
   } catch { /* process may already be unavailable */ }
   throw error
 } finally {
-  // Stop only this owned disposable process tree, including Windows profile-lock holders.
-  await stopOwnedProcess(app)
-  try { await app?.close() } catch { /* already stopped */ }
+  // Normal teardown closes and explicitly discards fixture edits. The earlier
+  // crash-recovery checkpoint deliberately terminates its owned process instead.
+  let closeFailure
+  try { await closeTestElectronWithoutSaving(app) } catch (error) {
+    closeFailure = error
+    await stopOwnedProcess(app)
+    try { await app?.close() } catch { /* already stopped */ }
+  }
   try { rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch (error) {
     console.error('Owned smoke profile cleanup failed:', error.code, root)
     if (!testFailure) throw error
   }
+  if (closeFailure && !testFailure) throw closeFailure
 }

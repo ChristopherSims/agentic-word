@@ -31,6 +31,7 @@ import { OoxmlPackage } from './package-store'
 import { documentContext } from './section-authoring'
 import { importSections, storyRelationshipIds, storyRelationshipNamespace } from './sections'
 import { enableEvenStories, publishStoryPartBound } from './story-publication'
+import { refreshBodyTabDerivedMetadata } from './body-tabs-source'
 import {
   compileStructuralSectionChange, prepareStructuralSectionChange,
   type StructuralSectionPreparation, type StructuralSectionProvenance
@@ -193,10 +194,22 @@ export function prepareCanonicalStructuralSectionChange(args: CanonicalStructura
     if (!Array.isArray(draft.placements) || !draft.placements.length) {
       throw new Error('Canonical story drafts require at least one section placement')
     }
-    const rich = JSON.stringify(story.model).includes('"wordStoryImage"') ||
-      JSON.stringify(story.model).includes('"wordStoryTable"') ||
-      ((story.model.content ?? []) as Array<{ attrs?: Record<string, unknown> }>).some(node =>
-        node.attrs?.styleId != null || node.attrs?.wordNumbering != null)
+    const carriesRichBinding = (node: unknown): boolean => {
+      if (!node || typeof node !== 'object') return false
+      if (Array.isArray(node)) return node.some(carriesRichBinding)
+      const record = node as Record<string, unknown>
+      if (record.type === 'wordStoryImage' || record.type === 'wordStoryTable') return true
+      const attrs = record.attrs as Record<string, unknown> | undefined
+      if (attrs && (attrs.styleId != null || attrs.wordNumbering != null)) return true
+      const format = attrs?.wordParagraphFormat as { tabs?: unknown[] } | undefined
+      if (Array.isArray(format?.tabs) && format.tabs.length) return true
+      if (Array.isArray(record.marks) && record.marks.some(mark => {
+        const value = mark as { type?: string; attrs?: Record<string, unknown> } | null
+        return value?.type === 'textStyle' && value.attrs?.characterStyleId != null
+      })) return true
+      return Array.isArray(record.content) && record.content.some(carriesRichBinding)
+    }
+    const rich = carriesRichBinding(story.model)
     if (rich) {
       const assigned = authorRichWordStoryPart(candidateParts, story, wordStoryRichContext(candidateParts, context.wordNamespace))
       published.push({ draftId: draft.draftId, relationshipId: assigned.relationshipId, partName: assigned.partName,
@@ -288,9 +301,14 @@ export function prepareCanonicalStructuralSectionChange(args: CanonicalStructura
     attrs: { ...(baseline.attrs as Record<string, unknown> | undefined),
       wordSections: preparation.sections, wordStories: targetStories },
     content: targetContent }
+  // The candidate may have rewritten the bound settings part (explicit
+  // even/odd activation), which re-pins every derived body-tab default. The
+  // accepted model must describe the candidate bytes, never a stale pin; the
+  // refresh is pure because `targetContent` still shares the baseline nodes.
+  const refreshed = refreshBodyTabDerivedMetadata(model, readZipParts(finalBytes).map(part => ({ name: part.name, data: Buffer.from(part.data) })))
 
-  const proof = provePlan(bytes, finalBytes, model, preparation, published, evenActivated)
-  return { model, bytes: finalBytes, preparation, published, proof }
+  const proof = provePlan(bytes, finalBytes, refreshed, preparation, published, evenActivated)
+  return { model: refreshed, bytes: finalBytes, preparation, published, proof }
 }
 
 /** Relationship-resolved `w:evenAndOddHeaders` state of a candidate package. */

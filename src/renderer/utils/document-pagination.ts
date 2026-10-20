@@ -69,9 +69,12 @@ export function paginationFragment(layout: DocumentPagination, index: number): s
   if (!Number.isInteger(index) || index < 0 || index >= layout.pageCount) throw new Error('Invalid preview page')
   return `<div class="lexicon-page-flow" style="height:${layout.height}px;width:${layout.width}px;column-width:${layout.width}px;column-gap:0;column-fill:auto;position:relative;left:-${index * layout.width}px">${layout.content}</div>`
 }
+/** Shared by the rendered print page and offscreen body-tab measurement. */
+export const DOCUMENT_PRINT_TEXT_STYLE =
+  'font-family:Georgia,serif;font-size:12pt;line-height:1.5;color:#000;letter-spacing:normal;word-spacing:normal'
 export const DOCUMENT_PRINT_CSS = `
   p[data-word-numbering]::before{content:attr(data-numbering-label);display:inline-block;margin-right:.5em}
-  body,.lexicon-page-content{font-family:Georgia,serif;font-size:12pt;line-height:1.5;color:#000}
+  body,.lexicon-page-content{${DOCUMENT_PRINT_TEXT_STYLE}}
   h1{font-size:20pt;margin:.5em 0 .3em}h2{font-size:16pt;margin:.4em 0 .2em}h3{font-size:13pt;margin:.3em 0 .2em}
   p{margin:0 0 .5em}table{border-collapse:collapse;width:100%;table-layout:fixed}td,th{border:1px solid #999;padding:4px 8px}
   .lexicon-page-flow>*{max-width:100%;box-sizing:border-box}

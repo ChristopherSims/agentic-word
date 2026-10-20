@@ -26,11 +26,13 @@ export interface MeasuredAnchorPosition {
   yPx: number | null
 }
 
-const ANCHOR_SELECTOR = 'h1,h2,h3,h4,h5,h6,[data-bookmark],a[name],[id]'
+const ANCHOR_SELECTOR = 'h1,h2,h3,h4,h5,h6,[data-word-measured-heading],[data-word-measured-id],[data-bookmark],a[name],[id]'
 const STRIP_SELECTOR = 'footnote-reference,endnote-reference,.footnote-content,.endnote-content,[data-ooxml-note-ref],[data-revision-history],[data-page-break],[data-ooxml-repeat-header]'
 
 /** Anchor identity for a live element (same rules as the fragment parser). */
 export function anchorIdOfElement(element: Element): string | null {
+  const sourceId = element.getAttribute('data-word-measured-id')
+  if (sourceId) return sourceId
   const tag = element.tagName.toLowerCase()
   if (/^h[1-6]$/.test(tag)) return element.getAttribute('data-bookmark') || element.getAttribute('id')
   const bookmark = element.getAttribute('data-bookmark')
@@ -64,7 +66,8 @@ export function measureAnchorPositionsInPrintDocument(
     if (!flow || !content) return
     const contentRect = content.getBoundingClientRect()
     const elements = Array.from(content.querySelectorAll(ANCHOR_SELECTOR))
-      .filter(element => !withinStripped(element))
+      .filter(element => (element.hasAttribute('data-word-measured-note') &&
+        !element.closest('[data-ooxml-repeat-header],.footnote-content,.endnote-content')) || !withinStripped(element))
     if (flow.packed === true) {
       // Per-page measured fragment: anchors here pin THIS page directly.
       for (const element of elements) {

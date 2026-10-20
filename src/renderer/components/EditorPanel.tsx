@@ -3,6 +3,7 @@ import DOMPurify from 'dompurify'
 import { replaceEditorContent } from '../utils/canonical-editor-content'
 import { throwIfIpcError } from '../utils'
 import { useEditor, EditorContent } from '@tiptap/react'
+import type { Node as PMNode } from '@tiptap/pm/model'
 import StarterKit from '@tiptap/starter-kit'
 import Underline from '@tiptap/extension-underline'
 import Placeholder from '@tiptap/extension-placeholder'
@@ -39,16 +40,22 @@ import { useDebounceManager } from '../hooks/useDebounceManager'
 import { useCachedValue } from '../hooks/useCachedValue'
 import { useDocumentStream } from '../hooks/useDocumentStream'
 import { applyAgentOperation } from '../utils/agent-operations'
-import { RevisionHistory, readRevisions } from '../extensions/revision-history'
+import { RevisionHistory, readRevisions, type RevisionRecord } from '../extensions/revision-history'
 import { BlockIdentities, ensureBlockIdentities } from '../../shared/block-identities'
 import { CanonicalSchemaExtensions } from '../../shared/canonical-schema'
-import { WordSourceReferences, WordPreservedBlock, WordNoteBody } from '../../shared/word-fidelity'
+import { WordSourceReferences, WordNoteBody } from '../../shared/word-fidelity'
 import { publishEditorTransaction } from '../utils/transaction-recovery'
 import { selectionProposalHTML } from '../utils/selection-proposal'
 import { hashDocumentContent } from '../../shared/document-hash'
 import { createIncrementalDocSerializer, type IncrementalDocSerializer } from '../utils/editor-html-cache'
 import { createDeltaNodeTracker, type DeltaNodeTracker } from '../utils/incremental-node-tracker'
 import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
+import { EditorPagination, editorPaginationKey } from '../extensions/editor-pagination'
+import { NativeCommentHighlights, nativeCommentHighlightKey, setNativeCommentUi, getNativeCommentHighlightState, selectNativeCommentRange, WordPreservedBlockWithComments } from '../extensions/native-comment-highlights'
+import { NativeCommentRail } from './NativeCommentRail'
+import { NativeCommentBubble } from './NativeCommentBubble'
+import { isWordPageLayout } from '../../shared/word-formatting'
+import { isPlainInlineSuggestion } from '../utils/inline-suggestion-text'
 
 // ─── Timing Constants (ms) ───
 const DEBOUNCE_SELECTION = 150
@@ -58,6 +65,50 @@ const DEBOUNCE_PAGE_BREAK = 1500
 const DEBOUNCE_STATS = 1500
 // How much plain text before the cursor is kept for the agent's context
 const CURSOR_CONTEXT_CHARS = 1500
+
+/**
+ * Clears the ghost inline suggestion when one is actually displayed.
+ *
+ * The ghost plugin already auto-dismisses its suggestion on the doc-changing
+ * transaction that produced the update, and an empty suggestion is equivalent
+ * to an absent one for every reader of `inlineSuggestionKey`. Dispatching the
+ * clear unconditionally therefore added a second, no-op transaction to every
+ * keystroke; `@tiptap/react` re-renders the panel on every transaction, so
+ * typing paid for two panel renders per key instead of one. Guarding keeps the
+ * clear for any state where a suggestion is still displayed.
+ *
+ * Returns true when a clear transaction was dispatched.
+ */
+export function clearInlineSuggestionIfVisible(editor: Editor): boolean {
+  if (!inlineSuggestionKey.getState(editor.state)?.suggestion) return false
+  editor.commands.clearInlineSuggestion()
+  return true
+}
+
+/**
+ * Shared, immutable empty revision list. `readRevisions` allocates a fresh `[]`
+ * for every document that carries no revision history (the common case while
+ * typing), which would hand the store a new identity — and every subscriber a
+ * notification — on every keystroke. Frozen so an accidental in-place mutation
+ * fails loudly instead of corrupting the projection for every later document.
+ */
+const NO_TRACKED_CHANGES: RevisionRecord[] = []
+Object.freeze(NO_TRACKED_CHANGES)
+
+/**
+ * Revision records for `doc`, identity-stable while they are unchanged.
+ *
+ * Records that exist are ProseMirror-owned arrays: an unchanged document keeps
+ * the same `attrs.records` reference, so reference equality is an exact change
+ * signal. The empty case is normalized to a shared constant, so callers can
+ * skip a store write (and the subscriber notification it triggers) whenever the
+ * document still has no revision records. Contents are always exactly what
+ * `readRevisions(doc)` returns.
+ */
+export function readTrackedChanges(doc: PMNode): RevisionRecord[] {
+  const records = readRevisions(doc)
+  return records.length === 0 ? NO_TRACKED_CHANGES : records
+}
 
 // Memo boundary: App subscribes to `documentContent`, so without this the
 // whole editor subtree (MUI toolbar, tab bar, overlays) re-rendered on every
@@ -83,7 +134,8 @@ const EditorPanelImpl: React.FC = () => {
   const documentMarginRight = useAppStore((s) => s.documentMarginRight)
   const wordCount = useAppStore((s) => s.wordCount)
   const charCount = useAppStore((s) => s.charCount)
-  const pageBreakCount = useAppStore((s) => s.pageBreakCount)
+  const [measuredPageCount, setMeasuredPageCount] = useState(1)
+  const [pageLayoutLimitations, setPageLayoutLimitations] = useState<string[]>([])
   const pendingChanges = useAppStore((s) => s.pendingChanges)
   const activePendingChangeId = useAppStore((s) => s.activePendingChangeId)
   const pendingEditorOperations = useAppStore((s) => s.pendingEditorOperations)
@@ -151,6 +203,17 @@ const EditorPanelImpl: React.FC = () => {
     useAppStore.getState().setCursorContext(ed.state.doc.textBetween(start, from, '\n', ' '))
   }
 
+  // Publish the document's revision records only when they actually changed.
+  // `readTrackedChanges` is identity-stable while the records are unchanged
+  // (shared empty constant, or the document's own records array), so the store
+  // write, the full subscriber notification pass and any mounted revision panel
+  // re-render are all skipped on the typing hot path when nothing changed.
+  const publishTrackedChanges = (ed: Editor) => {
+    const records = readTrackedChanges(ed.state.doc)
+    if (records === useAppStore.getState().trackedChanges) return
+    useAppStore.setState({ trackedChanges: records })
+  }
+
   // Throttled update handler — runs at most once per animation frame (~16ms).
   // When holding a key, the OS fires 30-50+ repeat events/sec; this batches
   // them so timer creation/cancellation and pattern matching only runs once per frame.
@@ -214,7 +277,7 @@ const EditorPanelImpl: React.FC = () => {
 
     // Debounce page break count updates (low priority, expensive regex)
     timers.schedule('pageBreak', () => {
-      const pbCount = ((htmlForStats.get() || '').match(/data-page-break/g) || []).length
+      const pbCount = ((htmlForStats.get() || '').match(/data-(?:inline-)?page-break/g) || []).length
       useAppStore.getState().setPageBreakCount(pbCount)
     }, DEBOUNCE_PAGE_BREAK)
 
@@ -237,6 +300,17 @@ const EditorPanelImpl: React.FC = () => {
   // Misspelled word under the last right-click + suggestions from Chromium (via main)
   const [spellContext, setSpellContext] = React.useState<{ word: string; from: number; to: number; suggestions: string[] } | null>(null)
   const spellTargetRef = useRef<{ word: string; from: number; to: number } | null>(null)
+  // Native Word comment UI: active (selected) comment + hover/focus bubble.
+  // Local state only — the catalog itself is read from the editor's doc attrs.
+  const [nativeActiveCommentId, setNativeActiveCommentId] = useState<string | null>(null)
+  const [nativeBubble, setNativeBubble] = useState<{ commentId: string; rect: { top: number; left: number; bottom: number; right: number } | null; pinned: boolean } | null>(null)
+  const nativeBubbleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Stable callback bag so the highlight extension never needs reconfiguration.
+  const nativeCommentCallbacksRef = useRef({
+    onHover: (_id: string | null, _el: HTMLElement | null) => {},
+    onFocus: (_id: string | null, _el: HTMLElement | null) => {},
+    onActivate: (_id: string) => {}
+  })
   const [currentVersion, setCurrentVersion] = useState('')
 
   // Fetch app version for display
@@ -306,10 +380,32 @@ const EditorPanelImpl: React.FC = () => {
       WordRunMark,
       WordFieldNode,
       PageBreak,
+      EditorPagination.configure({
+        onPageCount: setMeasuredPageCount,
+        onLimitations: setPageLayoutLimitations,
+        geometry: doc => {
+          const layout = doc.attrs.wordPageLayout
+          if (isWordPageLayout(layout)) return {
+            width: layout.width / 15, height: layout.height / 15,
+            top: layout.top / 15, bottom: layout.bottom / 15,
+            left: (layout.left + (layout.gutter ?? 0)) / 15, right: layout.right / 15, gap: 24
+          }
+          const state = useAppStore.getState()
+          return { width: 816, height: 1056, top: state.documentMarginTop, bottom: state.documentMarginBottom,
+            left: state.documentMarginLeft, right: state.documentMarginRight, gap: 24 }
+        }
+      }),
       CommentMark,
+      NativeCommentHighlights.configure({
+        onHover: (id, el) => nativeCommentCallbacksRef.current.onHover(id, el),
+        onFocus: (id, el) => nativeCommentCallbacksRef.current.onFocus(id, el),
+        onActivate: (id) => nativeCommentCallbacksRef.current.onActivate(id)
+      }),
       BlockIdentities,
       ...CanonicalSchemaExtensions,
-      WordSourceReferences, WordPreservedBlock,
+      // Same schema name/attrs as the shared WordPreservedBlock; only the
+      // editor node view differs (derived native-comment label highlights).
+      WordSourceReferences, WordPreservedBlockWithComments,
       RevisionHistory.configure({
         enabled: () => !settingContentRef.current && useAppStore.getState().trackChangesOn,
         author: () => useAppStore.getState().collabDisplayName
@@ -345,8 +441,13 @@ const EditorPanelImpl: React.FC = () => {
         const serializer = getDocSerializer(editor)
         const html = serializer.serializeHtml(editor.state.doc, () => editor.getHTML())
         sentContent.update(html)
-        state.setDocumentContent(html, serializer.serializeJson(editor.state.doc, () => editor.getJSON()))
-        publishEditorTransaction(editor, activeTabId)
+        const model = serializer.serializeJson(editor.state.doc, () => editor.getJSON())
+        state.setDocumentContent(html, model)
+        // The recovery journal publishes the same authoritative projection the
+        // store just received, so hand it the snapshot instead of letting it
+        // re-walk the whole document (getHTML + getJSON + a deep clone) on
+        // every keystroke. Ordering, ordinal and payload are unchanged.
+        publishEditorTransaction(editor, activeTabId, { content: html, model })
       }
     },
     onUpdate: ({ editor }) => {
@@ -359,7 +460,7 @@ const EditorPanelImpl: React.FC = () => {
       const html = getDocSerializer(editor).serializeHtml(editor.state.doc, () => editor.getHTML())
       sentContent.update(html)
       htmlForStats.update(html)
-      useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
+      publishTrackedChanges(editor)
 
       // Throttle: skip processing if we already have a pending frame.
       // When holding a key, the OS fires 30-50+ repeat events/sec — each one
@@ -391,6 +492,12 @@ const EditorPanelImpl: React.FC = () => {
       }
     }
   }, [activeTabId, collabRoomCode])
+
+  useEffect(() => {
+    if (editor && !editor.isDestroyed) {
+      editor.view.dispatch(editor.state.tr.setMeta(editorPaginationKey, 'invalidate').setMeta('addToHistory', false))
+    }
+  }, [editor, documentMarginTop, documentMarginBottom, documentMarginLeft, documentMarginRight])
 
   // Sync autocorrect config when settings change
   useEffect(() => {
@@ -453,7 +560,7 @@ const EditorPanelImpl: React.FC = () => {
   }), [])
   useEffect(() => {
     useAppStore.getState().setEditor(editor ?? null)
-    if (editor) useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
+    if (editor) publishTrackedChanges(editor)
     return () => { useAppStore.getState().setEditor(null) }
   }, [editor])
 
@@ -559,8 +666,11 @@ const EditorPanelImpl: React.FC = () => {
     let timer: ReturnType<typeof setTimeout> | null = null
 
     const handleUpdate = () => {
-      // Clear any existing suggestion (batch: clear decoration + store in one pass)
-      editor.commands.clearInlineSuggestion()
+      // Clear any existing suggestion (batch: clear decoration + store in one pass).
+      // Only dispatched when a suggestion is still displayed — see
+      // clearInlineSuggestionIfVisible for why the unconditional dispatch was a
+      // per-keystroke no-op transaction (and a second panel render).
+      clearInlineSuggestionIfVisible(editor)
       // Only update store if there's actually a suggestion visible (avoids unnecessary re-renders)
       const currentState = useAppStore.getState()
       if (currentState.inlineSuggestion || currentState.inlineSuggestionVisible) {
@@ -588,7 +698,7 @@ const EditorPanelImpl: React.FC = () => {
             from,
             textBefore, ctx
           ))
-          if (suggestion && typeof suggestion === 'string' && suggestion.trim()) {
+          if (suggestion && typeof suggestion === 'string' && isPlainInlineSuggestion(suggestion)) {
             // Only show if cursor hasn't moved
             const currentFrom = editor.state.selection.from
             if (currentFrom === from) {
@@ -630,9 +740,10 @@ const EditorPanelImpl: React.FC = () => {
           const serializer = getDocSerializer(editor)
           const html = serializer.serializeHtml(editor.state.doc, () => editor.getHTML())
           sentContent.update(html)
-          useAppStore.getState().syncDocumentProjection(html, serializer.serializeJson(editor.state.doc, () => editor.getJSON()))
-          if (useAppStore.getState().isDirty) publishEditorTransaction(editor, activeTabId)
-          useAppStore.setState({ trackedChanges: readRevisions(editor.state.doc) })
+          const replacedModel = serializer.serializeJson(editor.state.doc, () => editor.getJSON())
+          useAppStore.getState().syncDocumentProjection(html, replacedModel)
+          if (useAppStore.getState().isDirty) publishEditorTransaction(editor, activeTabId, { content: html, model: replacedModel })
+          publishTrackedChanges(editor)
           // Content came from outside the editor (file open, tab switch, template,
           // import) — count words now instead of showing 0 until the first keystroke
           useAppStore.getState().updateDocumentStats(documentContent)
@@ -847,6 +958,86 @@ const EditorPanelImpl: React.FC = () => {
     }
   }, [editor])
 
+  // ─── Native Word comment highlight interaction ───
+  useEffect(() => {
+    setNativeActiveCommentId(null)
+    setNativeBubble(null)
+    if (nativeBubbleTimerRef.current) {
+      clearTimeout(nativeBubbleTimerRef.current)
+      nativeBubbleTimerRef.current = null
+    }
+  }, [activeTabId, currentFilePath, editor])
+
+  useEffect(() => {
+    const dismiss = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('.native-comment-rail, .native-comment-bubble')) return
+      setNativeBubble(null)
+    }
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') setNativeBubble(null) }
+    window.addEventListener('scroll', dismiss, true)
+    window.addEventListener('resize', dismiss)
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.removeEventListener('scroll', dismiss, true)
+      window.removeEventListener('resize', dismiss)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [])
+
+  // Hover/focus signals arrive from the highlight plugin's delegated DOM
+  // handlers (no transactions, no IPC). Only React-local bubble state moves.
+  const handleNativeCommentSelect = useCallback((commentId: string) => {
+    setNativeActiveCommentId(commentId)
+    setNativeBubble(null)
+    // NodeSelection on preserved atoms, TextSelection on editable ranges;
+    // scrolls the real highlighted span into view. See selectNativeCommentRange.
+    const ed = useAppStore.getState().editor
+    if (ed) selectNativeCommentRange(ed, commentId)
+  }, [])
+
+  useEffect(() => {
+    nativeCommentCallbacksRef.current = {
+      onHover: (id, el) => {
+        if (nativeBubbleTimerRef.current) { clearTimeout(nativeBubbleTimerRef.current); nativeBubbleTimerRef.current = null }
+        if (id && el) {
+          const rect = el.getBoundingClientRect()
+          setNativeBubble({ commentId: id, rect: { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right }, pinned: false })
+        } else {
+          // Small grace so the pointer can travel from highlight to bubble.
+          nativeBubbleTimerRef.current = setTimeout(() => {
+            setNativeBubble((current) => (current && !current.pinned ? null : current))
+          }, 160)
+        }
+      },
+      onFocus: (id, el) => {
+        if (nativeBubbleTimerRef.current) { clearTimeout(nativeBubbleTimerRef.current); nativeBubbleTimerRef.current = null }
+        if (id && el) {
+          const rect = el.getBoundingClientRect()
+          setNativeBubble({ commentId: id, rect: { top: rect.top, left: rect.left, bottom: rect.bottom, right: rect.right }, pinned: false })
+        } else {
+          setNativeBubble((current) => (current && !current.pinned ? null : current))
+        }
+      },
+      onActivate: (id) => handleNativeCommentSelect(id)
+    }
+    return () => { if (nativeBubbleTimerRef.current) clearTimeout(nativeBubbleTimerRef.current) }
+  }, [handleNativeCommentSelect])
+
+  // Restyle decorations for the active comment: metadata-only transaction
+  // (cached projection, no document walk, no history entry, no model change).
+  useEffect(() => {
+    if (!editor || editor.isDestroyed) return
+    const state = nativeCommentHighlightKey.getState(editor.state)
+    if ((state?.ui.activeId ?? null) === nativeActiveCommentId) return
+    setNativeCommentUi(editor.view, { activeId: nativeActiveCommentId })
+  }, [editor, nativeActiveCommentId])
+
+  const nativeBubbleComment = (() => {
+    if (!nativeBubble || !editor || editor.isDestroyed) return null
+    const state = getNativeCommentHighlightState(editor.state)
+    return state?.comments.find((comment) => comment.id === nativeBubble.commentId) ?? null
+  })()
+
   // Apply a spellcheck suggestion: replace the flagged word in the document,
   // preserving its capitalization
   const handleApplySuggestion = useCallback((suggestion: string) => {
@@ -1059,7 +1250,7 @@ const EditorPanelImpl: React.FC = () => {
   const setSplitViewRightTab = useAppStore((s) => s.setSplitViewRightTab)
   const focusMode = useAppStore((s) => s.focusMode)
 
-  const pageCount = pageBreakCount + 1
+  const pageCount = measuredPageCount
 
   const docTabs = useAppStore.getState().docTabs
   // Get the right pane tab content
@@ -1078,6 +1269,8 @@ const EditorPanelImpl: React.FC = () => {
         {/* Inline diff overlay (covers editor when active) */}
         {inlineDiffOpen && <InlineDiffOverlay />}
 
+        <div className="editor-body">
+        <div className="editor-scroll">
         {splitViewOpen ? (
           <div className="split-view-container">
             {/* Left editor pane */}
@@ -1123,7 +1316,7 @@ const EditorPanelImpl: React.FC = () => {
           </div>
         ) : (
           <>
-            <div className="editor-document-wrapper" style={{ margin: `${documentMarginTop}px ${documentMarginRight}px ${documentMarginBottom}px ${documentMarginLeft}px` }}>
+            <div className="editor-document-wrapper">
               <EditorContent editor={editor} />
             </div>
             {collabCursors.length > 0 && editor && (
@@ -1132,6 +1325,31 @@ const EditorPanelImpl: React.FC = () => {
           </>
         )}
         <FootnotesSection editor={editor} />
+        </div>
+        <NativeCommentRail
+          editor={editor ?? null}
+          activeId={nativeActiveCommentId}
+          hoveredId={nativeBubble && !nativeBubble.pinned ? nativeBubble.commentId : null}
+          onSelect={handleNativeCommentSelect}
+        />
+        </div>
+        {nativeBubbleComment && nativeBubble && (
+          <div
+            onMouseEnter={() => { if (nativeBubbleTimerRef.current) { clearTimeout(nativeBubbleTimerRef.current); nativeBubbleTimerRef.current = null } }}
+            onMouseLeave={() => setNativeBubble((current) => (current && !current.pinned ? null : current))}
+          >
+            <NativeCommentBubble
+              comment={nativeBubbleComment}
+              anchorRect={nativeBubble.rect}
+              active={nativeBubble.pinned}
+              onOpen={(commentId) => {
+                setNativeBubble({ commentId, rect: nativeBubble.rect, pinned: true })
+                handleNativeCommentSelect(commentId)
+              }}
+              onClose={() => setNativeBubble(null)}
+            />
+          </div>
+        )}
 
         {/* Track changes panel (bottom of editor) */}
         {trackChangesOn && <TrackChangesPanel />}
@@ -1146,9 +1364,10 @@ const EditorPanelImpl: React.FC = () => {
       />
       </div>
       {!focusMode && <div className="editor-footer">
-        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          {isDirty ? <span style={{ color: 'var(--ui-warning)' }}>●</span> : ''}{documentTitle}
-          {currentVersion && <span style={{ color: 'var(--ui-text-muted)', marginLeft: 8, fontSize: 12 }}>v{currentVersion}</span>}
+        <span className="editor-footer-left">
+          {isDirty ? <span style={{ color: 'var(--ui-warning)', flexShrink: 0 }}>●</span> : null}
+          <span className="editor-footer-title" title={documentTitle}>{documentTitle}</span>
+          {currentVersion && <span className="editor-footer-version">v{currentVersion}</span>}
         </span>
         <span className="editor-footer-center">
           {(() => {
@@ -1175,13 +1394,25 @@ const EditorPanelImpl: React.FC = () => {
               </button>
             )
           })()}
-          {wordCount} words · {charCount} chars · {pageCount} page{pageCount !== 1 ? 's' : ''}
+          <span className="editor-footer-counts">
+            {wordCount} words · {charCount} chars · {pageCount} page{pageCount !== 1 ? 's' : ''}
+          </span>
+          {pageLayoutLimitations.length > 0 && (
+            <span
+              role="status"
+              className="editor-footer-limit"
+              title={`Editing layout limits: ${pageLayoutLimitations.join(', ')}. Print Preview uses the source-owned print layout.`}
+            >
+              Editing layout limited; check Print Preview
+            </span>
+          )}
         </span>
-        <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+        <span className="editor-footer-right">
           {saveStatus !== 'idle' && (
             <span
               role="status"
               aria-live="polite"
+              className="editor-footer-status"
               title={saveError ?? undefined}
               style={{
                 color: saveStatus === 'error'
@@ -1216,10 +1447,15 @@ const EditorPanelImpl: React.FC = () => {
             </span>
           )}
           {saveStatus !== 'idle' && (currentFilePath || currentBranch) && (
-            <span style={{ color: 'var(--ui-border-control)' }}>·</span>
+            <span className="editor-footer-sep">·</span>
           )}
-          {currentFilePath && <span>{currentFilePath} · </span>}
-          <span style={{ color: 'var(--accent)' }}>⎇ {currentBranch}</span>
+          {currentFilePath && (
+            <>
+              <span className="editor-footer-path" title={currentFilePath}>{currentFilePath}</span>
+              <span className="editor-footer-sep">·</span>
+            </>
+          )}
+          <span className="editor-footer-branch">⎇ {currentBranch}</span>
         </span>
       </div>}
       </div>

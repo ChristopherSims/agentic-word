@@ -3,9 +3,13 @@ import { describe, expect, it } from 'vitest'
 import { readZipParts, writeZipParts, type OoxmlZipPart } from '../../src/main/ooxml-zip'
 import { importWordFidelity } from '../../src/main/word-fidelity'
 import { importWordStoryFields } from '../../src/main/ooxml/fields'
+import { projectSourceNumberingLayout } from '../../src/main/ooxml/numbering-layout-projection'
 import {
-  deriveBookmarkText, deriveTocLabels, isWordStoryFieldTrustedLayout, prepareWordStoryFieldChange,
-  prepareWordStoryFieldRequest, verifyTocProjection, wordStoryFieldGeometryDigest, wordStoryFieldPartsDigest,
+  applyWordFieldCaseFormat, deriveBookmarkText, deriveTocEntries, deriveTocLabels, isWordStoryFieldTrustedLayout,
+  parseFieldNumberFormat, parseRefDisplaySwitch, parseTocInstruction,
+  parseTocLevels, prepareWordStoryFieldChange,
+  prepareWordStoryFieldRequest, verifyTocPageNumbers, verifyTocProjection, verifyTocStructuredPageNumbers,
+  verifyTocStructuredProjection, wordStoryFieldGeometryDigest, wordStoryFieldPartsDigest,
   type WordStoryFieldBaseline, type WordStoryFieldPreparationInput, type WordStoryFieldTrustedLayout
 } from '../../src/main/ooxml/story-field-preparation'
 import { applyStoryFieldOperation, checkStoryBlockIds } from '../../src/main/ooxml/story-field-edit'
@@ -45,12 +49,16 @@ const REF_FIELD =
   `<w:r><w:instrText xml:space="preserve"> REF Target \\h </w:instrText></w:r>` +
   `<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>Chapter One</w:t></w:r>` +
   `<w:r><w:fldChar w:fldCharType="end"/></w:r>`
+// A tab inside a cached field result mirrors as `<w:tab/>` (see the default-tab
+// cache test below); the fixture caches its labels as bare runs so the story stays
+// a typed model, and the tab-separated projection is exercised at the
+// operation/proof level below.
 const TOC_FIELD =
   `<w:r><w:fldChar w:fldCharType="begin"/></w:r>` +
   `<w:r><w:instrText xml:space="preserve"> TOC \\o "1-2" \\z \\u </w:instrText></w:r>` +
   `<w:r><w:fldChar w:fldCharType="separate"/></w:r>` +
-  `<w:r><w:t>Introduction</w:t></w:r><w:r><w:t xml:space="preserve">\t1</w:t></w:r>` +
-  `<w:r><w:t>Details</w:t></w:r><w:r><w:t xml:space="preserve">\t2</w:t></w:r>` +
+  `<w:r><w:t>Introduction</w:t></w:r><w:r><w:t>1</w:t></w:r>` +
+  `<w:r><w:t>Details</w:t></w:r><w:r><w:t>2</w:t></w:r>` +
   `<w:r><w:fldChar w:fldCharType="end"/></w:r>`
 
 const HEADER = `<w:hdr xmlns:w="${W}"><w:p><w:r><w:t>Page </w:t></w:r>${PAGE_FIELD}</w:p>` +
@@ -74,10 +82,10 @@ const SCOPE = { scope: 'story' as const, kind: 'header' as const, variant: 'defa
 const fingerprint = (bytes: Buffer) =>
   readZipParts(bytes).map(part => `${part.name}:${hex(part.data)}`).join('|')
 
-function harness(header = HEADER, options: { scheme?: 'story' | 'annotation'; document?: string } = {}) {
+function harness(header = HEADER, options: { scheme?: 'story' | 'annotation'; document?: string; parts?: OoxmlZipPart[] } = {}) {
   const scheme = options.scheme ?? 'story'
   const document = options.document ?? DOCUMENT
-  const bytes = writeZipParts(packageParts(header, document))
+  const bytes = writeZipParts(options.parts ?? packageParts(header, document))
   const headerXml = readZipParts(bytes).find(part => part.name === 'word/header1.xml')!.data.toString('utf8')
   const blockCount = children(parseXml(headerXml).children.find(node => node.type === 'tag')!)
     .filter(node => name(node) === 'w:p').length
@@ -208,7 +216,7 @@ describe('author preparation', () => {
     const baselineStories = (importWordFidelity(bytes) as any).attrs.wordStories
     const nextStories = (target.attrs.wordStories as any).stories
     expect(nextStories[0].partName).toBe('word/header1.xml')
-    expect(nextStories[0].model).toBeNull()
+    expect(nextStories[0].model.content[3].content.at(-1).attrs).toMatchObject({ kind: 'numPages', cached: '3' })
     expect(nextStories[0].checksum).toBe('sha256:' + hex(candidateHeader(result)))
     expect(nextStories[0].checksum).not.toBe(baselineStories.stories[0].checksum)
     // The body keeps the accepted stable identities (a fresh import allocates new ones).
@@ -234,15 +242,15 @@ describe('author preparation', () => {
     expect(fingerprint(bytes)).toBe(before)
   })
 
-  it('accepts the request envelope and reports a story model that became source-preserved', () => {
+  it('accepts the request envelope and retains the supported typed story model', () => {
     const plain = harness(PLAIN_HEADER)
     const baselineModel = plain.baselineModel
     expect(plain.baseline.blockIds).toEqual(['story-block-1'])
     expect((baselineModel as any).attrs.wordStories.stories[0].model).not.toBeNull()
     const result = plain.request({ op: 'story-field-author', scope: SCOPE, blockId: 'story-block-1',
       params: { kind: 'page' }, cached: '1', form: 'complex' })
-    expect((result.model as any).attrs.wordStories.stories[0].model).toBeNull()
-    expect(result.plan.storyModelPreserved).toEqual(['word/header1.xml'])
+    expect((result.model as any).attrs.wordStories.stories[0].model.content[0].content.at(-1).attrs).toMatchObject({ kind: 'page', cached: '1' })
+    expect(result.plan.storyModelPreserved).toEqual([])
     expect(result.plan.instruction).toBe(' PAGE ')
     expect(fingerprint(plain.bytes)).toBe(plain.fingerprint)
     // A foreign domain is refused before anything is planned.
@@ -500,5 +508,389 @@ describe('honest manual cache operation', () => {
     expect(authored.manual).toBe(false)
     expect(authored.instruction).toBe(' NUMPAGES ')
     expect(authored.fields.fields).toHaveLength(4)
+  })
+})
+
+describe('TOC switch and field number-format expansion', () => {
+  it('preserves tabs and line breaks only when requested, with independently measured page columns', () => {
+    const document = DOCUMENT.replace('<w:t>Introduction</w:t>', '<w:t>Intro</w:t><w:tab/><w:t>A</w:t><w:br/><w:t>B</w:t>')
+    for (const preserve of [false, true]) {
+      const header = HEADER.replace('TOC \\o "1-2" \\z \\u', `TOC \\o "1-2"${preserve ? ' \\w \\x' : ''} \\z \\u`)
+      const h = harness(header, { document })
+      // Body tab runs remain opaque to the canonical layout adapter. Cache
+      // derivation must not grant them a guessed physical page measurement.
+      expect(() => projectSourceNumberingLayout(readZipParts(h.bytes), h.baselineModel)).toThrow(/not represented/)
+      const cached = `${preserve ? 'Intro\tA\nB' : 'Intro A B'}\t1\nDetails\t2`
+      const operation = { op: 'story-field-cache', scope: SCOPE, id: 'field-3', cached,
+        binding: { revision: 'rev-1', derivation: 'recalculation' } }
+      const measuredLayout = { version: 1 as const, revision: 'rev-1',
+        sourceGeometryDigest: wordStoryFieldGeometryDigest(h.bytes), fields: [], chapters: [],
+        tocPages: [{ heading: 1, page: 1 }, { heading: 2, page: 2 }] }
+      const result = h.prepare(operation, { measuredLayout })
+      expect(result.proof).toMatchObject({ level: 'derived', pageNumbersUnverified: false })
+      expect(result.storyFields[0].fields.fields[2].cached).toBe(cached)
+      expect(readZipParts(result.bytes).find(part => part.name === 'word/document.xml')!.data.toString()).toBe(document)
+      expect(() => h.prepare({ ...operation, cached: cached.replace('Details\t2', 'Details\t9') }, { measuredLayout }))
+        .toThrow(/page number does not match/)
+      expect(fingerprint(h.bytes)).toBe(h.fingerprint)
+    }
+    const lineBreakOnly = harness(HEADER, { document: document.replace('<w:tab/>', '<w:t> </w:t>') })
+    expect(projectSourceNumberingLayout(readZipParts(lineBreakOnly.bytes), lineBreakOnly.baselineModel).headings[0].label)
+      .toBe('Intro A\nB')
+    expect(parseTocInstruction('TOC \\w \\x \\* MERGEFORMAT')).toMatchObject({ preserveTabs: true, preserveLineBreaks: true })
+    for (const instruction of ['TOC \\w \\w', 'TOC \\x "x"', 'TOC \\w extra',
+      'TOC \\* MERGEFORMAT \\* CHARFORMAT', 'TOC \\* Hex']) {
+      expect(() => parseTocInstruction(instruction)).toThrow()
+    }
+  })
+
+  it('refuses semantic wrappers and page breaks rather than flattening selected headings', () => {
+    for (const content of ['<w:r><w:br w:type="page"/><w:t>Introduction</w:t></w:r>',
+      '<w:ins w:id="4"><w:r><w:t>Introduction</w:t></w:r></w:ins>',
+      '<w:r><w:t>Introduction</w:t><w:sym w:font="Symbol" w:char="F061"/></w:r>']) {
+      const parts = [{ name: 'word/document.xml',
+        data: Buffer.from(DOCUMENT.replace('<w:r><w:t>Introduction</w:t></w:r>', content)) }]
+      expect(() => deriveTocEntries(parts, { from: 1, to: 9 })).toThrow(/unmodeled/)
+    }
+  })
+
+  it('keeps bookmark-scoped table entries within the marked paragraphs, not the entire table', () => {
+    const p = (label: string) => `<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>${label}</w:t></w:r></w:p>`
+    const document = `<w:document xmlns:w="${W}"><w:body><w:tbl><w:tr><w:tc>${p('Outside')}` +
+      `<w:bookmarkStart w:id="7" w:name="Scope"/>${p('Inside')}<w:bookmarkEnd w:id="7"/>` +
+      `</w:tc><w:tc>${p('Neighbor')}</w:tc></w:tr></w:tbl></w:body></w:document>`
+    const parts = [{ name: 'word/document.xml', data: Buffer.from(document) }]
+    expect(deriveTocEntries(parts, { from: 1, to: 9, scopeBookmark: 'Scope' }))
+      .toEqual([{ label: 'Inside', level: 1 }])
+    const malformed = document.replace('<w:bookmarkEnd w:id="7"/>', '<w:bookmarkEnd w:id="7"/><w:bookmarkEnd w:id="7"/>')
+    expect(() => deriveTocEntries([{ name: 'word/document.xml', data: Buffer.from(malformed) }],
+      { from: 1, to: 9, scopeBookmark: 'Scope' })).toThrow(/malformed/)
+  })
+
+  it('rejects unsupported REF semantics and bounded scans that could hide a second target', () => {
+    for (const tail of ['\\p', '\\n', '\\r', '\\w', '\\# "0.0"', '\\*', '\\h \\h', '\\* Upper garbage']) {
+      const h = harness(HEADER.replace(' REF Target \\h ', ` REF Target ${tail} `))
+      expect(() => h.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-2', cached: 'Chapter One',
+        binding: { revision: 'rev-1', derivation: 'reference' } })).toThrow(/switch|argument/)
+      expect(fingerprint(h.bytes)).toBe(h.fingerprint)
+    }
+    expect(parseRefDisplaySwitch('REF "Target" \\* Upper \\* MERGEFORMAT')).toEqual({ caseFormat: 'Upper' })
+    const parts = [{ name: 'word/document.xml', data: Buffer.from(DOCUMENT) },
+      ...Array.from({ length: 128 }, (_, index) => ({ name: `word/story${index}.xml`, data: Buffer.from(`<w:hdr xmlns:w="${W}"/>`) }))]
+    expect(() => deriveBookmarkText(parts, 'Target')).toThrow(/budget/)
+  })
+
+  it('verifies Hex caches with formatting modifiers while preserving original instructions', () => {
+    const h = harness(HEADER.replace(' PAGE ', ' PAGE \\* Hex \\* MERGEFORMAT '))
+    const result = h.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-1', cached: '1F',
+      binding: { revision: 'rev-1', derivation: 'layout' } }, { measuredLayout: {
+      version: 1, revision: 'rev-1', sourceGeometryDigest: wordStoryFieldGeometryDigest(h.bytes),
+      fields: [{ fieldId: 'field-1', cached: '1F', page: 31 }], tocPages: [], chapters: []
+    } })
+    expect(candidateHeader(result)).toContain(' PAGE \\* Hex \\* MERGEFORMAT ')
+    expect(result.proof.level).toBe('trusted-layout')
+    expect(fingerprint(h.bytes)).toBe(h.fingerprint)
+  })
+
+  it('permits NUMPAGES formats and unrelated PAGE story formats in chapter-bearing documents', () => {
+    for (const numPages of [false, true]) {
+      const header = HEADER.replace(' PAGE ', ` ${numPages ? 'NUMPAGES' : 'PAGE'} \\* Hex `)
+      const firstSection = '<w:p><w:pPr><w:sectPr><w:headerReference w:type="default" r:id="h1"/></w:sectPr></w:pPr></w:p>'
+      const document = DOCUMENT.replace('<w:sectPr>', `${firstSection}<w:sectPr><w:pgNumType w:chapStyle="1" w:chapSep="hyphen"/>`)
+        .replace('<w:headerReference w:type="default" r:id="h1"/></w:sectPr></w:body>',
+          '<w:headerReference w:type="default" r:id="h2"/></w:sectPr></w:body>')
+      const parts = packageParts(header, document)
+      parts.find(part => part.name.endsWith('document.xml.rels'))!.data = Buffer.from(
+        `<Relationships xmlns="${RELS}"><Relationship Id="h1" Type="${R}/header" Target="header1.xml"/>` +
+        `<Relationship Id="h2" Type="${R}/header" Target="${numPages ? 'header1.xml' : 'header2.xml'}"/></Relationships>`)
+      parts.push({ name: 'word/header2.xml', data: Buffer.from(PLAIN_HEADER) })
+      const h = harness(header, { document, parts })
+      const result = h.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-1', cached: 'A',
+        binding: { revision: 'rev-1', derivation: 'layout' } }, { measuredLayout: {
+        version: 1, revision: 'rev-1', sourceGeometryDigest: wordStoryFieldGeometryDigest(h.bytes),
+        fields: [{ fieldId: 'field-1', cached: 'A', page: 10 }], tocPages: [], chapters: []
+      } })
+      expect(result.proof.level).toBe('trusted-layout')
+      expect(readZipParts(result.bytes).find(part => part.name === 'word/document.xml')!.data.toString()).toBe(document)
+    }
+  })
+
+  it('parses only the modeled TOC switches and refuses every other switch', () => {
+    expect(parseTocInstruction(' TOC \\o "2-4" \\h \\z \\u '))
+      .toEqual({ from: 2, to: 4, pageNumbers: true, separator: '\t' })
+    expect(parseTocInstruction(' TOC \\n ')).toEqual({ from: 1, to: 9, pageNumbers: false, separator: '\t' })
+    expect(parseTocInstruction(' TOC \\p " - " ')).toEqual({ from: 1, to: 9, pageNumbers: true, separator: ' - ' })
+    expect(parseTocInstruction(' TOC ')).toEqual({ from: 1, to: 9, pageNumbers: true, separator: '\t' })
+    expect(parseTocLevels(' TOC \\o "2-4" ')).toEqual({ from: 2, to: 4 })
+    for (const bad of [' TOC \\l "1-3" ', ' TOC \\o "3-1" ',
+      ' TOC \\p "" ', ' TOC \\* CardText ', ' TOC \\o "1-3" \\o "2-4" ', ' TOC text ',
+      // Malformed forms of the new switches refuse rather than being approximated.
+      ' TOC \\t Custom,1 ', ' TOC \\t "" ', ' TOC \\t "Custom" ', ' TOC \\t "Custom,0" ', ' TOC \\t "Custom,10" ',
+      ' TOC \\t "Bad,Style,1" ', ' TOC \\t "One,1,One,2" ', ' TOC \\t "Custom,1" \\t "Other,2" ',
+      ' TOC \\b ', ' TOC \\b "has space" ', ' TOC \\b 1bad ', ' TOC \\b One \\b Two ',
+      ' TOC \\n 3-1 ', ' TOC \\n 0-2 ', ' TOC \\n a-b ', ' TOC \\n \\n ']) {
+      expect(() => parseTocInstruction(bad)).toThrow()
+    }
+    // The new switches parse into the bounded projection.
+    expect(parseTocInstruction(' TOC \\o "1-3" \\n 2-3 \\z \\u '))
+      .toEqual({ from: 1, to: 3, pageNumbers: true, omitLevels: { from: 2, to: 3 }, separator: '\t' })
+    expect(parseTocInstruction(' TOC \\t "Custom Head,1,Sidebar,2" \\z \\u '))
+      .toEqual({ from: 1, to: 9, pageNumbers: true, separator: '\t',
+        styleMappings: [{ style: 'Custom Head', level: 1 }, { style: 'Sidebar', level: 2 }] })
+    expect(parseTocInstruction(' TOC \\b PartTwo \\z \\u '))
+      .toEqual({ from: 1, to: 9, pageNumbers: true, separator: '\t', scopeBookmark: 'PartTwo' })
+    expect(parseTocInstruction(' TOC \\b "PartTwo" '))
+      .toEqual({ from: 1, to: 9, pageNumbers: true, separator: '\t', scopeBookmark: 'PartTwo' })
+    expect(parseTocInstruction(' TOC \\n "2-4" '))
+      .toEqual({ from: 1, to: 9, pageNumbers: true, omitLevels: { from: 2, to: 4 }, separator: '\t' })
+  })
+
+  it('projects a page-number-less TOC exactly and refuses an invented column', () => {
+    const pageLess = harness(HEADER.replace('TOC \\o "1-2" \\z \\u', 'TOC \\n \\z \\u'))
+    const result = pageLess.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'IntroductionDetails', binding: { revision: 'rev-1', derivation: 'recalculation' } })
+    expect(result.proof).toEqual({ level: 'derived', derivation: 'recalculation',
+      evidence: 'headings:2 page-numbers:omitted', pageNumbersUnverified: false })
+    expect(() => pageLess.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction\t1Details\t2', binding: { revision: 'rev-1', derivation: 'recalculation' } }))
+      .toThrow(/omits them/)
+    expect(verifyTocProjection('IntroductionDetails', ['Introduction', 'Details'], { pageNumbers: false }))
+      .toEqual({ pageNumbersUnverified: false })
+    expect(() => verifyTocProjection('Introduction\t1Details\t2', ['Introduction', 'Details'], { pageNumbers: false }))
+      .toThrow(/omits them/)
+  })
+
+  it('verifies a custom entry/page separator against the measured layout', () => {
+    const separated = harness(HEADER.replace('TOC \\o "1-2" \\z \\u', 'TOC \\o "1-2" \\p " - "'))
+    const measured = {
+      version: 1 as const, revision: 'rev-1', sourceGeometryDigest: wordStoryFieldGeometryDigest(separated.bytes),
+      fields: [], tocPages: [{ heading: 1, page: 1, displayNumber: '1' }, { heading: 2, page: 2, displayNumber: '2' }],
+      chapters: []
+    }
+    const result = separated.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction - 1Details - 2', binding: { revision: 'rev-1', derivation: 'recalculation' } },
+      { measuredLayout: measured })
+    expect(result.proof).toMatchObject({ level: 'derived', derivation: 'recalculation', pageNumbersUnverified: false })
+    expect(() => separated.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction\t1Details\t2', binding: { revision: 'rev-1', derivation: 'recalculation' } },
+      { measuredLayout: measured })).toThrow(/page column|page number/)
+    expect(() => verifyTocPageNumbers('Title - 4', ['Title'],
+      [{ heading: 1, page: 4, displayNumber: '4' }], { separator: ' - ' })).not.toThrow()
+    expect(() => verifyTocPageNumbers('Title\t4', ['Title'],
+      [{ heading: 1, page: 4, displayNumber: '4' }], { separator: ' - ' })).toThrow(/page column/)
+  })
+
+  it('re-derives a format-switched PAGE value only from the raw measured number', () => {
+    const switched = harness(HEADER.replace(' PAGE ', ' PAGE \\* ROMAN '))
+    const operation = { op: 'story-field-cache', scope: SCOPE, id: 'field-1', cached: 'IV',
+      binding: { revision: 'rev-1', derivation: 'layout' } }
+    const measured = (page: number) => ({ version: 1 as const, revision: 'rev-1',
+      sourceGeometryDigest: wordStoryFieldGeometryDigest(switched.bytes),
+      fields: [{ fieldId: 'field-1', cached: 'IV', page }], tocPages: [], chapters: [] })
+    const result = switched.prepare(operation, { measuredLayout: measured(4) })
+    expect(result.proof.level).toBe('trusted-layout')
+    expect(result.proof.derivation).toBe('layout')
+    // A payload whose raw number does not format to the claimed value refuses.
+    expect(() => switched.prepare(operation, { measuredLayout: measured(5) })).toThrow(/number-format switch/)
+    // A legacy payload without the raw number cannot prove a switched field.
+    expect(() => switched.prepare(operation, { layout: switched.layout('IV') })).toThrow(/no raw number/)
+    // Without a format switch the payload stays authoritative as before.
+    const plain = harness()
+    expect(plain.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-1', cached: '5',
+      binding: { revision: 'rev-1', derivation: 'layout' } }, { layout: plain.layout('5') }).proof.level)
+      .toBe('trusted-layout')
+    // A format switch on a chapter-composite page refuses instead of dropping the captured chapter.
+    const patched = structuredClone(switched.baselineModel) as any
+    patched.attrs.wordSections.sections[0].pageNumberingChapter = { style: 1, separator: 'hyphen' }
+    expect(() => switched.prepare(operation, { baselineModel: patched,
+      expectedModelHash: hex(JSON.stringify(patched)), measuredLayout: measured(4) }))
+      .toThrow(/chapter-composite/)
+  })
+
+  it('parses bounded field number-format switches and ignores no-op format switches', () => {
+    expect(parseFieldNumberFormat(' PAGE \\* ROMAN ')).toBe('upperRoman')
+    expect(parseFieldNumberFormat(' PAGE \\* roman ')).toBe('lowerRoman')
+    expect(parseFieldNumberFormat(' PAGE \\* Arabic ')).toBe('decimal')
+    expect(parseFieldNumberFormat(' PAGE \\* ALPHABETIC ')).toBe('upperLetter')
+    expect(parseFieldNumberFormat(' PAGE \\* alphabetic ')).toBe('lowerLetter')
+    expect(parseFieldNumberFormat(' PAGE \\* MERGEFORMAT ')).toBeNull()
+    expect(parseFieldNumberFormat(' PAGE \\* CHARFORMAT ')).toBeNull()
+    expect(parseFieldNumberFormat(' PAGE ')).toBeNull()
+    expect(parseFieldNumberFormat(' PAGE \\* Hex ')).toBe('hex')
+    expect(parseFieldNumberFormat(' PAGE \\* ROMAN \\* MERGEFORMAT ')).toBe('upperRoman')
+    for (const bad of [' PAGE \\* Ordinal ', ' PAGE \\* CardText ', ' PAGE \\* ROMAN \\* roman ',
+      'PAGE \\# "0.00"', 'PAGE \\*', 'PAGE \\* ROMAN junk', 'PAGE \\* ROMAN \\* ROMAN',
+      'PAGE \\* MERGEFORMAT \\* CHARFORMAT', 'PAGE \\h', 'PAGE \\* Hex \\p']) {
+      expect(() => parseFieldNumberFormat(bad)).toThrow()
+    }
+  })
+})
+
+describe('structured TOC selection, omission windows and multi-line caches', () => {
+  const SCOPED_DOCUMENT = DOCUMENT.replace(
+    `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Details</w:t></w:r></w:p>`,
+    `<w:p><w:bookmarkStart w:id="7" w:name="Scope"/><w:pPr><w:pStyle w:val="Heading2"/></w:pPr>` +
+    `<w:r><w:t>Details</w:t></w:r><w:bookmarkEnd w:id="7"/></w:p>`)
+  const STYLES = `<w:styles xmlns:w="${W}">` +
+    `<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/></w:style>` +
+    `<w:style w:type="paragraph" w:styleId="CustomHead"><w:name w:val="Custom Head"/></w:style>` +
+    `</w:styles>`
+  const STYLED_DOCUMENT = DOCUMENT.replace(
+    `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Details</w:t></w:r></w:p>`,
+    `<w:p><w:pPr><w:pStyle w:val="Heading2"/></w:pPr><w:r><w:t>Details</w:t></w:r></w:p>` +
+    `<w:p><w:pPr><w:pStyle w:val="CustomHead"/></w:pPr><w:r><w:t>Sidebar</w:t></w:r></w:p>`)
+  const styledParts = [
+    { name: 'word/document.xml', data: Buffer.from(STYLED_DOCUMENT) },
+    { name: 'word/styles.xml', data: Buffer.from(STYLES) }
+  ]
+
+  it('derives `\t`-mapped entries at their mapped level in addition to the window', () => {
+    expect(deriveTocEntries(styledParts, { from: 1, to: 1 }))
+      .toEqual([{ label: 'Introduction', level: 1 }])
+    expect(deriveTocEntries(styledParts, { from: 1, to: 1, styleMappings: [{ style: 'Custom Head', level: 3 }] }))
+      .toEqual([{ label: 'Introduction', level: 1 }, { label: 'Sidebar', level: 3 }])
+    // The captured style id is an exact-match alias of the name; unknown names select nothing.
+    expect(deriveTocEntries(styledParts, { from: 1, to: 1, styleMappings: [{ style: 'CustomHead', level: 3 }] }))
+      .toEqual([{ label: 'Introduction', level: 1 }, { label: 'Sidebar', level: 3 }])
+    expect(deriveTocEntries(styledParts, { from: 1, to: 1, styleMappings: [{ style: 'Unknown Style', level: 3 }] }))
+      .toEqual([{ label: 'Introduction', level: 1 }])
+    // Without a styles part the mapping cannot resolve and selects nothing extra.
+    expect(deriveTocEntries([{ name: 'word/document.xml', data: Buffer.from(DOCUMENT) }],
+      { from: 1, to: 1, styleMappings: [{ style: 'Custom Head', level: 3 }] }))
+      .toEqual([{ label: 'Introduction', level: 1 }])
+  })
+
+  it('restricts entry collection to the `\b` bookmark span and refuses bad scopes', () => {
+    const parts = [{ name: 'word/document.xml', data: Buffer.from(SCOPED_DOCUMENT) }]
+    expect(deriveTocEntries(parts, { from: 1, to: 9, scopeBookmark: 'Scope' }))
+      .toEqual([{ label: 'Details', level: 2 }])
+    expect(deriveTocEntries(parts, { from: 1, to: 9, scopeBookmark: 'Target' }))
+      .toEqual([])
+    expect(() => deriveTocEntries(parts, { from: 1, to: 9, scopeBookmark: 'Missing' })).toThrow(/not present/)
+    const duplicated = SCOPED_DOCUMENT.replace('<w:sectPr>',
+      '<w:p><w:bookmarkStart w:id="8" w:name="Scope"/><w:bookmarkEnd w:id="8"/></w:p><w:sectPr>')
+    expect(() => deriveTocEntries([{ name: 'word/document.xml', data: Buffer.from(duplicated) }],
+      { from: 1, to: 9, scopeBookmark: 'Scope' })).toThrow(/ambiguous/)
+    const open = SCOPED_DOCUMENT.replace('<w:bookmarkEnd w:id="7"/>', '')
+    expect(() => deriveTocEntries([{ name: 'word/document.xml', data: Buffer.from(open) }],
+      { from: 1, to: 9, scopeBookmark: 'Scope' })).toThrow(/unterminated/)
+  })
+
+  it('proves a bookmark-scoped TOC cache against the captured span only', () => {
+    const scoped = harness(HEADER.replace('TOC \\o "1-2" \\z \\u', 'TOC \\o "1-2" \\b Scope \\z \\u'),
+      { document: SCOPED_DOCUMENT })
+    const result = scoped.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Details\t2', binding: { revision: 'rev-1', derivation: 'recalculation' } })
+    expect(result.proof).toEqual({ level: 'derived', derivation: 'recalculation',
+      evidence: 'headings:1', pageNumbersUnverified: true })
+    // The out-of-scope heading can never be part of this cache.
+    expect(() => scoped.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction\t1Details\t2', binding: { revision: 'rev-1', derivation: 'recalculation' } }))
+      .toThrow(/does not match the captured heading labels/)
+  })
+
+  it('verifies a ranged page-omission window per entry, with and without measurement', () => {
+    const ranged = harness(HEADER.replace('TOC \\o "1-2" \\z \\u', 'TOC \\o "1-2" \\n 2-2 \\z \\u'))
+    const operation = (cached: string) => ({ op: 'story-field-cache' as const, scope: SCOPE, id: 'field-3',
+      cached, binding: { revision: 'rev-1', derivation: 'recalculation' as const } })
+    // Level 2 omits its page column; level 1's column is reported unverified.
+    const result = ranged.prepare(operation('Introduction\t1Details'))
+    expect(result.proof).toMatchObject({ level: 'derived', derivation: 'recalculation', pageNumbersUnverified: true })
+    // The omitted entry must not carry a column; the covered entry may (then fully verified by measurement).
+    expect(() => ranged.prepare(operation('Introduction\t1Details\t2'))).toThrow(/omits them/)
+    const measured = {
+      version: 1 as const, revision: 'rev-1', sourceGeometryDigest: wordStoryFieldGeometryDigest(ranged.bytes),
+      fields: [], chapters: [],
+      tocPages: [{ heading: 1, page: 1, displayNumber: '1', level: 1 },
+        { heading: 2, page: 2, displayNumber: '2', level: 2 }]
+    }
+    const verified = ranged.prepare(operation('Introduction\t1Details'), { measuredLayout: measured })
+    expect(verified.proof).toMatchObject({ pageNumbersUnverified: false })
+    // A payload level that disagrees with the derived selection refuses.
+    expect(() => ranged.prepare(operation('Introduction\t1Details'), { measuredLayout: {
+      ...measured, tocPages: [{ heading: 1, page: 1, displayNumber: '1', level: 1 },
+        { heading: 2, page: 2, displayNumber: '2', level: 3 }] } }))
+      .toThrow(/level does not match/)
+    // Direct projection contract.
+    expect(verifyTocStructuredProjection('A\t1B', [{ label: 'A', level: 1 }, { label: 'B', level: 2 }],
+      { omitLevels: { from: 2, to: 2 } })).toEqual({ pageNumbersUnverified: true })
+    expect(() => verifyTocStructuredProjection('A\t1B\t2',
+      [{ label: 'A', level: 1 }, { label: 'B', level: 2 }], { omitLevels: { from: 2, to: 2 } })).toThrow(/omits them/)
+    expect(verifyTocStructuredPageNumbers('A\t1B', [{ label: 'A', level: 1 }, { label: 'B', level: 2 }],
+      [{ heading: 1, page: 1, displayNumber: '1' }, { heading: 2, page: 2, displayNumber: '2' }],
+      { omitLevels: { from: 2, to: 2 } })).toBeUndefined()
+  })
+
+  it('verifies default-tab and multi-line TOC caches and mirrors them byte-exactly', () => {
+    const { prepare, bytes, fingerprint: before } = harness()
+    const measured = {
+      version: 1 as const, revision: 'rev-1', sourceGeometryDigest: wordStoryFieldGeometryDigest(bytes),
+      fields: [], chapters: [],
+      tocPages: [{ heading: 1, page: 1, displayNumber: '1', level: 1 },
+        { heading: 2, page: 2, displayNumber: '2', level: 2 }]
+    }
+    // A default-tab (`\t`) multi-entry cache verifies fully against the measured layout.
+    const result = prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction\t1Details\t2', binding: { revision: 'rev-1', derivation: 'recalculation' } },
+      { measuredLayout: measured })
+    expect(result.proof).toMatchObject({ level: 'derived', pageNumbersUnverified: false })
+    // The mirror survives the candidate package: `<w:tab/>`, never raw control text.
+    const headerXml = candidateHeader(result)
+    expect(headerXml).toContain('<w:tab/>')
+    expect(result.storyFields[0].fields.fields[2].cached).toBe('Introduction\t1Details\t2')
+    // A wrong page number on any entry refuses.
+    expect(() => prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction\t1Details\t9', binding: { revision: 'rev-1', derivation: 'recalculation' } },
+      { measuredLayout: measured })).toThrow(/page number does not match/)
+    expect(fingerprint(bytes)).toBe(before)
+    // Multi-line (`w:br`-separated) caches verify at the projection level…
+    expect(verifyTocProjection('A\t1\nB\t2', ['A', 'B'])).toEqual({ pageNumbersUnverified: true })
+    expect(verifyTocStructuredPageNumbers('A\t1\nB\t2', [{ label: 'A', level: 1 }, { label: 'B', level: 2 }],
+      [{ heading: 1, page: 1, displayNumber: '1' }, { heading: 2, page: 2, displayNumber: '2' }])).toBeUndefined()
+    expect(() => verifyTocPageNumbers('A\t1\nB\t2', ['A', 'B'],
+      [{ heading: 1, page: 1 }, { heading: 2, page: 9 }])).toThrow(/page number does not match/)
+    // …and both the package mirror (`fields.ts`) and the rich story model
+    // boundary (`story-rich-authoring.ts`) round-trip `<w:br/>` inside the
+    // cached field run end-to-end.
+    const multiLineResult = prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-3',
+      cached: 'Introduction\t1\nDetails\t2', binding: { revision: 'rev-1', derivation: 'recalculation' } },
+      { measuredLayout: measured })
+    expect(multiLineResult.proof).toMatchObject({ level: 'derived', pageNumbersUnverified: false })
+    const multiLineHeaderXml = candidateHeader(multiLineResult)
+    expect(multiLineHeaderXml).toContain('<w:tab/>')
+    expect(multiLineHeaderXml).toContain('<w:br/>')
+    expect(multiLineResult.storyFields[0].fields.fields[2].cached).toBe('Introduction\t1\nDetails\t2')
+  })
+
+  it('derives REF display switches deterministically from the bookmark text', () => {
+    expect(parseRefDisplaySwitch(' REF Target ')).toBeNull()
+    expect(parseRefDisplaySwitch(' REF Target \\* MERGEFORMAT ')).toBeNull()
+    expect(parseRefDisplaySwitch(' REF Target \\h \\* Upper ')).toEqual({ caseFormat: 'Upper' })
+    expect(parseRefDisplaySwitch(' REF Target \\* roman ')).toEqual({ numberFormat: 'lowerRoman' })
+    expect(() => parseRefDisplaySwitch(' REF Target \\* Upper \\* roman ')).toThrow(/Ambiguous/)
+    expect(() => parseRefDisplaySwitch(' REF Target \\* Ordinal ')).toThrow(/Unsupported/)
+    expect(applyWordFieldCaseFormat('chapter one', 'Upper')).toBe('CHAPTER ONE')
+    expect(applyWordFieldCaseFormat('Chapter One', 'Lower')).toBe('chapter one')
+    expect(applyWordFieldCaseFormat('chapter one', 'FirstCap')).toBe('Chapter one')
+    expect(applyWordFieldCaseFormat('chapter one', 'Caps')).toBe('Chapter One')
+
+    const cased = harness(HEADER.replace(' REF Target \\h ', ' REF Target \\h \\* Upper '))
+    const result = cased.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-2',
+      cached: 'CHAPTER ONE', binding: { revision: 'rev-1', derivation: 'reference' } })
+    expect(result.proof).toEqual({ level: 'derived', derivation: 'reference',
+      evidence: 'bookmark:Target \\* Upper', pageNumbersUnverified: false })
+    expect(() => cased.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-2',
+      cached: 'Chapter One', binding: { revision: 'rev-1', derivation: 'reference' } }))
+      .toThrow(/does not match the captured bookmark text/)
+
+    // A number format is provable only against a bounded numeric target.
+    const numericDocument = DOCUMENT.replace('<w:r><w:t>Chapter One</w:t></w:r>', '<w:r><w:t>5</w:t></w:r>')
+    const numeric = harness(HEADER.replace(' REF Target \\h ', ' REF Target \\* roman '), { document: numericDocument })
+    expect(numeric.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-2', cached: 'v',
+      binding: { revision: 'rev-1', derivation: 'reference' } }).proof).toMatchObject({ level: 'derived' })
+    const nonNumeric = harness(HEADER.replace(' REF Target \\h ', ' REF Target \\* roman '))
+    expect(() => nonNumeric.prepare({ op: 'story-field-cache', scope: SCOPE, id: 'field-2', cached: 'v',
+      binding: { revision: 'rev-1', derivation: 'reference' } })).toThrow(/numeric bookmark target/)
   })
 })

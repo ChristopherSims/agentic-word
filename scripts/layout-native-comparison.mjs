@@ -26,21 +26,33 @@
  *   Fonts: declared families from section HTML + print CSS are checked
  *      against the real engine (document.fonts.check) and fallbacks are
  *      quantified with real canvas advance-width measurements — structured
- *      evidence, no parity claims.
+ *      evidence, no parity claims. Font evidence passes an honesty gate:
+ *      a fallback is only claimed when the requested family is measurably
+ *      absent (unknown engine checks are reported as 'fallback-unverified'),
+ *      and every substitution delta must match its own measured widths.
  *   Evidence: per fixture a structured comparison-evidence JSON (geometry
  *      twips/px/pt, token coverage, planned→physical page mapping, fonts,
  *      anchors, reference, printer) is built by the real validator module
  *      and written to <out>/<fixture>.evidence.json; validation errors fail.
+ *      Every record carries an explicit per-axis provenance block
+ *      (planned-browser-layout / extracted-electron-pdf / reference-render /
+ *      printer-spool) plus a comparison scope, so the four comparisons are
+ *      never conflated. After the run each persisted evidence file is
+ *      re-validated from disk with a Node bundle of the same validator, and a
+ *      machine-readable <out>/comparison-summary.json is written.
  *   3. Renders each assembled print document to PDF natively (Electron
  *      printToPDF, preferCSSPageSize) and verifies with MiKTeX pdfinfo /
  *      pdftotext: page count, per-page physical sizes, and exact token
  *      coverage through the real `validateExtractedPrintOutput` validator.
  *   4. Optionally renders a LibreOffice REFERENCE PDF of the same sheets
- *      (reported for humans only; no parity is asserted or claimed).
+ *      (reported for humans only; no parity is asserted or claimed). A
+ *      Microsoft Word install is detected read-only and reported honestly;
+ *      Word reference renders are never fabricated.
  *   5. Observes native printers read-only. Spool/output comparison runs only
  *      with `--allow-spool` AND a known non-interactive virtual file printer;
  *      physical printers are never targeted and no system setting is changed.
- *      Otherwise the harness reports the spool comparison as BLOCKED.
+ *      Otherwise the harness reports the spool comparison as BLOCKED, and a
+ *      default run fails if the printer axis is anything other than blocked.
  *
  * Usage:
  *   node scripts/layout-native-comparison.mjs [--soft] [--allow-spool] [--keep] [--out <name>]
@@ -95,6 +107,30 @@ function sofficeLabel() {
 function findElectronBinary() {
   const candidate = join('node_modules', 'electron', 'dist', 'electron.exe')
   return existsSync(candidate) ? resolve(candidate) : null
+}
+
+/**
+ * Read-only detection of a Microsoft Word install so the reference axis can be
+ * reported honestly. Word is never launched here: producing a Word reference
+ * PDF would need document automation on the source .docx, which is out of
+ * scope for this harness. Missing Word is reported as unavailable, never
+ * substituted with fabricated evidence.
+ */
+function findWordBinary() {
+  const candidates = [
+    join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft Office', 'root', 'Office16', 'WINWORD.EXE'),
+    join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Office', 'root', 'Office16', 'WINWORD.EXE'),
+    join(process.env.ProgramFiles || 'C:\\Program Files', 'Microsoft Office', 'Office16', 'WINWORD.EXE'),
+    join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Microsoft Office', 'Office16', 'WINWORD.EXE')
+  ]
+  for (const candidate of candidates) if (existsSync(candidate)) return candidate
+  try {
+    const located = spawnSync('where', ['winword.exe'], { encoding: 'utf8', timeout: 15000 })
+    const first = String(located.stdout || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean)[0]
+    return first && existsSync(first) ? first : null
+  } catch {
+    return null
+  }
 }
 
 /** Word geometries in twips: Letter 612x792pt, and a custom 810x612pt sheet. */
@@ -278,7 +314,7 @@ async function bundleHarness() {
     `import { extractTextTokens } from '../../src/renderer/utils/ooxml-layout-dom'`,
     `import { buildMeasuredAnchorIndex, createMeasurementEnvelope, digestAnchorIndex, findUnplacedAnchors, isTrustedMeasurement } from '../../src/renderer/utils/ooxml-measured-anchor-index'`,
     `import { measureAnchorPositionsInPrintDocument } from '../../src/renderer/utils/ooxml-anchor-measure'`,
-    `import { collectDeclaredFontFamilies, buildFontComparison, buildFontSubstitutionEvidence } from '../../src/renderer/utils/ooxml-font-evidence'`,
+    `import { collectDeclaredFontFamilies, buildFontComparison, buildFontSubstitutionEvidence, validateFontComparison, validateFontSubstitutionEvidence } from '../../src/renderer/utils/ooxml-font-evidence'`,
     `import { buildComparisonEvidence, validateComparisonEvidence } from '../../src/renderer/utils/ooxml-comparison-evidence'`,
     `import { DOCUMENT_PRINT_CSS } from '../../src/renderer/utils/document-pagination'`,
     `const GENERIC_FAMILIES = new Set(['serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui'])`,
@@ -321,7 +357,16 @@ async function bundleHarness() {
     `  const substitutions = comparison.entries`,
     `    .filter(entry => entry.status === 'fallback' && entry.resolved)`,
     `    .map(entry => buildFontSubstitutionEvidence(FONT_SAMPLE, entry.requested, entry.resolved, measure))`,
-    `  return { comparison, substitutions }`,
+    `  // Machine-checkable honesty gates: the comparison must never claim a`,
+    `  // fallback without a confirmed-absent family, and every substitution delta`,
+    `  // must match its own measured widths. Unverified fallbacks are surfaced`,
+    `  // explicitly (a null engine check), never folded into a fallback claim.`,
+    `  const validation = [`,
+    `    ...validateFontComparison(comparison),`,
+    `    ...substitutions.flatMap(entry => validateFontSubstitutionEvidence(entry))`,
+    `  ]`,
+    `  const unverified = comparison.entries.filter(entry => entry.status === 'fallback-unverified').map(entry => entry.requested)`,
+    `  return { comparison, substitutions, validation, unverified }`,
     `}`,
     `async function run(options) {`,
     `  const result = await paginateOoxmlSections(options)`,
@@ -385,7 +430,7 @@ async function bundleHarness() {
   `    unmeasuredAnchors: anchorIndex.unmeasuredAnchors,`,
   `    anchorDigest: digestAnchorIndex(anchorIndex),`,
   `    unplacedAnchors,`,
-  `    fonts: { entries: fonts.comparison.entries, unresolved: fonts.comparison.unresolved, substitutions: fonts.substitutions },`,
+  `    fonts: { entries: fonts.comparison.entries, unresolved: fonts.comparison.unresolved, engineChecked: fonts.comparison.engineChecked, substitutions: fonts.substitutions, validation: fonts.validation, unverified: fonts.unverified },`,
     `    placements: (result.notePlacements || []).map(p => ({ id: p.id, pageIndex: p.pageIndex,`,
     `      segmentIndex: p.segmentIndex, continuation: p.continuation, html: p.html })),`,
     `    notes: result.notes.map(n => ({ id: n.id, html: n.html, kind: n.kind || 'footnote', pageIndex: n.pageIndex })),`,
@@ -416,9 +461,11 @@ async function bundleHarness() {
     `    fixture, result: lastRun.result, sections: lastRun.options.sections,`,
     `    sourceTokenCount: lastRun.sourceTokenCount,`,
     `    anchorIndex: lastRun.anchorIndex, unplacedAnchors: lastRun.unplacedAnchors,`,
-    `    fonts: lastRun.fonts.comparison, extracted, reference, printer`,
+    `    fonts: lastRun.fonts.comparison, fontSubstitutions: lastRun.fonts.substitutions, extracted, reference, printer`,
     `  })`,
-    `  return { evidence: record, errors: validateComparisonEvidence(record) }`,
+    `  const errors = validateComparisonEvidence(record)`,
+    `  if (lastRun.fonts.unverified.length) errors.push('unverified font fallback(s): ' + lastRun.fonts.unverified.join(', '))`,
+    `  return { evidence: record, errors }`,
     `}`,
     `(window).__ooxmlHarness = { run, coverage, tokens, envelope, evidence }`,
     `export {}`
@@ -428,6 +475,27 @@ async function bundleHarness() {
     write: false, logLevel: 'silent', target: 'chrome120'
   })
   return built.outputFiles[0].text
+}
+
+/**
+ * Bundle the pure evidence validators for Node so the harness can re-validate
+ * the exact JSON it persisted to disk — a round-trip gate that is independent
+ * of the renderer window which produced the record.
+ */
+function bundleEvidenceValidator() {
+  const esbuild = require('esbuild')
+  const entry = resolve(OUT_DIR, 'evidence-validator-entry.ts')
+  writeFileSync(entry, [
+    `export { validateComparisonEvidence, inferReferenceEngineKind } from '../../src/renderer/utils/ooxml-comparison-evidence'`,
+    `export { validateFontComparison, validateFontSubstitutionEvidence } from '../../src/renderer/utils/ooxml-font-evidence'`
+  ].join('\n'))
+  const built = esbuild.buildSync({
+    entryPoints: [entry], bundle: true, format: 'cjs', platform: 'node',
+    write: false, logLevel: 'silent', target: 'node18'
+  })
+  const outPath = resolve(OUT_DIR, 'evidence-validator.cjs')
+  writeFileSync(outPath, built.outputFiles[0].text)
+  return require(outPath)
 }
 
 /** Electron main-process script: real measurement, native PDF, extraction, coverage. */
@@ -445,6 +513,7 @@ const PDFINFO = ${JSON.stringify(PDFINFO)}
 const PDFTOTEXT = ${JSON.stringify(PDFTOTEXT)}
 const SOFFICE = ${JSON.stringify(SOFFICE)}
 const SOFFICE_LABEL = ${JSON.stringify(sofficeLabel())}
+const WORD_BINARY = ${JSON.stringify(findWordBinary())}
 const RUN_ID = randomUUID()
 const ALLOW_SPOOL = ${ALLOW_SPOOL}
 
@@ -634,13 +703,25 @@ app.whenReady().then(async () => {
             JSON.stringify(refTexts) + ', ' + JSON.stringify(FIXTURES[0].repeatableTokens) + ')')
           coverageOk = cov.ok === true
         } catch { coverageOk = null }
-        reference = { engine: SOFFICE_LABEL, pages: refPages, coverageOk }
+        reference = { engine: SOFFICE_LABEL, engineKind: 'libreoffice', pages: refPages, coverageOk, pdfPath: refPdf }
         report.reference = { ...reference, note: 'reference render only; no parity asserted or claimed' }
       } else {
-        reference = { engine: SOFFICE_LABEL, pages: null, coverageOk: null }
+        reference = { engine: SOFFICE_LABEL, engineKind: 'libreoffice', pages: null, coverageOk: null, pdfPath: null }
         report.reference = { ...reference, error: String((converted.stderr || converted.stdout || '')).slice(-200), note: 'reference render failed; reference only' }
       }
     }
+    // Microsoft Word reference: detected read-only and reported honestly. No
+    // Word automation is attempted here, so a missing (or present) Word is
+    // never turned into fabricated reference evidence.
+    report.wordReference = WORD_BINARY
+      ? {
+          available: true, performed: false, binary: WORD_BINARY,
+          reason: 'Microsoft Word detected; no controlled Word reference render was performed (requires document automation on the source .docx, not authorized here)'
+        }
+      : {
+          available: false, performed: false, binary: null,
+          reason: 'Microsoft Word not detected on this machine; no Word reference render performed'
+        }
 
     // Spool comparison: only the precomputed controlled non-interactive
     // virtual file printer, only with --allow-spool. Physical printers are
@@ -672,6 +753,8 @@ app.whenReady().then(async () => {
         JSON.stringify({ pageTexts: extracted.pageTexts, sizesPt: extracted.sizesPt, coverage: extracted.coverage }) + ', ' +
         JSON.stringify(index === 0 ? reference : null) + ', ' + JSON.stringify(printerEvidence) + ')')
       report.fixtures[index].evidenceErrors = finalized.errors || []
+      report.fixtures[index].sources = finalized.evidence.sources
+      report.fixtures[index].comparisonScope = finalized.evidence.comparisonScope
       writeFileSync(OUT_DIR + '\\\\' + fixture.name + '.evidence.json', JSON.stringify(finalized.evidence, null, 2))
     }
   } catch (error) {
@@ -841,6 +924,27 @@ async function main() {
     } else if (result.evidenceErrors) {
       ok(`${label}: structured comparison evidence valid (geometry/tokens/page-mapping/fonts/anchors)`)
     }
+    if (result.fonts?.validation && result.fonts.validation.length > 0) {
+      fail(`${label}: font evidence failed its honesty gate: ${JSON.stringify(result.fonts.validation)}`)
+    } else if (result.fonts?.validation) {
+      ok(`${label}: font evidence consistent (no unbacked fallback claim, substitution deltas match their widths)`)
+    }
+    if ((result.fonts?.unverified || []).length > 0) {
+      note(`${label}: ${result.fonts.unverified.length} font fallback(s) could not be verified by the engine (reported as unverified, not as substitutions): ${result.fonts.unverified.join(', ')}`)
+    }
+    if (result.sources) {
+      const expectedKinds = ['planned-browser-layout', 'extracted-electron-pdf', 'reference-render', 'printer-spool']
+      const kinds = result.sources.map(source => source.kind)
+      if (JSON.stringify(kinds) !== JSON.stringify(expectedKinds)) {
+        fail(`${label}: comparison axes are not explicitly distinguished: ${JSON.stringify(kinds)}`)
+      } else {
+        ok(`${label}: four comparison axes distinguished (${result.sources.map(source => `${source.kind}=${source.verdict}`).join(', ')})`)
+      }
+      const printerSource = result.sources.find(source => source.kind === 'printer-spool')
+      if (printerSource && printerSource.verdict !== 'blocked') {
+        fail(`${label}: printer/spool axis must stay blocked without an authorized controlled job, got "${printerSource.verdict}"`)
+      }
+    }
     if (expected.expectFonts) {
       for (const expectation of expected.expectFonts) {
         const entry = (result.fonts?.entries || []).find(candidate => candidate.requested === expectation.requested)
@@ -903,6 +1007,12 @@ async function main() {
   } else {
     note('LibreOffice reference render not present in the harness report')
   }
+  // Microsoft Word reference honesty (detected read-only; never fabricated).
+  if (report.wordReference) {
+    const word = report.wordReference
+    if (word.available) note(`Microsoft Word detected at ${word.binary}; no Word reference render performed (${word.reason})`)
+    else note(`Microsoft Word reference UNAVAILABLE: ${word.reason}`)
+  }
 
   // Native printer observation (read-only) and spool decision.
   if (report.printers) {
@@ -918,6 +1028,84 @@ async function main() {
     if (report.spool.success) ok(`controlled spool job accepted by virtual file printer "${report.spool.printer}"`)
     else fail(`spool to virtual file printer "${report.spool.printer}" failed: ${report.spool.failureReason}`)
   }
+  if (!ALLOW_SPOOL) {
+    if (!report.spool || report.spool.blocked !== true) {
+      fail('real printer/spool comparison must stay blocked unless --allow-spool explicitly authorizes a controlled job')
+    } else {
+      note('real printer/spool comparison remains blocked pending an explicitly authorized controlled job')
+    }
+  }
+
+  // Persisted-evidence round-trip: re-read every evidence JSON written to disk
+  // and re-validate it with the real validator module (Node bundle), then emit
+  // one machine-readable comparison summary. This is independent of the
+  // renderer window that produced the records.
+  let evidenceValidator = null
+  try {
+    evidenceValidator = bundleEvidenceValidator()
+  } catch (error) {
+    note(`persisted-evidence re-validation unavailable: ${error.message}`)
+  }
+  const comparisonSummary = {
+    kind: 'ooxml-layout-comparison-summary', version: 1,
+    outDir: OUT_DIR,
+    reference: report.reference
+      ? {
+          engine: report.reference.engine, engineKind: report.reference.engineKind,
+          pages: report.reference.pages, coverageOk: report.reference.coverageOk,
+          referenceOnly: true
+        }
+      : null,
+    wordReference: report.wordReference || null,
+    printer: {
+      blocked: report.spool?.blocked === true,
+      reason: report.spool?.reason || null,
+      physicalJobSent: false
+    },
+    fixtures: []
+  }
+  for (const result of report.fixtures) {
+    const evidencePath = join(OUT_DIR, `${result.name}.evidence.json`)
+    let parsed = null
+    let errors = []
+    try {
+      parsed = JSON.parse(readFileSync(evidencePath, 'utf8'))
+    } catch (error) {
+      errors = [`unreadable evidence: ${error.message}`]
+    }
+    if (parsed && evidenceValidator) errors = evidenceValidator.validateComparisonEvidence(parsed)
+    if (errors.length) {
+      fail(`${result.name}: persisted evidence failed re-validation from disk: ${JSON.stringify(errors)}`)
+    } else if (evidenceValidator) {
+      ok(`${result.name}: persisted evidence re-validated from disk (four comparison axes distinct)`)
+    }
+    const fallbacks = (parsed?.fonts?.entries || []).filter(entry => entry.status === 'fallback')
+    comparisonSummary.fixtures.push({
+      fixture: result.name,
+      evidencePath,
+      pdfPath: result.pdfPath,
+      pages: result.pages,
+      sources: parsed?.sources || null,
+      comparisonScope: parsed?.comparisonScope || null,
+      fonts: parsed?.fonts
+        ? {
+            declared: parsed.fonts.entries.length,
+            engineChecked: parsed.fonts.engineChecked === true,
+            fallbacks: fallbacks.map(entry => ({
+              requested: entry.requested, resolved: entry.resolved,
+              requestedAvailability: entry.requestedAvailability,
+              substitutionConfirmed: entry.substitutionConfirmed
+            })),
+            substitutions: (parsed.fontSubstitutions || []).map(substitution => ({
+              requested: substitution.requested, resolved: substitution.resolved, deltaPx: substitution.deltaPx
+            }))
+          }
+        : null,
+      validationOk: errors.length === 0
+    })
+  }
+  writeFileSync(join(OUT_DIR, 'comparison-summary.json'), JSON.stringify(comparisonSummary, null, 2))
+  ok(`machine-readable comparison summary written to ${join(OUT_DIR, 'comparison-summary.json')}`)
 
   writeFileSync(join(OUT_DIR, 'report.json'), JSON.stringify({ report, failures, notes }, null, 2))
   if (!KEEP) {

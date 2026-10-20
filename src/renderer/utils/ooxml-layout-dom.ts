@@ -6,6 +6,7 @@
 import type { SectionOrientation } from '../../shared/canonical-schema'
 import { isWordPageLayout, type WordPageLayout } from '../../shared/word-formatting'
 import type { OoxmlLayoutSection, OoxmlNoteInput } from './ooxml-layout'
+import { markWordBodyTabInlineBreakConflicts } from './word-body-tab-layout'
 
 export interface SplitSectionMarker {
   /** How the section following the marker starts. */
@@ -74,7 +75,11 @@ export function deriveLayoutSections(html: string, baseGeometry: WordPageLayout)
     const geometry: WordPageLayout = landscape && baseGeometry.width < baseGeometry.height
       ? { ...baseGeometry, width: baseGeometry.height, height: baseGeometry.width }
       : { ...baseGeometry }
-    return { contentHtml: section.html, geometry, startType: section.start?.startType ?? 'nextPage' }
+    // Inline manual page breaks become forced fragmentation boundaries here
+    // (continuation clones carry data-page-break-before); refused ones stay
+    // marked so the caller can warn.
+    const contentHtml = splitInlinePageBreaksInHtml(section.html).html
+    return { contentHtml, geometry, startType: section.start?.startType ?? 'nextPage' }
   })
 }
 
@@ -125,7 +130,18 @@ export function extractNotes(root: ParentNode): ExtractedNotes {
       const id = element.getAttribute(attribute) || ''
       if (id && !seen.has(id)) {
         seen.add(id)
-        notes.push({ id, html: element.innerHTML })
+        const copy = element.cloneNode(true) as Element
+        const label = copy.getAttribute('number')
+        if (label) {
+          if (label.length > 72 || /[\u0000-\u001F\u007F]/.test(label)) throw new Error('Invalid note body display label')
+          const marker = copy.ownerDocument.createElement('sup')
+          marker.className = 'ooxml-note-label'
+          marker.textContent = label
+          marker.setAttribute('style', 'margin-right:0.4em')
+          const first = copy.querySelector('p') ?? copy
+          first.insertBefore(marker, first.firstChild)
+        }
+        notes.push({ id, html: copy.innerHTML })
       }
       element.remove()
     }
@@ -137,12 +153,18 @@ export function extractNotes(root: ParentNode): ExtractedNotes {
     for (const element of Array.from(root.querySelectorAll(tag))) {
       const id = element.getAttribute('id') || ''
       const attrNumber = Number(element.getAttribute('number'))
+      const label = element.getAttribute('number')
+      if (label && (label.length > 72 || /[\u0000-\u001F\u007F]/.test(label))) throw new Error('Invalid note reference display label')
       running++
       const number = Number.isInteger(attrNumber) && attrNumber > 0 ? attrNumber : running
       const marker = element.ownerDocument.createElement('sup')
       if (id) marker.setAttribute('data-ooxml-note-ref', id)
       if (kind === 'endnote') marker.setAttribute('data-ooxml-note-kind', 'endnote')
-      marker.textContent = String(number)
+      for (const key of ['data-word-measured-id', 'data-word-measured-note', 'data-ooxml-note-section']) {
+        const value = element.getAttribute(key)
+        if (value !== null) marker.setAttribute(key, value)
+      }
+      marker.textContent = label || String(number)
       element.replaceWith(marker)
       if (id) references.push({ id, number })
     }
@@ -324,6 +346,103 @@ export function splitTableAtRow(html: string, rowIndex: number, options?: { repe
 export function countHtmlWords(html: string): number {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
   return ((doc.body.textContent || '').match(/\S+/g) || []).length
+}
+
+/**
+ * Ancestors an inline page break cannot be split through in the measured
+ * print flow: splitting a table row/cell, a list (native ordered-list
+ * numbering would restart or duplicate) or a note body is not provable, so
+ * those breaks are REFUSED and marked, never silently honored as page breaks
+ * and never silently degraded without disclosure.
+ */
+const INLINE_PAGE_BREAK_BLOCKED_ANCESTOR =
+  'table,thead,tbody,tfoot,tr,td,th,caption,ul,ol,li,h1,h2,h3,h4,h5,h6,.footnote-content,.endnote-content,[data-word-object],[data-word-numbering],[data-numbering-label],[data-word-measured-heading]'
+
+export interface InlinePageBreakSplitCounts { honored: number; refused: number }
+
+export interface InlinePageBreakSplitResult extends InlinePageBreakSplitCounts { html: string }
+
+/**
+ * Honor inline manual page breaks (`<br data-inline-page-break="true">`) in a
+ * measured print flow by splitting the enclosing flow block at each break:
+ * the content before the break keeps its block, the content after it
+ * continues in a clone that carries `data-page-break-before="true"` — the
+ * same forced-fragmentation contract the block page break already uses, so
+ * both the CSS fragmentation pass and the block packer paginate it exactly.
+ * Paragraph/run styling is preserved because every ancestor between the break
+ * and the flow child is shallow-cloned onto the continuation.
+ *
+ * Only the measurement DOM/HTML copy is split; the canonical document is
+ * never touched. A break directly in the flow is replaced by the block-level
+ * `[data-page-break]` marker. Breaks nested inside tables, lists or note
+ * bodies are refused: they stay in place, marked
+ * `data-inline-page-break-refused="true"`, so callers can warn explicitly.
+ * Marks the atom carries in the editor are irrelevant here: the split
+ * consumes the atom and divides its run's content around it.
+ */
+export function splitInlinePageBreaksUnder(root: ParentNode, options: { refuse?: boolean } = {}): InlinePageBreakSplitCounts {
+  let honored = 0
+  let refused = 0
+  // A paragraph combining explicit body tabs with an inline page break is
+  // out of scope: mark its tabs refused BEFORE the split clones the block
+  // (the marker is cloned with it), so the tab layout pass warns fatally
+  // instead of measuring one side of a split paragraph.
+  markWordBodyTabInlineBreakConflicts(root)
+  const breaks = Array.from(root.querySelectorAll('br[data-inline-page-break="true"]'))
+  for (const br of breaks) {
+    // Ancestor chain from the break up to (excluding) the flow root.
+    const chain: Element[] = []
+    let cursor: Element | null = br as Element
+    while (cursor.parentElement && cursor.parentElement !== (root as Element)) {
+      cursor = cursor.parentElement
+      chain.push(cursor)
+    }
+    if (!cursor.parentElement) continue
+    if (options.refuse || chain.some(element => element.matches(INLINE_PAGE_BREAK_BLOCKED_ANCESTOR))) {
+      refused++
+      br.setAttribute('data-inline-page-break-refused', 'true')
+      continue
+    }
+    if (chain.length === 0) {
+      // A break directly in the flow is exactly the block-level marker.
+      const marker = br.ownerDocument.createElement('div')
+      marker.setAttribute('data-page-break', 'true')
+      br.replaceWith(marker)
+      honored++
+      continue
+    }
+    // Split every ancestor between the break and the flow child, bottom-up:
+    // each clone takes the content after the break.
+    let node: Node = br
+    let topClone: Element | null = null
+    while (node.parentNode && node.parentNode !== (root as Node)) {
+      const parent = node.parentNode as Element
+      const clone = parent.cloneNode(false) as Element
+      let sibling = node.nextSibling
+      while (sibling) {
+        const next = sibling.nextSibling
+        clone.appendChild(sibling)
+        sibling = next
+      }
+      parent.parentNode!.insertBefore(clone, parent.nextSibling)
+      node = parent
+      topClone = clone
+    }
+    br.remove()
+    topClone!.setAttribute('data-page-break-before', 'true')
+    topClone!.setAttribute('data-inline-page-break-continuation', 'true')
+    honored++
+  }
+  return { honored, refused }
+}
+
+/** String form of {@link splitInlinePageBreaksUnder} for section HTML slices. */
+export function splitInlinePageBreaksInHtml(html: string, options: { refuse?: boolean } = {}): InlinePageBreakSplitResult {
+  if (typeof html !== 'string') throw new Error('Invalid inline page break source HTML')
+  if (!html.includes('data-inline-page-break')) return { html, honored: 0, refused: 0 }
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
+  const { honored, refused } = splitInlinePageBreaksUnder(doc.body, options)
+  return { html: doc.body.innerHTML, honored, refused }
 }
 
 const COVERAGE_EXCLUDED = '[data-revision-history],[data-page-break],[data-section-break],footnote-reference,.footnote-content,endnote-reference,.endnote-content,[data-ooxml-note-ref],script,style,template'

@@ -3,8 +3,24 @@ import { useAppStore } from '../store/app-store'
 
 const streams = new WeakMap<Editor, { id: string; ordinal: number; pending: number; failed: boolean }>()
 
+/**
+ * Authoritative projection of the tab being published, already serialized by
+ * the caller from the same document state.
+ *
+ * The typing hot path already produces the block-granular, bit-identical
+ * equivalent of `editor.getHTML()`/`editor.getJSON()` for the durable store
+ * projection. Passing it through keeps the journal payload, its ordinal, its
+ * ordering and the per-call detachment exactly as before while removing two
+ * full-document walks from every keystroke. The value must be the projection of
+ * the document state at call time — never a deferred or coalesced snapshot.
+ */
+export interface PublishedTabSnapshot {
+  content: string
+  model: Record<string, unknown>
+}
+
 /** Invoke immediately in transaction order, not through the statistics/backup debounce. */
-export function publishEditorTransaction(editor: Editor, tabId: string): void {
+export function publishEditorTransaction(editor: Editor, tabId: string, snapshot?: PublishedTabSnapshot): void {
   const state = useAppStore.getState()
   if (!state.autoBackupEnabled) { streams.delete(editor); return }
   const tab = state.docTabs.find(tab => tab.id === tabId)
@@ -28,7 +44,7 @@ export function publishEditorTransaction(editor: Editor, tabId: string): void {
       .filter(candidate => candidate.type !== 'storyboard' && candidate.documentId &&
         (candidate.isDirty || candidate.id === tabId) && !state.isDocumentProtected(candidate.documentId))
       .map(candidate => candidate.id === tabId
-        ? { documentId: tab.documentId!, title: tab.title, content: editor.getHTML(), model: editor.getJSON() }
+        ? { documentId: tab.documentId!, title: tab.title, content: snapshot?.content ?? editor.getHTML(), model: snapshot?.model ?? editor.getJSON() }
         : { documentId: candidate.documentId!, title: candidate.title, content: candidate.content, model: candidate.model })
     const id = crypto.randomUUID()
     const edit = structuredClone({ id, editorId: owned.id, documentId: tab.documentId, ordinal: ++owned.ordinal, documents })

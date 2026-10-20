@@ -1,16 +1,19 @@
 import { createHash } from 'crypto'
 import { describe, expect, it } from 'vitest'
 import type { OoxmlZipPart } from '../../src/main/ooxml-zip'
+import { canonicalModelJSON } from '../../src/main/canonical-model'
 import { authorWordStoryPart, proveWordStoryPart, renderWordStoryPart } from '../../src/main/ooxml/story-authoring'
 import {
   applyStoryFieldOperation, authorRichStoryField, authorStoryField, readStoryFieldCatalog,
   refreshStoryFieldCache, refreshStoryFieldCacheBound
 } from '../../src/main/ooxml/story-field-edit'
-import { fieldCacheRegion } from '../../src/main/ooxml/fields'
+import { fieldCacheRegion, updateFieldCache } from '../../src/main/ooxml/fields'
 import { importSections, renderSectionPr } from '../../src/main/ooxml/sections'
 import { children, name, parseXml } from '../../src/main/ooxml/xml'
 import { isWordSection, sameSectionSemantics, type WordSection } from '../../src/shared/ooxml-sections'
+import { isWordStoryFieldNode, wordStoryFieldNodeInstruction } from '../../src/shared/word-story-fields'
 import type { WordStory } from '../../src/shared/word-stories'
+import { importRichWordStoryPart, wordStoryRichContext } from '../../src/main/ooxml/story-rich-authoring'
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -40,6 +43,22 @@ const richStory: WordStory = {
 }
 
 describe('rich story part rendering and publication', () => {
+  it('reimports authored PAGE formats and TOC switches as typed story fields', () => {
+    const model = { type: 'doc', content: [{ type: 'paragraph', attrs: { blockId: 'switch-roundtrip' }, content: [
+      { type: 'wordField', attrs: { kind: 'page', numberFormat: 'ROMAN', cached: 'IV' } },
+      { type: 'wordField', attrs: { kind: 'numPages', numberFormat: 'roman', cached: 'vi' } },
+      { type: 'wordField', attrs: { kind: 'toc', levels: { from: 1, to: 3 }, pageNumbers: false, cached: 'Intro' } },
+      { type: 'wordField', attrs: { kind: 'toc', levels: { from: 1, to: 3 }, separator: ' - ', cached: 'Intro - 1' } }
+    ] }] }
+    const xml = renderWordStoryPart({ kind: 'header', variant: 'default', model }, W)
+    const imported = importRichWordStoryPart(Buffer.from(xml), null, wordStoryRichContext([], W)) as any
+    expect(imported.content[0].content.map((node: any) => node.attrs)).toEqual([
+      expect.objectContaining({ kind: 'page', numberFormat: 'ROMAN', cached: 'IV' }),
+      expect.objectContaining({ kind: 'numPages', numberFormat: 'roman', cached: 'vi' }),
+      expect.objectContaining({ kind: 'toc', pageNumbers: false, cached: 'Intro' }),
+      expect.objectContaining({ kind: 'toc', separator: ' - ', cached: 'Intro - 1' })
+    ])
+  })
   it('accepts inert shared paragraph schema defaults while refusing live unsupported style bindings', () => {
     const paragraph = { type: 'paragraph', attrs: {
       styleId: null, wordStyleId: null, wordNumbering: null, wordNumberingLabel: null, wordStyleDisplay: null,
@@ -161,6 +180,43 @@ function fixture(header: string): OoxmlZipPart[] {
 const headerXml = (parts: OoxmlZipPart[]) => parts.find(part => part.name === 'word/header1.xml')!.data.toString()
 
 describe('source-bound rich story field authoring', () => {
+  it('round-trips authored switches through the canonical JSON schema', () => {
+    const field = (attrs: Record<string, unknown>) => ({
+      type: 'wordField', attrs: { form: 'complex', ...attrs }
+    })
+    const model = { type: 'doc', content: [
+      { type: 'paragraph', content: [
+        field({ kind: 'toc', levels: { from: 1, to: 3 }, pageNumbers: false, cached: 'Intro' }),
+        field({ kind: 'toc', levels: { from: 1, to: 3 }, separator: ' - ', cached: 'Intro\t1' }),
+        field({ kind: 'page', numberFormat: 'ROMAN', cached: 'IV' }),
+        field({ kind: 'numPages', numberFormat: 'roman', cached: 'iv' }),
+        field({ kind: 'page', cached: '1' })
+      ] }
+    ] }
+    const round = canonicalModelJSON(structuredClone(model)) as { content: Array<{ content: Array<{ attrs: Record<string, unknown> }> }> }
+    const attrs = round.content[0].content.map(node => node.attrs)
+    expect(attrs[0]).toMatchObject({ kind: 'toc', pageNumbers: false, separator: null, numberFormat: null })
+    expect(attrs[1]).toMatchObject({ kind: 'toc', separator: ' - ', pageNumbers: null })
+    expect(attrs[2]).toMatchObject({ kind: 'page', numberFormat: 'ROMAN', separator: null })
+    expect(attrs[3]).toMatchObject({ kind: 'numPages', numberFormat: 'roman' })
+    // Legacy nodes keep their exact shape: the new switches stay absent (`null`).
+    expect(attrs[4]).toMatchObject({ kind: 'page', pageNumbers: null, separator: null, numberFormat: null })
+    // The schema is derived from the node contract: an undeclared switch key
+    // refuses instead of being carried through the canonical model.
+    expect(() => canonicalModelJSON({ type: 'doc', content: [{ type: 'paragraph',
+      content: [field({ kind: 'page', cached: '1', instruction: ' DDE x ' })] }] })).toThrow(/Unsupported canonical model attribute/)
+    // A declared switch is carried verbatim; value validation belongs to the
+    // typed contract, so an unrepresentable token refuses at instruction
+    // generation rather than being silently normalized or dropped.
+    const carried = canonicalModelJSON({ type: 'doc', content: [{ type: 'paragraph',
+      content: [field({ kind: 'page', cached: '1', numberFormat: 'Ordinal' })] }] }) as
+      { content: Array<{ content: Array<{ attrs: never }> }> }
+    const carriedAttrs = carried.content[0].content[0].attrs
+    expect(carriedAttrs).toMatchObject({ numberFormat: 'Ordinal' })
+    expect(isWordStoryFieldNode({ type: 'wordField', attrs: carriedAttrs })).toBe(false)
+    expect(() => wordStoryFieldNodeInstruction({ type: 'wordField', attrs: carriedAttrs })).toThrow(/Invalid/)
+  })
+
   it('authors REF and TOC fields with derived instructions and verified catalogs', () => {
     const parts = fixture(CAPTURED_HEADER)
     const story = storyOf(CAPTURED_HEADER)
@@ -180,6 +236,92 @@ describe('source-bound rich story field authoring', () => {
     const catalog = readStoryFieldCatalog(parts, story)
     expect(catalog.fields.map(field => field.kind)).toEqual(['page', 'ref', 'toc'])
     expect(catalog.fields[2].instruction).toBe(' TOC \\o "1-2" \\h \\z \\u ')
+  })
+
+  it('authors TOC page-number omission/separator and PAGE display formats as derived XML', () => {
+    const parts = fixture(CAPTURED_HEADER)
+    const story = storyOf(CAPTURED_HEADER)
+    const omitted = authorRichStoryField(parts, story, 'story-block-3',
+      { kind: 'toc', levels: { from: 1, to: 3 }, pageNumbers: false }, 'complex')
+    expect(omitted.instruction).toBe(' TOC \\o "1-3" \\n \\z \\u ')
+    expect(headerXml(parts)).toContain(' TOC \\o &quot;1-3&quot; \\n \\z \\u ')
+
+    const separated = authorRichStoryField(parts, story, 'story-block-3',
+      { kind: 'toc', levels: { from: 1, to: 3 }, separator: ' - ' }, 'simple')
+    expect(separated.instruction).toBe(' TOC \\o "1-3" \\p " - " \\z \\u ')
+    expect(headerXml(parts)).toContain('<w:fldSimple w:instr=" TOC \\o &quot;1-3&quot; \\p &quot; - &quot; \\z \\u ">')
+
+    const formatted = authorRichStoryField(parts, story, 'story-block-2', { kind: 'page', numberFormat: 'ROMAN' })
+    expect(formatted.instruction).toBe(' PAGE \\* ROMAN ')
+    expect(headerXml(parts)).toContain(' PAGE \\* ROMAN ')
+
+    const catalog = readStoryFieldCatalog(parts, story)
+    // Complex `w:instrText` fields read back trimmed; the simple `w:instr`
+    // form keeps the derived instruction verbatim.
+    expect(catalog.fields.slice(-3).map(field => field.instruction))
+      .toEqual(['PAGE \\* ROMAN', 'TOC \\o "1-3" \\n \\z \\u', ' TOC \\o "1-3" \\p " - " \\z \\u '])
+    // An unrepresentable switch refuses before the part is touched: the
+    // instruction is always derived, never supplied.
+    const before = headerXml(parts)
+    expect(() => authorRichStoryField(parts, story, 'story-block-2', { kind: 'toc', separator: 'x"y' }))
+      .toThrow(/Only typed/)
+    expect(() => authorRichStoryField(parts, story, 'story-block-2', { kind: 'page', numberFormat: 'Ordinal' as never }))
+      .toThrow(/Only typed/)
+    expect(headerXml(parts)).toBe(before)
+  })
+
+  it('authors structured TOC switches and REF display formats as derived XML', () => {
+    const parts = fixture(CAPTURED_HEADER)
+    const story = storyOf(CAPTURED_HEADER)
+    const ranged = authorRichStoryField(parts, story, 'story-block-3',
+      { kind: 'toc', levels: { from: 1, to: 3 }, omitLevels: { from: 2, to: 3 } }, 'complex')
+    expect(ranged.instruction).toBe(' TOC \\o "1-3" \\n 2-3 \\z \\u ')
+
+    const mapped = authorRichStoryField(parts, story, 'story-block-3',
+      { kind: 'toc', styleMappings: [{ style: 'Custom Head', level: 1 }], scopeBookmark: 'PartTwo' }, 'complex')
+    expect(mapped.instruction).toBe(' TOC \\t "Custom Head,1" \\b PartTwo \\z \\u ')
+    expect(headerXml(parts)).toContain(' TOC \\t &quot;Custom Head,1&quot; \\b PartTwo \\z \\u ')
+
+    const cased = authorRichStoryField(parts, story, 'story-block-2',
+      { kind: 'ref', bookmark: 'Target', hyperlink: true, caseFormat: 'Upper' }, 'complex')
+    expect(cased.instruction).toBe(' REF Target \\h \\* Upper ')
+
+    const catalog = readStoryFieldCatalog(parts, story)
+    // Complex `w:instrText` fields read back trimmed, in document order (the
+    // REF anchors in story-block-2, the TOCs in story-block-3).
+    expect(catalog.fields.slice(-3).map(field => field.instruction)).toEqual([
+      'REF Target \\h \\* Upper', 'TOC \\o "1-3" \\n 2-3 \\z \\u', 'TOC \\t "Custom Head,1" \\b PartTwo \\z \\u'
+    ])
+    // Unrepresentable combinations refuse before the part is touched.
+    const before = headerXml(parts)
+    expect(() => authorRichStoryField(parts, story, 'story-block-2',
+      { kind: 'toc', pageNumbers: false, omitLevels: { from: 1, to: 2 } })).toThrow(/Only typed/)
+    expect(() => authorRichStoryField(parts, story, 'story-block-2',
+      { kind: 'ref', bookmark: 'Target', caseFormat: 'Upper', numberFormat: 'roman' })).toThrow(/Only typed/)
+    expect(() => authorRichStoryField(parts, story, 'story-block-2',
+      { kind: 'toc', styleMappings: [{ style: 'Bad,Style', level: 1 }] })).toThrow(/Only typed/)
+    expect(headerXml(parts)).toBe(before)
+  })
+
+  it('round-trips multi-line tab-separated caches through w:tab and w:br mirrors', () => {
+    const parts = fixture(CAPTURED_HEADER)
+    const story = storyOf(CAPTURED_HEADER)
+    const authored = authorRichStoryField(parts, story, 'story-block-3', { kind: 'toc', levels: { from: 1, to: 3 } },
+      'complex', 'Intro\t1\nDetails\t2')
+    expect(headerXml(parts)).toContain('<w:tab/>')
+    expect(headerXml(parts)).toContain('<w:br/>')
+    expect(authored.fields.fields.find(field => field.id === authored.fieldId)!.cached).toBe('Intro\t1\nDetails\t2')
+    // The mirror reads back exactly what was written, on refresh too.
+    const refreshed = refreshStoryFieldCacheBound(parts, story, authored.fieldId, 'Intro\t3\nDetails\t4',
+      { revision: 'rev-9', derivation: 'recalculation' })
+    expect(refreshed.fields.fields.find(field => field.id === authored.fieldId)!.cached).toBe('Intro\t3\nDetails\t4')
+    const xml = headerXml(parts)
+    expect(xml).toContain('<w:tab/>')
+    expect(xml).toContain('<w:br/>')
+    expect(xml).not.toContain('Intro\t3')
+    // A structured region stays structured: tabs and breaks keep it plain-runs refreshable.
+    expect(fieldCacheRegion(xml, authored.fieldId)).toBe('plain-runs')
+    expect(updateFieldCache(xml, authored.fieldId, 'A\t1')).toContain('<w:tab/>')
   })
 
   it('appends into formatted paragraphs and refuses unclosed field regions', () => {

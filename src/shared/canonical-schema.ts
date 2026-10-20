@@ -1,5 +1,6 @@
 import { Extension, Node, mergeAttributes } from '@tiptap/core'
 import { type Node as PmNode } from '@tiptap/pm/model'
+import { closeHistory } from '@tiptap/pm/history'
 
 /**
  * Canonical schema additions: named styles, paragraph/page section markers,
@@ -186,6 +187,12 @@ declare module '@tiptap/core' {
     sectionBreak: {
       insertSectionBreak: (attrs?: { sectionType?: SectionBreakType; orientation?: SectionOrientation }) => ReturnType
     }
+    inlinePageBreak: {
+      insertInlinePageBreak: () => ReturnType
+    }
+    wordTab: {
+      insertWordTab: () => ReturnType
+    }
     citation: {
       insertCitation: (attrs: { sourceId: string; locator?: string | null }) => ReturnType
     }
@@ -314,6 +321,72 @@ export const SectionBreak = Node.create({
           { type: 'paragraph' }
         ])
       }
+    }
+  }
+})
+
+/**
+ * Editable inline manual page break inside ordinary body paragraphs.
+ *
+ * This is an attributeless inline atom, distinct from both the block-level
+ * pageBreak marker and the plain hardBreak line break. Its deterministic HTML
+ * projection is <br data-inline-page-break="true">; the parse rule is given
+ * explicit priority over StarterKit hardBreak's generic 'br' rule so marked
+ * breaks never degrade to line breaks on roundtrip, while plain <br> elements
+ * continue to parse as hardBreak. The atom retains supported marks, so source
+ * run correspondence can carry run marks exactly like hardBreak does.
+ */
+export const InlinePageBreak = Node.create({
+  name: 'inlinePageBreak',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+  priority: 1000,
+  parseHTML() { return [{ tag: 'br[data-inline-page-break="true"]', priority: 100 }] },
+  renderHTML() { return ['br', { 'data-inline-page-break': 'true' }] },
+  addCommands() {
+    return {
+      insertInlinePageBreak: () => ({ chain }) => chain()
+        .command(({ tr }) => { closeHistory(tr); return true })
+        .insertContent({ type: this.name })
+        .run()
+    }
+  }
+})
+
+/**
+ * Explicit OOXML body tab character (w:tab) inside ordinary body paragraphs.
+ *
+ * This is an attributeless inline atom: tab stops and widths are paragraph
+ * metadata (WordParagraphFormat.tabs) and layout concerns, never node data.
+ * Its deterministic HTML projection is <span data-word-tab="true">\t</span>
+ * with a real tab character inside the span; the high-priority exact-marker
+ * parse rule claims only marked spans and ignores any serialized children, so
+ * marked spans never flatten into literal text while ordinary spans or plain
+ * literal tabs keep parsing as plain text. The atom retains supported marks
+ * for source run correspondence exactly like hardBreak/inlinePageBreak. There
+ * is deliberately no keyboard binding: Tab/Shift+Tab stay with focus, list
+ * and table navigation. Explicit insertion runs in its own undo event via
+ * closeHistory so an insertion right after an external load cannot undo the
+ * whole loaded document.
+ */
+export const WordTab = Node.create({
+  name: 'wordTab',
+  group: 'inline',
+  inline: true,
+  atom: true,
+  selectable: true,
+  priority: 1000,
+  parseHTML() { return [{ tag: 'span[data-word-tab="true"]', priority: 100 }] },
+  renderHTML() { return ['span', { 'data-word-tab': 'true' }, '\t'] },
+  renderText() { return '\t' },
+  addCommands() {
+    return {
+      insertWordTab: () => ({ chain }) => chain()
+        .command(({ tr }) => { closeHistory(tr); return true })
+        .insertContent({ type: this.name })
+        .run()
     }
   }
 })
@@ -647,6 +720,6 @@ export const CompatibilityMetadata = Extension.create({
 
 /** All canonical schema additions, for renderer and server schema registration. */
 export const CanonicalSchemaExtensions = [
-  NamedStyles, SectionBreak, Citation, CitationSource, Bibliography,
+  NamedStyles, SectionBreak, InlinePageBreak, WordTab, Citation, CitationSource, Bibliography,
   AssetManifest, AssetEntry, AssetReferences, CompatibilityMetadata
 ]

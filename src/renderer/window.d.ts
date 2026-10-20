@@ -51,6 +51,8 @@ declare global {
         coverage: (runId: string) => Promise<unknown>
       }
       ooxmlMutation: {
+        numberingLayout: (identity: string) => Promise<import('../shared/word-numbering-layout').WordNumberingLayoutProjection>
+        storyPreview: (identity: string) => Promise<import('../shared/word-story-rich-preview').WordStoryPreviewResult>
         storyCatalogs: () => Promise<import('../shared/word-story-rich-request').WordRichStoryCatalogs>
         prepare: (request: import('../shared/ooxml-mutation').OoxmlMutationDomainRequest) =>
           Promise<import('../shared/ooxml-mutation').OoxmlMutationPrepareResult>

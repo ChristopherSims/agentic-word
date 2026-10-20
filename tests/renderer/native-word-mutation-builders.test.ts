@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest'
 import { isOoxmlMutationDomainRequest } from '../../src/shared/ooxml-mutation'
 import {
-  buildCitationAuthorOp, buildCommentCreateOp, buildCommentDeleteOp, buildCommentMoveOp, buildDefineStyleOp,
-  buildDocDefaultColorOp, buildDocDefaultSizeOp, buildFieldCacheOp, buildRevisionResolveOp, buildSetDefaultOp,
-  buildStyleMetadataOp, nativeMutationToast, validateStyleOps
+  buildCitationAuthorOp, buildCommentCreateOp, buildCommentDeleteOp, buildCommentMoveOp, buildCommentReanchorOp,
+  buildCommentReplyOp,
+  buildDefineStyleOp, buildDocDefaultColorOp, buildDocDefaultSizeOp, buildFieldCacheOp, buildRevisionResolveOp,
+  buildSetDefaultOp, buildStyleMetadataOp, nativeMutationToast, validateStyleOps
 } from '../../src/renderer/utils/native-word-mutation'
 
 describe('native style op builders', () => {
@@ -50,6 +51,27 @@ describe('native style op builders', () => {
     expect(() => buildCommentCreateOp({ id: 'c1', blockId: 'blk-1', start: 5, end: 1, author: '', text: 'x' })).toThrow(/offsets/)
     expect(() => buildCommentCreateOp({ id: 'c1', blockId: 'blk-1', start: 0, end: 1, author: '', text: ' ' })).toThrow(/text/)
     expect(() => buildCommentDeleteOp('')).toThrow(/comment ID/)
+  })
+
+  it('builds reply operations only from typed drafts and refuses bad input', () => {
+    const reply = buildCommentReplyOp({ id: 'comment-9', parentId: 'comment-1', author: 'Ada', text: 'Answer' })
+    expect(reply).toEqual({
+      op: 'comment-reply', id: 'comment-9', parentId: 'comment-1', author: 'Ada', initials: null, date: null, text: 'Answer'
+    })
+    expect(isOoxmlMutationDomainRequest({ version: 1, domain: 'annotation', operation: reply })).toBe(true)
+    expect(() => buildCommentReplyOp({ id: 'comment-9', parentId: 'comment-9', author: '', text: 'x' })).toThrow(/own parent/)
+    expect(() => buildCommentReplyOp({ id: 'bad id', parentId: 'comment-1', author: '', text: 'x' })).toThrow(/Comment ID/)
+    expect(() => buildCommentReplyOp({ id: 'comment-9', parentId: 'bad id', author: '', text: 'x' })).toThrow(/parent comment ID/)
+    expect(() => buildCommentReplyOp({ id: 'comment-9', parentId: 'comment-1', author: '', text: ' ' })).toThrow(/Reply text/)
+  })
+
+  it('builds reanchor operations only from proven leaf replies and refuses bad input', () => {
+    const reanchor = buildCommentReanchorOp('comment-3', 'comment-4')
+    expect(reanchor).toEqual({ op: 'comment-reanchor', id: 'comment-3', parentId: 'comment-4' })
+    expect(isOoxmlMutationDomainRequest({ version: 1, domain: 'annotation', operation: reanchor })).toBe(true)
+    expect(() => buildCommentReanchorOp('comment-3', 'comment-3')).toThrow(/own parent/)
+    expect(() => buildCommentReanchorOp('bad id', 'comment-4')).toThrow(/reply comment ID/)
+    expect(() => buildCommentReanchorOp('comment-3', 'bad id')).toThrow(/parent comment ID/)
   })
 
   it('supports only PAGE/NUMPAGES field caches and citation source authoring', () => {

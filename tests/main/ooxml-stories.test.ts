@@ -84,7 +84,7 @@ describe('document-owned source-bound Word stories', () => {
     expect(final.attrs.wordStories.stories[0].model.content[0].content.map((node: any) => node.text).join('')).toBe('Following save')
   })
   it('refuses changed bindings, paragraph identities and editing complex preserved stories', () => {
-    const bytes = fixture('<w:p><w:fldSimple w:instr="PAGE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>')
+    const bytes = fixture('<w:p><w:fldSimple w:instr="DATE"><w:r><w:t>1</w:t></w:r></w:fldSimple></w:p>')
     const model = importWordFidelity(bytes) as any
     expect(model.attrs.wordStories.stories[1].model).toBeNull()
     const changed = structuredClone(model)

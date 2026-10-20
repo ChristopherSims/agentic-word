@@ -24,6 +24,7 @@ import type { WordCanonicalCatalogPlan } from '../../shared/ooxml-annotations'
 import { prepareCanonicalStructuralSectionChange } from './canonical-structural-preparation'
 import { prepareStyleAuthoringMutation, prepareStyleCatalogMutation, type PreparedStyleCatalogMutation } from './style-publication'
 import { readWordStyleAssets } from './style-assets'
+import { refreshBodyTabDerivedMetadata } from './body-tabs-source'
 import { capturedStoryFieldBaselines } from './story-field-baselines'
 import { prepareWordStoryFieldRequest } from './story-field-preparation'
 import { resolveEffectiveParagraphProperties, resolveEffectiveRunProperties } from './style-resolution'
@@ -121,7 +122,11 @@ function assembleStyleTargetModel(baseline: Record<string, unknown>, candidatePa
     }
   }
   if (labels && labelIndex !== labels.length) throw new Error('Word style target labels do not cover the baseline paragraphs')
-  return model
+  // The package default tab interval and every per-paragraph body-tab context
+  // are derived from the candidate package exactly like `wordStyles`: a styles
+  // mutation changes the bound styles checksum, so both the root summary and
+  // the paragraph pins are re-proven (never carried stale).
+  return refreshBodyTabDerivedMetadata(model, candidateParts)
 }
 
 /** Paragraph numbering/style references in physical body order, as accepted. */
@@ -154,7 +159,7 @@ const stableStringify = (value: unknown): string => {
   return `{${entries.join(',')}}`
 }
 
-const ROOT_DERIVED = ['wordPageLayout', 'wordStories', 'wordSections', 'wordStyles', 'wordNotes', 'wordAnnotations', 'wordFields', 'wordStyleAssets', 'wordStoryFields']
+const ROOT_DERIVED = ['wordPageLayout', 'wordStories', 'wordSections', 'wordStyles', 'wordBodyTabDefaults', 'wordBodyTabDecimalProfile', 'wordNotes', 'wordAnnotations', 'wordFields', 'wordStyleAssets', 'wordStoryFields']
 const NODE_DERIVED = ['wordStyleDisplay', 'wordNumberingLabel']
 
 /** Identity- and derived-metadata-free comparison shape (nulls ≡ absent). */

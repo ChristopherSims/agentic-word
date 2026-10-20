@@ -3,16 +3,21 @@ import { readFile } from 'fs/promises'
 import { canonicalModelHTML } from '../canonical-model'
 import type { EditorDocumentSnapshot } from '../editor-document-transport'
 import type { OoxmlMutationPipelineDeps } from './prepared-mutation-pipeline'
-import { parseTocLevels, wordStoryFieldGeometryDigest } from './story-field-preparation'
+import { parseFieldNumberFormat, parseTocInstruction, tocHeadingSelection, wordStoryFieldGeometryDigest } from './story-field-preparation'
 import { runIsolatedMeasurementRenderer } from './isolated-measurement-renderer'
 import { TrustedMeasurementAuthority } from './trusted-measurement-authority'
 import { isWordMeasuredLayout, type WordMeasuredLayout } from '../../shared/word-measured-layout'
 import type { IsolatedMeasurementEnvelope } from '../../shared/word-measurement-envelope'
 import { isWordPageLayout } from '../../shared/word-formatting'
-import { effectiveStorySlots, isWordSections } from '../../shared/ooxml-sections'
+import { effectiveStorySlots, effectivePageNumbering, isWordSections } from '../../shared/ooxml-sections'
+import { formatWordPageNumber } from '../../shared/ooxml-page-number'
+import { formatWordChapterComposite } from '../../shared/word-measured-layout'
 import { isWordRichStories } from '../../shared/word-story-rich'
 import type { IsolatedMeasuredPage } from '../../shared/word-measurement-envelope'
 import { isWordStoryFieldOperation } from '../../shared/word-story-fields'
+import { readZipParts } from '../ooxml-zip'
+import { projectSourceNumberingLayout } from './numbering-layout-projection'
+import { sourceTocEntries } from './heading-correspondence'
 
 const hash = (bytes: string | Buffer): string => createHash('sha256').update(bytes).digest('hex')
 
@@ -36,6 +41,50 @@ export function measuredStoryOccurrencePages(pages: IsolatedMeasuredPage[], attr
     const slot = effectiveStorySlots(sections, page.sectionIndex).find(slot => slot.kind === scope.kind && slot.variant === variant)
     return variant === scope.variant && slot?.target === scope.partName
   })
+}
+
+/**
+ * Exact measured PAGE occurrences of one captured story, with the display
+ * label each occurrence would show. A repeated story may legitimately occur on
+ * several pages; the caller can only persist one cache, so preparation needs
+ * provable evidence of every occurrence to decide (see the ambiguity rule in
+ * `createMeasuredStoryFieldProvider`).
+ */
+export interface StoryPageOccurrence {
+  section: number
+  page: number
+  label: string
+}
+
+export function storyPageOccurrences(pages: IsolatedMeasuredPage[],
+  format: ReturnType<typeof parseFieldNumberFormat>): StoryPageOccurrence[] {
+  return pages.map(page => ({
+    section: page.sectionIndex, page: page.pageNumber,
+    label: format ? formatWordPageNumber(page.pageNumber, format) : page.displayNumber
+  }))
+}
+
+/** Independently bind every source chapter event and refuse physical-page
+ * conflicts, even if an isolated producer omitted its renderer warning. */
+export function verifyMeasuredChapterOccurrences(
+  chapters: ReadonlyArray<{ anchorId: string; style: number; counter: number; label: string }>,
+  anchors: IsolatedMeasurementEnvelope['index']['anchors']
+): void {
+  const groups = new Map<string, string>()
+  let previousPage = -1
+  for (const event of chapters) {
+    const matches = anchors.filter(anchor => anchor.anchorId === event.anchorId && anchor.kind === 'heading')
+    const page = matches[0]?.pageIndex
+    if (matches.length !== 1 || page === null || page === undefined || page < previousPage) {
+      throw new Error('Source chapter heading has no exact ordered measured occurrence')
+    }
+    previousPage = page
+    const key = `${page}:${event.style}`, value = JSON.stringify([event.counter, event.label])
+    if (groups.has(key) && groups.get(key) !== value) {
+      throw new Error('Several distinct chapter counters or labels occur on one physical page')
+    }
+    groups.set(key, value)
+  }
 }
 
 /** Renderer-envelope checks supplement, never replace, main-owned execution. */
@@ -117,16 +166,38 @@ export function createMeasuredStoryFieldProvider(options: {
           throw new Error('Only verified field caches require measured layout')
         }
         const runId = randomUUID()
+        const parts = readZipParts(owned.sourceBytes)
+        const numbering = projectSourceNumberingLayout(parts, owned.model)
         const result = await runIsolatedMeasurementRenderer(options.entryFile, {
-          html: canonicalModelHTML(owned.model),
-          attrs: owned.model.attrs ?? {}, runId
+          html: numbering.html,
+          attrs: { ...(owned.model.attrs ?? {}),
+            wordPageLayout: (owned.model.attrs as Record<string, any>).wordPageLayout ??
+              (owned.model.attrs as Record<string, any>).wordSections.sections[0].layout,
+            wordNumberingLayout: numbering }, runId
         }, producerSignal)
         validateIsolatedPageIndex(result, runId)
+        verifyMeasuredChapterOccurrences(numbering.chapters, result.index.anchors)
         const measured: WordMeasuredLayout = {
           version: 1, revision: owned.revision, sourceGeometryDigest: geometryDigest,
           fields: [], tocPages: [], chapters: []
         }
         const root = owned.model.attrs as Record<string, unknown> | undefined
+        const sectionCatalog = root?.wordSections
+        if (!isWordSections(sectionCatalog)) throw new Error('Measured numbering requires captured sections')
+        for (const page of result.index.pages) {
+          const section = sectionCatalog.sections[page.sectionIndex]
+          const base = formatWordPageNumber(page.pageNumber, effectivePageNumbering(sectionCatalog, page.sectionIndex).format)
+          const declaration = section?.pageNumberingChapter
+          if (declaration) {
+            const candidates = numbering.chapters.filter(event => event.style === declaration.style &&
+              result.index.anchors.find(anchor => anchor.anchorId === event.anchorId)?.pageIndex! <= page.index)
+            const event = candidates[candidates.length - 1]
+            if (!event && page.blank && page.displayNumber === base) continue
+            if (!event || declaration.separator === null ||
+              page.displayNumber !== formatWordChapterComposite(event.counter, base, declaration.separator, event.label)) throw new Error('Measured chapter label disagrees with source numbering')
+            measured.chapters.push({ section: page.sectionIndex, page: page.index, counter: event.counter })
+          } else if (page.displayNumber !== base) throw new Error('Measured page label disagrees with source section numbering')
+        }
         const stories = (root?.wordStoryFields as { stories?: Array<{
           scope: unknown; fields: { fields: Array<{ id: string; kind: string; instruction: string }> }
         }> } | null)?.stories ?? []
@@ -136,23 +207,51 @@ export function createMeasuredStoryFieldProvider(options: {
         })
         const field = story?.fields.fields.find(item => item.id === operation.id)
         if (!field) throw new Error('Measured field is outside its trusted captured story scope')
-        if (field.kind === 'numPages') measured.fields.push({ fieldId: field.id, cached: String(result.index.pageCount) })
-        else if (field.kind === 'page') {
+        // A field's own `\*` number-format switch overrides the section display
+        // format; the raw measured number is carried alongside the formatted
+        // string so preparation can re-derive it exactly.
+        const fieldFormat = field.kind === 'page' || field.kind === 'numPages' ? parseFieldNumberFormat(field.instruction) : null
+        if (field.kind === 'numPages') {
+          const count = result.index.pageCount
+          measured.fields.push({ fieldId: field.id,
+            cached: fieldFormat ? formatWordPageNumber(count, fieldFormat) : String(count), page: count })
+        } else if (field.kind === 'page') {
           const pages = measuredStoryOccurrencePages(result.index.pages, root ?? {}, operation.scope)
           if (!pages.length) throw new Error('PAGE story has no measured occurrence')
-          // One persisted cache cannot truthfully claim several different
-          // repeated story PAGE values; ambiguous occurrences still refuse.
-          const labels = new Set(pages.map(page => page.displayNumber))
-          if (labels.size !== 1) throw new Error('Repeated story PAGE values require per-page occurrence selection')
-          measured.fields.push({ fieldId: field.id, cached: pages[0].displayNumber })
-        } else if (field.kind === 'toc') {
-          const levels = parseTocLevels(field.instruction)
-          const headings = result.index.anchors.filter(anchor => anchor.kind === 'heading' &&
-            anchor.level !== undefined && anchor.level >= levels.from && anchor.level <= levels.to)
-          if (headings.some(anchor => anchor.displayNumber !== String(anchor.pageNumber))) {
-            throw new Error('Formatted/chapter TOC page columns are not yet modeled by the verified cache contract')
+          // A field-level number format and a section chapter composite cannot
+          // be combined provably (the composite prefix is not re-derivable
+          // from the raw page number), so the combination refuses.
+          if (fieldFormat && pages.some(page => sectionCatalog.sections[page.sectionIndex]?.pageNumberingChapter)) {
+            throw new Error('A field number-format switch on a chapter-composite page is not modeled')
           }
-          measured.tocPages = headings.map((anchor, index) => ({ heading: index + 1, page: anchor.pageNumber }))
+          // One persisted cache cannot truthfully claim several different
+          // repeated story PAGE values; the refusal carries every measured
+          // occurrence as evidence instead of guessing one.
+          const occurrences = storyPageOccurrences(pages, fieldFormat)
+          const labels = new Set(occurrences.map(occurrence => occurrence.label))
+          if (labels.size !== 1) {
+            throw new Error('Repeated story PAGE values require per-page occurrence selection: ' +
+              occurrences.map(occurrence => `page ${occurrence.page} (section ${occurrence.section}) = ${occurrence.label}`).join(', '))
+          }
+          measured.fields.push({ fieldId: field.id, cached: occurrences[0].label, page: pages[0].pageNumber })
+        } else if (field.kind === 'toc') {
+          // The full parsed instruction (`\o` window, `\t` style mappings,
+          // `\b` bookmark scope) defines the entry selection; `\n` variants
+          // only affect which entries carry a page column, which preparation
+          // verifies, so the payload always carries every selected entry.
+          const toc = parseTocInstruction(field.instruction)
+          const source = sourceTocEntries(parts, tocHeadingSelection(toc))
+          const headings = result.index.anchors.filter(anchor => anchor.kind === 'heading' &&
+            anchor.level !== undefined && source.some(heading => heading.anchorId === anchor.anchorId))
+          if (headings.length !== source.length || source.some(heading => {
+            const matches = headings.filter(anchor => anchor.anchorId === heading.anchorId && anchor.level === heading.level &&
+              anchor.textPreview === heading.label.split(/\s+/).filter(Boolean).slice(0, 8).join(' '))
+            return matches.length !== 1
+          })) throw new Error('Measured TOC headings do not correspond exactly to captured source headings')
+          measured.tocPages = source.map((heading, index) => {
+            const anchor = headings.find(item => item.anchorId === heading.anchorId)!
+            return { heading: index + 1, page: anchor.pageNumber, displayNumber: anchor.displayNumber, level: heading.level }
+          })
         } else throw new Error('Reference fields use captured bookmark proofs, not page measurements')
         if (!isWordMeasuredLayout(measured)) throw new Error('Invalid main-assembled field measurement')
         return measured

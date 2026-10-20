@@ -98,7 +98,7 @@ export async function renderMeasuredPdf(html: string): Promise<Buffer> {
   let timer: ReturnType<typeof setTimeout>
   const deadline = new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('Measured PDF export timed out')), 30000) })
   try {
-    await Promise.race([window.loadURL(`data:text/html;base64,${Buffer.from(html).toString('base64')}`), deadline])
+    await Promise.race([window.loadURL(`data:text/html;charset=utf-8;base64,${Buffer.from(html, 'utf8').toString('base64')}`), deadline])
     await Promise.race([window.webContents.executeJavaScript(`(async () => {
       await document.fonts.ready;
       await Promise.all(Array.from(document.images).map(image => image.complete ? Promise.resolve() :

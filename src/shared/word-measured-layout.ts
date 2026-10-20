@@ -47,18 +47,36 @@ export interface WordMeasuredFieldValue {
   fieldId: string
   /** Final display string (already formatted for the field's section). */
   cached: string
+  /**
+   * Raw measured source number: the page counter for `PAGE`, the physical
+   * page count for `NUMPAGES`. Optional for legacy producers; when present it
+   * lets preparation re-derive a field whose instruction carries its own
+   * number-format switch (`\* roman`, …) instead of trusting the payload's
+   * already-formatted string. Bounded by {@link WORD_MEASURED_PAGE_MAX}.
+   */
+  page?: number
 }
 
 /** Measured 1-based page number of the heading at 1-based ordinal `heading`. */
 export interface WordMeasuredTocPage {
   heading: number
   page: number
+  /** Exact measured section/chapter-formatted label; omitted by legacy producers. */
+  displayNumber?: string
+  /**
+   * Effective TOC level of the heading (window or `\t` mapping), when the
+   * producer resolved it. Preparation cross-checks it against the derived
+   * selection, so a payload measured against a different selection refuses.
+   */
+  level?: number
 }
 
 /** Layout-resolved chapter counter of one section (0-based section index). */
 export interface WordMeasuredChapterCounter {
   section: number
   counter: number
+  /** Physical page index. Omitted only by legacy section-only producers. */
+  page?: number
 }
 
 export interface WordMeasuredLayout {
@@ -80,29 +98,36 @@ const isDisplayString = (value: unknown): value is string =>
 export const isWordMeasuredFieldValue = (value: unknown): value is WordMeasuredFieldValue => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const entry = value as Record<string, unknown>
-  return Object.keys(entry).every(key => ['fieldId', 'cached'].includes(key)) &&
+  return Object.keys(entry).every(key => ['fieldId', 'cached', 'page'].includes(key)) &&
     typeof entry.fieldId === 'string' && FIELD_ID_RE.test(entry.fieldId) &&
-    isDisplayString(entry.cached)
+    isDisplayString(entry.cached) &&
+    (entry.page === undefined || (Number.isInteger(entry.page) &&
+      (entry.page as number) >= 0 && (entry.page as number) <= WORD_MEASURED_PAGE_MAX))
 }
 
 export const isWordMeasuredTocPage = (value: unknown): value is WordMeasuredTocPage => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const entry = value as Record<string, unknown>
-  return Object.keys(entry).every(key => ['heading', 'page'].includes(key)) &&
+  return Object.keys(entry).every(key => ['heading', 'page', 'displayNumber', 'level'].includes(key)) &&
     Number.isInteger(entry.heading) && (entry.heading as number) >= 1 &&
     (entry.heading as number) <= WORD_MEASURED_LAYOUT_MAX_TOC_PAGES &&
     Number.isInteger(entry.page) && (entry.page as number) >= 0 &&
-    (entry.page as number) <= WORD_MEASURED_PAGE_MAX
+    (entry.page as number) <= WORD_MEASURED_PAGE_MAX &&
+    (entry.displayNumber === undefined || (typeof entry.displayNumber === 'string' &&
+      entry.displayNumber.length > 0 && entry.displayNumber.length <= 72 && !CONTROL_RE.test(entry.displayNumber))) &&
+    (entry.level === undefined || (Number.isInteger(entry.level) &&
+      (entry.level as number) >= 1 && (entry.level as number) <= 9))
 }
 
 export const isWordMeasuredChapterCounter = (value: unknown): value is WordMeasuredChapterCounter => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const entry = value as Record<string, unknown>
-  return Object.keys(entry).every(key => ['section', 'counter'].includes(key)) &&
+  return Object.keys(entry).every(key => ['section', 'counter', 'page'].includes(key)) &&
     Number.isInteger(entry.section) && (entry.section as number) >= 0 &&
     (entry.section as number) < WORD_SECTIONS_MAX_SECTIONS &&
     Number.isInteger(entry.counter) && (entry.counter as number) >= 1 &&
-    (entry.counter as number) <= WORD_MEASURED_CHAPTER_MAX
+    (entry.counter as number) <= WORD_MEASURED_CHAPTER_MAX &&
+    (entry.page === undefined || (Number.isInteger(entry.page) && (entry.page as number) >= 0 && (entry.page as number) < 500))
 }
 
 export function isWordMeasuredLayout(value: unknown): value is WordMeasuredLayout {
@@ -118,9 +143,12 @@ export function isWordMeasuredLayout(value: unknown): value is WordMeasuredLayou
   if (!Array.isArray(layout.tocPages) || layout.tocPages.length > WORD_MEASURED_LAYOUT_MAX_TOC_PAGES ||
     !layout.tocPages.every(isWordMeasuredTocPage) ||
     new Set(layout.tocPages.map(entry => entry.heading)).size !== layout.tocPages.length) return false
-  if (!Array.isArray(layout.chapters) || layout.chapters.length > WORD_SECTIONS_MAX_SECTIONS ||
+  if (!Array.isArray(layout.chapters) || layout.chapters.length > Math.max(500, WORD_SECTIONS_MAX_SECTIONS) ||
     !layout.chapters.every(isWordMeasuredChapterCounter) ||
-    new Set(layout.chapters.map(entry => entry.section)).size !== layout.chapters.length) return false
+    new Set(layout.chapters.map(entry => `${entry.section}:${entry.page ?? 'section'}`)).size !== layout.chapters.length) return false
+  const chapters = layout.chapters
+  if (chapters.some(entry => chapters.some(other => other.section === entry.section &&
+    (other.page === undefined) !== (entry.page === undefined)))) return false
   return true
 }
 

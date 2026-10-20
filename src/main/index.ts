@@ -9,6 +9,7 @@ import type { DocumentSnapshot } from '../shared/document-sidecar'
 import { VcsEngine } from './vcs-engine'
 import { createDocumentVcs, currentDocumentVcsId } from './document-vcs'
 import { canonicalModelHTML } from './canonical-model'
+import { assertCanonicalHistoryContent } from './canonical-history-content'
 import { verifyCanonicalAssets } from './asset-verification'
 import { backupService } from './backup-service'
 import { RecoveryJournal } from './recovery-journal'
@@ -31,7 +32,9 @@ import { PluginEngine, type PluginManifest } from './plugin-engine'
 import { readFile, writeFile, mkdir, readdir, unlink } from 'fs/promises'
 import { createHash } from 'crypto'
 import { PreparedMutationStore } from './ooxml/prepared-mutation-store'
-import { prepareOoxmlMutation, cancelOoxmlMutation } from './ooxml/prepared-mutation-pipeline'
+import { prepareOoxmlMutation, cancelOoxmlMutation, materializeLogicalSource } from './ooxml/prepared-mutation-pipeline'
+import { renderSourceOwnedStoryPreview } from './ooxml/story-preview'
+import { projectSourceNumberingLayout } from './ooxml/numbering-layout-projection'
 import { createMeasuredStoryFieldProvider } from './ooxml/measured-story-field-provider'
 import { readRichStoryCatalogs } from './ooxml/rich-story-integration'
 import { readZipParts } from './ooxml-zip'
@@ -657,7 +660,7 @@ function stopAutoSave(): void {
 // IPC handlers — VCS
 ipcMain.handle('vcs-commit', wrapIpcHandler(async (_e, message: string, content: string, model?: Record<string, unknown>) => {
   if (model !== undefined) {
-    if (canonicalModelHTML(model) !== content) throw new Error('Canonical version snapshot does not match the editor content')
+    assertCanonicalHistoryContent(model, content, 'Canonical version snapshot does not match the editor content')
     await verifyCanonicalAssets(model)
   }
   return vcsEngine.commit(message, content, model)
@@ -762,7 +765,7 @@ ipcMain.handle('vcs-graph-lanes', wrapIpcHandler(async () => {
 ipcMain.handle('vcs-stash-push', wrapIpcHandler(async (_e, message?: string, content?: string, model?: Record<string, unknown>) => {
   if (content !== undefined && (typeof content !== 'string' || content.length > 2 * 1024 * 1024)) throw new Error('Invalid stash content')
   if (model !== undefined) {
-    if (canonicalModelHTML(model) !== content) throw new Error('Canonical stash does not match the editor content')
+    assertCanonicalHistoryContent(model, content, 'Canonical stash does not match the editor content')
     await verifyCanonicalAssets(model)
   }
   return vcsEngine.stashPush(message, content, model)
@@ -1808,6 +1811,60 @@ ipcMain.handle('backend-structured-edit', wrapIpcHandler(async (_event, request:
 // internal candidate staging), apply (save staged candidate to a NEW file),
 // cancel (drop pending/staged state). Plain JSON only — bytes and paths never
 // cross the boundary as authority.
+ipcMain.handle('ooxml-numbering-layout', wrapIpcHandler(async (event, identity: unknown) => {
+  const documentId = vcsScope.getStore(), current = docStore.getCurrentFilePath()
+  if (!documentId || !current || !/\.docx$/i.test(current) || typeof identity !== 'string' || identity.length > 32 * 1024 * 1024) {
+    throw new Error('Numbering layout requires the selected Word snapshot')
+  }
+  await fileCapabilities.assert(event.sender.id, current, 'read')
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  if (!snapshot?.model || JSON.stringify(snapshot.model) !== identity) throw new Error('Numbering layout snapshot changed')
+  await preparedMutationsReady
+  const physical = await readFile(current), hash = createHash('sha256').update(physical).digest('hex')
+  const staged = preparedMutations.accepted(documentId)
+  if (staged && (staged.sourcePath !== current || staged.physicalHash !== hash)) throw new Error('Numbering layout source changed')
+  const captured = staged ? { hash: staged.candidateHash, baseline: staged.targetModel, derived: staged.derived } : docStore.capturedWordBaseline(current)
+  if (!captured || (!staged && captured.hash !== hash)) throw new Error('Numbering layout source changed; reopen the document')
+  const logical = materializeLogicalSource({ sourceBytes: staged?.candidateBytes ?? physical,
+    trustedBaseline: captured.baseline, currentModel: snapshot.model, priorDerived: captured.derived })
+  const projection = projectSourceNumberingLayout(readZipParts(logical.bytes), logical.model)
+  const after = await editorDocumentTransport.readSnapshot(documentId)
+  if (docStore.getCurrentFilePath() !== current || JSON.stringify(after?.model) !== identity ||
+    staged?.candidateHash !== preparedMutations.accepted(documentId)?.candidateHash ||
+    createHash('sha256').update(await readFile(current)).digest('hex') !== hash) throw new Error('Numbering layout changed during resolution')
+  return { ...projection, modelIdentity: identity }
+}))
+ipcMain.handle('ooxml-story-preview', wrapIpcHandler(async (event, identity: unknown) => {
+  const documentId = vcsScope.getStore()
+  const current = docStore.getCurrentFilePath()
+  if (!documentId || !current || !/\.docx$/i.test(current) || typeof identity !== 'string' || identity.length > 16 * 1024 * 1024) {
+    throw new Error('Story preview requires a selected Word source and exact story identity')
+  }
+  await fileCapabilities.assert(event.sender.id, current, 'read')
+  const snapshot = await editorDocumentTransport.readSnapshot(documentId)
+  if (!snapshot?.model || JSON.stringify((snapshot.model.attrs as Record<string, unknown> | undefined)?.wordStories) !== identity) throw new Error('Story preview document changed')
+  const modelIdentity = JSON.stringify(snapshot.model)
+  await preparedMutationsReady
+  const physicalBytes = await readFile(current)
+  const physicalHash = createHash('sha256').update(physicalBytes).digest('hex')
+  const staged = preparedMutations.accepted(documentId)
+  if (staged && (staged.sourcePath !== current || staged.physicalHash !== physicalHash)) throw new Error('Story preview staged source changed')
+  const captured = staged
+    ? { hash: staged.candidateHash, baseline: staged.targetModel, derived: staged.derived }
+    : docStore.capturedWordBaseline(current)
+  if (!captured || (!staged && captured.hash !== physicalHash)) throw new Error('Story preview source changed; reopen the document')
+  const logical = materializeLogicalSource({
+    sourceBytes: staged?.candidateBytes ?? physicalBytes, trustedBaseline: captured.baseline,
+    currentModel: snapshot.model, priorDerived: captured.derived
+  })
+  const result = renderSourceOwnedStoryPreview(readZipParts(logical.bytes), (snapshot.model.attrs as Record<string, unknown> | undefined)?.wordStories,
+    createHash('sha256').update(logical.bytes).digest('hex'))
+  const after = await editorDocumentTransport.readSnapshot(documentId)
+  if (docStore.getCurrentFilePath() !== current || JSON.stringify(after?.model) !== modelIdentity ||
+    preparedMutations.accepted(documentId)?.candidateHash !== staged?.candidateHash ||
+    createHash('sha256').update(await readFile(current)).digest('hex') !== physicalHash) throw new Error('Story preview changed during resolution')
+  return result
+}))
 ipcMain.handle('ooxml-story-catalogs', wrapIpcHandler(async event => {
   const documentId = vcsScope.getStore()
   if (!documentId) throw new Error('Rich story catalogs require explicit document scope')
@@ -2450,12 +2507,8 @@ app.whenReady().then(async () => {
     optimizer.watchWindowShortcuts(window)
   })
 
-  // Pre-warm mammoth library for faster DOCX opens
-  try {
-    await import('mammoth')
-  } catch (err) {
-    console.warn('Failed to pre-warm mammoth:', err)
-  }
+  // DOCX opening is fully native (`importWordFidelity` via the DocumentStore);
+  // no legacy HTML converter is pre-warmed or loaded at startup.
 
   createWindow()
   agentBridge.setMainWindow(mainWindow!)

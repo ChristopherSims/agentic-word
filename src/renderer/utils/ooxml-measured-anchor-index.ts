@@ -101,8 +101,11 @@ function parseFragmentAnchors(html: string): FragmentAnchor[] {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
   for (const stripped of Array.from(doc.querySelectorAll(STRIP_BEFORE_SCAN))) stripped.remove()
   const anchors: FragmentAnchor[] = []
-  const preview = (element: Element) =>
-    (element.textContent || '').split(/\s+/).filter(Boolean).slice(0, PREVIEW_WORDS).join(' ')
+  const preview = (element: Element) => {
+    const copy = element.cloneNode(true) as Element
+    for (const br of Array.from(copy.querySelectorAll('br'))) br.replaceWith(doc.createTextNode(' '))
+    return (copy.textContent || '').split(/\s+/).filter(Boolean).slice(0, PREVIEW_WORDS).join(' ')
+  }
   let headingOrdinal = 0
   for (const element of Array.from(doc.body.querySelectorAll('h1,h2,h3,h4,h5,h6,[data-word-measured-heading],[data-bookmark],a[name],[id]'))) {
     const tag = element.tagName.toLowerCase()
@@ -110,7 +113,7 @@ function parseFragmentAnchors(html: string): FragmentAnchor[] {
     const nativeLevel = projectedLevel !== null && /^[1-9]$/.test(projectedLevel) ? Number(projectedLevel) : null
     if (/^h[1-6]$/.test(tag) || nativeLevel !== null) {
       headingOrdinal += 1
-      const named = element.getAttribute('data-bookmark') || element.getAttribute('id')
+      const named = element.getAttribute('data-word-measured-id') || element.getAttribute('data-bookmark') || element.getAttribute('id')
       anchors.push({
         anchorId: named || `heading:${headingOrdinal}`,
         kind: 'heading', level: nativeLevel ?? Number(tag[1]), textPreview: preview(element)

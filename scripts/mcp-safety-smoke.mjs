@@ -64,7 +64,7 @@ try {
   writeFileSync(docxPath, await Packer.toBuffer(new Document({ sections: [{ children: [new Paragraph('DOCX loaded')] }] })))
   const docx = client(docxPath)
   assert.match((await docx.tool('document_read')).result.content[0].text, /DOCX loaded/)
-  console.log('PASS: built Node CLI loads DOCX through Mammoth without Electron')
+  console.log('PASS: built Node CLI loads DOCX through the native importer without Electron')
   console.log('MCP SAFETY SMOKE PASSED')
 } finally {
   await Promise.all(children.map((child) => new Promise((resolve) => {

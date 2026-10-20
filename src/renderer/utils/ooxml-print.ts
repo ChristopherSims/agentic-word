@@ -37,6 +37,7 @@ import {
   stripRemoteLayoutContent, wordOffsetOfElement
 } from './ooxml-layout-dom'
 import { assertPrintDocumentBudget } from './ooxml-print-validation'
+import type { WordNumberingLayoutProjection } from '../../shared/word-numbering-layout'
 
 export interface OoxmlPaginateOptions {
   sections: OoxmlLayoutSection[]
@@ -54,6 +55,8 @@ export interface OoxmlPaginateOptions {
   maxReflowIterations?: number
   storySectionRule?: 'firstOnPage' | 'lastOnPage'
   timeoutMs?: number
+  /** Main-owned per-section note policies; require stamped source occurrences. */
+  noteNumbering?: WordNumberingLayoutProjection['notePolicies']
 }
 
 export interface OoxmlFlowResult {
@@ -159,6 +162,14 @@ interface PackPiece {
  * frame CSP blocks anything left.
  */
 export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Promise<OoxmlPaginationResult> {
+  if (options.noteNumbering) {
+    const { paginateRestartedNotes } = await import('./note-restart-layout')
+    return paginateRestartedNotes(options, paginateOoxmlSectionsOnce)
+  }
+  return paginateOoxmlSectionsOnce(options)
+}
+
+async function paginateOoxmlSectionsOnce(options: OoxmlPaginateOptions): Promise<OoxmlPaginationResult> {
   const signal = options.signal
   if (signal?.aborted) throw signal.reason ?? new Error('Page layout cancelled')
   validateLayoutSections(options.sections)
@@ -235,7 +246,8 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
     const last = preparedSections[preparedSections.length - 1]
     const endnoteHtml = `<div class="ooxml-endnotes">` + endnotePlan.ordered.map(note =>
       `<div class="ooxml-note" data-ooxml-endnote-entry="${escapeAttr(note.id)}">${note.html}</div>`).join('') + `</div>`
-    allSections.push({ contentHtml: endnoteHtml, geometry: last.geometry, startType: 'nextPage' })
+    allSections.push({ contentHtml: endnoteHtml, geometry: last.geometry, startType: 'nextPage',
+      pageNumberFormat: last.pageNumberFormat })
     flows.push({ sectionIndexes: [allSections.length - 1], geometry: last.geometry, mergedContinuous: false, synthetic: 'endnotes' })
     warnings.push({
       code: 'endnotes-collected',
@@ -1167,7 +1179,7 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
           Array.from({ length: slotSpec!.perPage }, (_, column) => measuredFlow.packedColumns![page]?.[column] ?? ''))
         : undefined
       return {
-        sectionIndexes: [...flow.sectionIndexes],
+        sectionIndexes: flow.synthetic === 'endnotes' ? [preparedSections.length - 1] : [...flow.sectionIndexes],
         geometryPx: geometryToPx(flow.geometry),
         columns: flowColumnGeometries[flowIndex] ?? undefined,
         noteReservationPx: state[flowIndex].uniform,
@@ -1181,7 +1193,9 @@ export async function paginateOoxmlSections(options: OoxmlPaginateOptions): Prom
       }
     })
     return {
-      pages: planned.pages.map(page => ({ ...page, footnoteIds: page.blank ? [] : pageNotes.get(page.index) || [] })),
+      pages: planned.pages.map(page => ({ ...page,
+        ...(flows[page.flowIndex]?.synthetic === 'endnotes' ? { sectionIndex: preparedSections.length - 1, isFirstOfSection: false } : {}),
+        footnoteIds: page.blank ? [] : pageNotes.get(page.index) || [] })),
       flows: flowResults,
       notes: [...footnotes, ...endnotePlan.ordered].map(note => ({
         ...note,

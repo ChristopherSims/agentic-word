@@ -3,12 +3,17 @@ import { canonicalModelJSON } from './canonical-model'
 import { writeZipParts } from './ooxml-zip'
 import { OoxmlPackage } from './ooxml/package-store'
 import { bindSource } from './ooxml/source-map'
-import { attribute, children, name, find, text, raw, escapeXml, parseXml, assertXmlText, namespace, type XmlNode } from './ooxml/xml'
+import { attribute, children, name, find, text, raw, escapeXml, parseXml, assertXmlText, namespace, WORD_NAMESPACES, type XmlNode } from './ooxml/xml'
 import { importRunStyle, normalizedStyle, styleChanges, type RunMark } from './ooxml/run-format'
 import { importRunHighlight, normalizedHighlight, highlightChanges, WORD_HIGHLIGHT_PALETTE } from './ooxml/run-highlight'
 import { importRunLanguage, normalizedLanguage, languageChanges } from './ooxml/run-language'
 import { importParagraphFormat, paragraphFormatChanges, scalarProperty } from './ooxml/paragraph-format'
+import { bodyTabContextForNode, bodyTabDecimalContextForNode, bodyTabDefaultContextForNode, bodyTabResolver, provenBodyTabStops, unprovenBodyTabBars, tabPayload, type WordBodyTabProof, type WordBodyTabSourceResolver } from './ooxml/body-tabs-source'
 import type { WordParagraphFormat, WordPageLayout } from '../shared/word-formatting'
+import { isWordBodyTabContext } from '../shared/word-body-tab-context'
+import { isWordBodyTabDefaultContext } from '../shared/word-body-tab-defaults'
+import { isWordBodyTabDecimalContext, isWordBodyTabDecimalProfile, type WordBodyTabDecimalProfile } from '../shared/word-body-tab-decimal'
+import type { WordStyleDisplay } from '../shared/ooxml-style-metadata'
 import { ensureNamedStyle } from './ooxml/styles'
 import { importPageLayout, renderPageLayout } from './ooxml/page-layout'
 import { posix } from 'path'
@@ -28,6 +33,14 @@ import {
   computeInheritedNumberingLabels, ensureNumberingPart, paragraphNumberingFragment, readNumberingCatalog, readParagraphNumbering
 } from './ooxml/numbering'
 import { importComplexTable, compileComplexTable, type ComplexTableAdapters } from './ooxml/complex-tables'
+import {
+  importObjectParagraph, compileObjectParagraphParts, applyObjectSidePartUpdates,
+  applyCompiledObjectBindings, isObjectParagraphNode, comparableObjectParagraph,
+  objectParagraphModeledText, withoutVolatileObjectCapture,
+  rebaseObjectParagraph, type ObjectParagraphPublication,
+  isStructuralObjectSource,
+  type ObjectParagraphAdapters, type ObjectSidePartUpdate
+} from './ooxml/inline-objects'
 import { importImageBlock, compileImageEdit, renderNewImageParagraph, type ImagePackageContext } from './ooxml/images'
 import { noteReference, renderNoteReferenceRun, type NoteAdapters, type ImportedNotes } from './ooxml/notes'
 import {
@@ -86,7 +99,26 @@ const withoutNoteMark = (block: XmlNode): XmlNode => {
   return { ...block, children: children(block).filter(node => node !== runs[0]) } as XmlNode
 }
 type NoteReferenceIds = Record<WordNoteKind, Map<number, string>>
-function inlineModel(block: XmlNode, noteIds?: NoteReferenceIds | null): ModelNode[] {
+/**
+ * Classify a w:br payload. 'line' breaks keep the legacy hardBreak semantics
+ * (no w:type or textWrapping, attributes tolerated exactly as before). 'page'
+ * breaks map to the inlinePageBreak atom, but only when w:type is their ONLY
+ * attribute (w:clear and unknown or unbound attributes refuse) and only where
+ * the caller opted in — ordinary body paragraphs. Column breaks and unknown
+ * break types never flatten into line breaks: the paragraph stays preserved.
+ */
+function breakKind(node: XmlNode): 'line' | 'page' | null {
+  if (name(node) !== 'w:br') return null
+  const type = attribute(node, 'type')
+  if (type === undefined || type === 'textWrapping') return 'line'
+  if (type !== 'page') return null
+  const extra = 'attribs' in node && Object.keys(node.attribs).some(key => {
+    const pieces = key.split(':')
+    return !(pieces.length === 2 && pieces[1] === 'type' && WORD_NAMESPACES.has(namespace(node, pieces[0]) || ''))
+  })
+  return extra ? null : 'page'
+}
+function inlineModel(block: XmlNode, noteIds?: NoteReferenceIds | null, allowInlinePageBreak = false): ModelNode[] {
   return children(block).filter(node => name(node) === 'w:r').flatMap(run => {
     const reference = noteRun(run)
     if (reference) {
@@ -96,9 +128,16 @@ function inlineModel(block: XmlNode, noteIds?: NoteReferenceIds | null): ModelNo
       return [{ type: 'footnoteReference', attrs: { id, number: reference.noteId, content: '' } }]
     }
     const marks = directMarks(run)
-    return children(run).filter(node => ['w:t', 'w:br'].includes(name(node))).map<ModelNode>(node => name(node) === 'w:br'
-      ? { type: 'hardBreak', ...(marks.length ? { marks } : {}) }
-      : { type: 'text', text: text(node), ...(marks.length ? { marks } : {}) }).filter(node => node.type !== 'text' || !!node.text)
+    return children(run).filter(node => ['w:t', 'w:br', 'w:tab'].includes(name(node))).map<ModelNode>(node => {
+      // editable() admits a w:tab payload only with proven explicit stops.
+      if (name(node) === 'w:tab') return { type: 'wordTab', ...(marks.length ? { marks } : {}) }
+      if (name(node) !== 'w:br') return { type: 'text', text: text(node), ...(marks.length ? { marks } : {}) }
+      const kind = breakKind(node)
+      if (kind === 'page' && allowInlinePageBreak) return { type: 'inlinePageBreak', ...(marks.length ? { marks } : {}) }
+      // editable() gates unsupported break payloads first; never flatten one.
+      if (kind !== 'line') throw new Error('Unsupported Word break payload')
+      return { type: 'hardBreak', ...(marks.length ? { marks } : {}) }
+    }).filter(node => node.type !== 'text' || !!node.text)
   })
 }
 const digest = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex')
@@ -196,7 +235,8 @@ function importStories(source: ReturnType<typeof partsFor>): WordStories | null 
       blocks.map(block => ({ type: 'paragraph', attrs: { blockId: randomUUID(), ...paragraphAttributes(block) }, content: inlineModel(block) })) :
       [{ type: 'paragraph', attrs: { blockId: randomUUID() } }] }) : null
     if (blocks.some(block => name(block) === 'w:tbl' || find(block, 'w:drawing').length ||
-      find(block, 'w:pStyle').length || find(block, 'w:numPr').length)) {
+      find(block, 'w:pStyle').length || find(block, 'w:rStyle').length || find(block, 'w:tabs').length || find(block, 'w:tab').length || find(block, 'w:numPr').length ||
+      find(block, 'w:fldSimple').length || find(block, 'w:fldChar').length)) {
       try {
         const rels = source.parts.find(item => item.name === `word/_rels/${partName.slice(5)}.rels`)
         model = importRichWordStoryPart(part.data, rels?.data.toString('utf8') ?? null,
@@ -219,7 +259,8 @@ function importStories(source: ReturnType<typeof partsFor>): WordStories | null 
 /** Only plain-text runs are editable; all XML properties remain in the package.
  *  When `noteIds` is supplied (trusted mapping from the note-story import), a run
  *  whose only payload is a resolvable footnote/endnote reference is also editable. */
-function editable(block: XmlNode, allowSection = false, noteIds?: NoteReferenceIds | null): boolean {
+function editable(block: XmlNode, allowSection = false, noteIds?: NoteReferenceIds | null, allowInlinePageBreak = false,
+  tabProof?: WordBodyTabProof | null): boolean {
   if (name(block) !== 'w:p') return false
   if (children(block).some(node => !name(node) && !(node.type === 'text' && !node.data.trim()))) return false
   const p = children(block).filter(node => name(node))
@@ -228,12 +269,20 @@ function editable(block: XmlNode, allowSection = false, noteIds?: NoteReferenceI
   // Plain w:numPr (ilvl/numId scalars only) is editable; numbering-change
   // metadata and other numPr content stays preservation-only.
   if (readParagraphNumbering(children(block).find(node => name(node) === 'w:pPr')) === undefined) return false
-  return p.filter(node => name(node) === 'w:r').every(run => {
+  const runs = p.filter(node => name(node) === 'w:r')
+  // Modeled tab characters need proven explicit LEFT/RIGHT/CENTER stops
+  // (ordinary body paragraphs only; the kinds may mix per stop, leaders
+  // limited to none/dot/hyphen/underscore/middleDot) and never mix with inline
+  // page breaks; every other tab context stays source-preserved.
+  if (runs.some(run => children(run).some(node => name(node) === 'w:tab')) &&
+    (!tabProof || find(block, 'w:br').some(node => breakKind(node) === 'page'))) return false
+  return runs.every(run => {
     const reference = noteRun(run)
     if (reference) return !!noteIds?.[reference.kind]?.has(reference.noteId)
     return children(run).every(node =>
       name(node) === 'w:rPr' || (name(node) === 'w:t' && children(node).every(child => child.type === 'text')) ||
-      (name(node) === 'w:br' && (!attribute(node, 'type') || attribute(node, 'type') === 'textWrapping')) ||
+      (breakKind(node) === 'line' || (allowInlinePageBreak && breakKind(node) === 'page')) ||
+      (!!tabProof && tabPayload(node)) ||
       (node.type === 'text' && !node.data.trim()))
   })
 }
@@ -262,8 +311,71 @@ function paragraphAttributes(block: XmlNode): Record<string, unknown> {
   if (value && ['left', 'right', 'center', 'both'].includes(value)) attrs.textAlign = value === 'both' ? 'justify' : value
   return attrs
 }
+/**
+ * Independently re-prove a paragraph's derived body-tab contexts against the
+ * captured source on every compile. A context is derived display metadata and
+ * never grants tab ownership: a forged, stale, style-mismatched or
+ * source-mismatched context refuses instead of being trusted or flattened. The
+ * decimal context additionally re-reads the verified host profile and requires
+ * the captured paragraph to actually carry an active decimal target.
+ */
+function verifyBodyTabContext(parts: Array<{ name: string; data: Buffer }>, node: ModelNode,
+  block: XmlNode | undefined): void {
+  const display = node.attrs?.wordStyleDisplay
+  if (!display || typeof display !== 'object' || Array.isArray(display)) return
+  const record = display as Record<string, unknown>
+  const styleId = typeof node.attrs?.wordStyleId === 'string' ? node.attrs.wordStyleId : null
+  const resolver = bodyTabResolver(parts)
+  if (record.bodyTabs !== undefined) {
+    const context = record.bodyTabs
+    if (!isWordBodyTabContext(context)) throw new Error('Invalid Word body tab context')
+    if (context.paragraphStyleId !== styleId) throw new Error('Word body tab context style binding changed')
+    const inherited = resolver.inherited(styleId)
+    if (!inherited || inherited.stylesChecksum === null || inherited.stylesChecksum !== context.stylesChecksum) {
+      throw new Error('Stale or foreign Word body tab context')
+    }
+    if (JSON.stringify(inherited.stops) !== JSON.stringify(context.inheritedStops)) {
+      throw new Error('Word body tab context does not match the captured styles')
+    }
+  }
+  if (record.bodyTabDefaults !== undefined) {
+    const context = record.bodyTabDefaults
+    if (!isWordBodyTabDefaultContext(context)) throw new Error('Invalid Word body tab default context')
+    if (context.paragraphStyleId !== styleId) throw new Error('Word body tab default context style binding changed')
+    const defaults = resolver.defaults
+    if (!defaults || defaults.intervalTwips !== context.intervalTwips ||
+      defaults.settingsChecksum !== context.settingsChecksum) {
+      throw new Error('Stale or foreign Word body tab default context')
+    }
+    const inherited = resolver.inherited(styleId)
+    if (!inherited || inherited.stylesChecksum !== context.stylesChecksum) {
+      throw new Error('Stale or foreign Word body tab default context')
+    }
+  }
+  if (record.bodyTabDecimal !== undefined) {
+    const context = record.bodyTabDecimal
+    if (!isWordBodyTabDecimalContext(context)) throw new Error('Invalid Word body tab decimal context')
+    if (context.paragraphStyleId !== styleId) throw new Error('Word body tab decimal context style binding changed')
+    // The host profile is re-read fresh on this compile (never reused from
+    // import), so a locale change, a forged id or an unknown host refuses.
+    const profile = resolver.decimalProfile
+    if (!profile || profile.profileId !== context.profileId) {
+      throw new Error('Stale or foreign Word body tab decimal context')
+    }
+    const inherited = resolver.inherited(styleId)
+    if (!inherited || inherited.stylesChecksum !== context.stylesChecksum) {
+      throw new Error('Stale or foreign Word body tab decimal context')
+    }
+    // The context is only meaningful when the captured paragraph really has an
+    // active (post-clear) decimal target: metadata never grants ownership.
+    const proof = block ? provenBodyTabStops(block, resolver) : null
+    if (!proof || !proof.decimalStops.length) {
+      throw new Error('Word body tab decimal context does not match the captured source')
+    }
+  }
+}
 /** Rectangular plain-run tables are editable without regenerating table/cell properties. */
-function tableModel(block: XmlNode, index: number): ModelNode | null {
+function tableModel(block: XmlNode, index: number, objectInline?: (paragraph: XmlNode) => ModelNode[] | null): ModelNode | null {
   if (name(block) !== 'w:tbl' || children(block).some(node =>
     !['w:tblPr', 'w:tblGrid', 'w:tr'].includes(name(node)) && !(node.type === 'text' && !node.data.trim()))) return null
   const rows = children(block).filter(node => name(node) === 'w:tr')
@@ -284,11 +396,11 @@ function tableModel(block: XmlNode, index: number): ModelNode | null {
       if (find(cell, 'w:gridSpan').some(span => attribute(span, 'val') !== '1') || find(cell, 'w:vMerge').length || find(cell, 'w:hMerge').length) return null
       if (children(cell).some(node => !['w:tcPr', 'w:p'].includes(name(node)) && !(node.type === 'text' && !node.data.trim()))) return null
       const paragraphs = children(cell).filter(node => name(node) === 'w:p')
-      if (!paragraphs.length || !paragraphs.every(paragraph => editable(paragraph))) return null
+      if (!paragraphs.length || !paragraphs.every(paragraph => editable(paragraph) || !!objectInline?.(paragraph))) return null
       projected.push({ type: header ? 'tableHeader' : 'tableCell', attrs: { blockId: randomUUID(),
         ...(Number.isInteger(widths[column]) && widths[column] > 0 && widths[column] <= 2112 ? { colwidth: [widths[column]] } : {}) },
       content: paragraphs.map(paragraph => ({ type: 'paragraph', attrs: { blockId: randomUUID(), ...paragraphAttributes(paragraph) },
-        content: inlineModel(paragraph) })) })
+        content: objectInline?.(paragraph) ?? inlineModel(paragraph) })) })
     }
     content.push({ type: 'tableRow', attrs: { blockId: randomUUID() }, content: projected })
   }
@@ -304,14 +416,23 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
   // Paragraph helpers shared with the complex-content adapters. Import never
   // renders; the render hook fails closed if it is ever reached.
   const importOnly = (): string => { throw new Error('Word paragraph rendering is unavailable during import') }
+  // Source-bound objects (equations/charts/SmartArt/embedded OLE) inside table
+  // cells and note bodies import through the object adapter, so the containing
+  // table or note stays modeled instead of becoming an opaque preserved block.
+  const objectParagraphAdapters: ObjectParagraphAdapters = { paragraphAttributes }
+  const objectInline = (block: XmlNode): ModelNode[] | null => {
+    const node = importObjectParagraph(block, { sourceBlock: null, allowSlotPayloads: true }, ctx, objectParagraphAdapters)
+    return node ? node.content || [] : null
+  }
   const tableAdapters: ComplexTableAdapters = {
-    editableParagraph: block => editable(block), importInline: block => inlineModel(block),
+    editableParagraph: block => editable(block) || !!objectInline(block),
+    importInline: block => objectInline(block) ?? inlineModel(block),
     paragraphAttributes, renderParagraph: importOnly
   }
   const noteAdapters: NoteAdapters = {
     // Note bodies tolerate (and hide) their leading footnoteRef/endnoteRef mark run.
-    editableParagraph: block => editable(withoutNoteMark(block)),
-    importInline: block => inlineModel(withoutNoteMark(block)),
+    editableParagraph: block => editable(withoutNoteMark(block)) || !!objectInline(block),
+    importInline: block => objectInline(block) ?? inlineModel(withoutNoteMark(block)),
     paragraphAttributes, renderParagraph: importOnly
   }
   // Note stories are resolved through verified relationships; malformed note
@@ -326,11 +447,18 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
   let notesImported: ImportedNotes | null = null
   try { notesImported = importRichNotes(ctx, noteAdapters, richNoteTables) } catch { notesImported = null }
   const noteIds = notesImported?.referenceIds ?? null
+  // One package-level resolver: direct explicit LEFT/RIGHT/CENTER stops
+  // (kinds freely mixed per stop, leaders limited to
+  // none/dot/hyphen/underscore/middleDot) merge with proven style-inherited
+  // stops from the effective paragraph style and document defaults. The
+  // styles part is parsed once and each effective style's proof is cached.
+  const tabResolver = bodyTabResolver(source.parts)
   const content: ModelNode[] = blocks.map((block, index) => {
     const visible = find(block, 'w:t').map(text).join('')
     if (pageBreak(block)) return { type: 'pageBreak', attrs: { wordBlock: index, blockId: randomUUID() } }
-    if (editable(block, !!sectionData?.sections, noteIds)) {
-      const inline = inlineModel(block, noteIds)
+    if (!unprovenBodyTabBars(block, tabResolver) &&
+      editable(block, !!sectionData?.sections, noteIds, true, provenBodyTabStops(block, tabResolver))) {
+      const inline = inlineModel(block, noteIds, true)
       return { type: 'paragraph', attrs: { wordBlock: index, blockId: randomUUID(), ...paragraphAttributes(block) },
         ...(inline.length ? { content: inline } : {}) }
     }
@@ -351,6 +479,11 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
     // else remains an opaque preserved block.
     const image = importImageBlock(block, index, ctx)
     if (image) return image
+    // Source-bound objects (equations, charts, SmartArt, embedded OLE) import
+    // as ONE model paragraph holding `wordObject` inline nodes with exact
+    // captured provenance. Anything outside the bounded subset stays opaque.
+    const object = importObjectParagraph(block, { sourceBlock: index, allowSlotPayloads: isStructuralObjectSource(block) }, ctx, objectParagraphAdapters)
+    if (object) return object
     return { type: 'wordPreservedBlock', attrs: {
       wordBlock: index, blockId: randomUUID(), checksum: `sha256:${digest(raw(xml, block))}`,
       label: visible ? visible.slice(0, 500) : 'Preserved Word object'
@@ -396,26 +529,52 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
     })
   } catch { /* Unsupported numbering stays source-preserved without labels. */ }
   let styles: ReturnType<typeof importStyleSummary> | null = null
-  try {
-    styles = importStyleSummary(source.parts)
-    if (styles) {
-      const theme = readTheme(source.parts)
+  try { styles = importStyleSummary(source.parts) } catch { styles = null /* Unsupported styles stay source-preserved. */ }
+  // Derived display metadata is attached even when no styles part exists: the
+  // package default tab interval can still be proven, and a pStyle-free
+  // paragraph then carries a default context with a null styles checksum. A
+  // package with neither a styles part nor a provable default interval still
+  // gets the loop when the host decimal profile is verified (a decimal target
+  // does not depend on either), which is the only case that pays for the read.
+  let rootDecimalProfile: WordBodyTabDecimalProfile | null = null
+  if (styles || tabResolver.defaults || tabResolver.decimalProfile !== null) {
+    try {
+      const theme = styles ? readTheme(source.parts) : null
+      // Physical block binding by source index: derived contexts for note-body
+      // paragraphs (no `wordBlock`) are emitted without a section guard.
+      const sourceBlocks = new Map<number, XmlNode>()
+      blocks.forEach((item, index) => sourceBlocks.set(index, item))
       for (const node of content) {
         if (node.type !== 'paragraph' || !node.attrs) continue
-        let run: ReturnType<typeof resolveEffectiveRunProperties>, paragraph: ReturnType<typeof resolveEffectiveParagraphProperties>
-        try {
-          run = resolveEffectiveRunProperties(source.parts, { styleId: (node.attrs.wordStyleId as string) ?? null, theme })
-          paragraph = resolveEffectiveParagraphProperties(source.parts, { styleId: (node.attrs.wordStyleId as string) ?? null })
-        } catch { continue /* Unresolvable style chain: no derived display for this paragraph. */ }
-        const display = { version: 1 as const,
-          ...(run.bold !== undefined ? { bold: run.bold } : {}), ...(run.italic !== undefined ? { italic: run.italic } : {}),
-          ...(run.color ? { color: run.color } : {}), ...(run.fontFamily ? { fontFamily: run.fontFamily } : {}),
-          ...(run.fontSize !== undefined ? { fontSize: run.fontSize } : {}),
-          ...(paragraph.alignment ? { alignment: paragraph.alignment === 'both' ? 'justify' as const : paragraph.alignment as 'left' | 'right' | 'center' } : {}) }
+        const display: WordStyleDisplay = { version: 1 }
+        if (styles) {
+          let run: ReturnType<typeof resolveEffectiveRunProperties>, paragraph: ReturnType<typeof resolveEffectiveParagraphProperties>
+          try {
+            run = resolveEffectiveRunProperties(source.parts, { styleId: (node.attrs.wordStyleId as string) ?? null, theme: theme! })
+            paragraph = resolveEffectiveParagraphProperties(source.parts, { styleId: (node.attrs.wordStyleId as string) ?? null })
+          } catch { continue /* Unresolvable style chain: no derived display for this paragraph. */ }
+          Object.assign(display, {
+            ...(run.bold !== undefined ? { bold: run.bold } : {}), ...(run.italic !== undefined ? { italic: run.italic } : {}),
+            ...(run.color ? { color: run.color } : {}), ...(run.fontFamily ? { fontFamily: run.fontFamily } : {}),
+            ...(run.fontSize !== undefined ? { fontSize: run.fontSize } : {}),
+            ...(paragraph.alignment ? { alignment: paragraph.alignment === 'both' ? 'justify' as const : paragraph.alignment as 'left' | 'right' | 'center' } : {}) })
+        }
+        const block = typeof node.attrs.wordBlock === 'number' ? sourceBlocks.get(node.attrs.wordBlock) : undefined
+        const bodyTabs = bodyTabContextForNode(node, block, tabResolver)
+        if (bodyTabs) display.bodyTabs = bodyTabs
+        const bodyTabDefaults = bodyTabDefaultContextForNode(node, block, tabResolver)
+        if (bodyTabDefaults) display.bodyTabDefaults = bodyTabDefaults
+        const bodyTabDecimal = bodyTabDecimalContextForNode(node, block, tabResolver)
+        if (bodyTabDecimal) {
+          display.bodyTabDecimal = bodyTabDecimal
+          // The root summary reports the actual verified host value (never a
+          // field-code guess) and only when a paragraph binds it.
+          rootDecimalProfile = tabResolver.decimalProfile
+        }
         if (Object.keys(display).length > 1) node.attrs.wordStyleDisplay = display
       }
-    }
-  } catch { /* Unsupported styles/theme stay source-preserved without display metadata. */ }
+    } catch { /* Unsupported styles/theme stay source-preserved without display metadata. */ }
+  }
   const layout = !find(body, 'w:pPr').some(node => find(node, 'w:sectPr').length)
     ? importPageLayout(children(body).find(node => name(node) === 'w:sectPr')) : null
   const stories = importStories(source)
@@ -424,6 +583,8 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
   try { styleAssets = readWordStyleAssets(source.parts) } catch { /* Opaque catalogs remain source-preserved. */ }
   return canonicalModelJSON({ type: 'doc', attrs: { ...(layout ? { wordPageLayout: layout } : {}), ...(stories ? { wordStories: stories } : {}),
     ...(sectionData?.sections ? { wordSections: sectionData.sections } : {}), ...(styles ? { wordStyles: styles } : {}),
+    ...(tabResolver.defaults ? { wordBodyTabDefaults: tabResolver.defaults } : {}),
+    ...(rootDecimalProfile ? { wordBodyTabDecimalProfile: rootDecimalProfile } : {}),
     ...(notesImported ? { wordNotes: notesImported.metadata } : {}),
     ...(annotations ? { wordAnnotations: annotations } : {}), ...(fields ? { wordFields: fields } : {}),
     ...(styleAssets ? { wordStyleAssets: styleAssets } : {}),
@@ -439,6 +600,13 @@ const withoutIdentity = (value: ModelNode): ModelNode => {
   walk(cloned)
   return cloned
 }
+/**
+ * Model-text sentinel for inlinePageBreak: one position, distinct from the
+ * hardBreak newline, so text diffs and output verification never confuse the
+ * two break kinds. It is a private-use codepoint that assertXmlText tolerates
+ * and is never rendered into run text.
+ */
+const INLINE_PAGE_BREAK_SENTINEL = '\uE000'
 const plainModelText = (node: ModelNode): string =>
   (node.content ?? []).map(child => {
     // Note references occupy one sentinel position so run offsets stay aligned.
@@ -446,17 +614,20 @@ const plainModelText = (node: ModelNode): string =>
       if (child.marks?.length) throw new Error('Unsupported Word inline content or marks')
       return '\uFFFC'
     }
-    if (!['text', 'hardBreak'].includes(child.type) || child.marks?.some(mark => !runMarks[(mark as { type: string }).type] &&
+    if (!['text', 'hardBreak', 'inlinePageBreak', 'wordTab'].includes(child.type) || child.marks?.some(mark => !runMarks[(mark as { type: string }).type] &&
       !['textStyle', 'highlight', 'wordLanguage'].includes((mark as { type: string }).type))) {
       throw new Error('Unsupported Word inline content or marks')
     }
-    return child.type === 'hardBreak' ? '\n' : child.text || ''
+    // wordTab occupies one real tab position; a literal tab can never collide
+    // with it because tab characters stay refused as unsupported controls.
+    return child.type === 'hardBreak' ? '\n' : child.type === 'inlinePageBreak' ? INLINE_PAGE_BREAK_SENTINEL :
+      child.type === 'wordTab' ? '\t' : child.text || ''
   }).join('')
 function markSegments(node: ModelNode): Array<{ start: number; end: number; types: string[]; style: Record<string, unknown> }> {
   let offset = 0
   return (node.content ?? []).map(child => {
     const start = offset
-    offset += child.type === 'hardBreak' || child.type === 'footnoteReference' ? 1 : (child.text || '').length
+    offset += ['hardBreak', 'inlinePageBreak', 'wordTab', 'footnoteReference'].includes(child.type) ? 1 : (child.text || '').length
     return { start, end: offset, types: (child.marks ?? []).map(mark => (mark as { type: string }).type).sort(),
       style: { ...normalizedStyle((child.marks || []) as RunMark[]),
         highlight: normalizedHighlight((child.marks || []) as RunMark[]),
@@ -583,7 +754,8 @@ function writeStories(previous: WordStories | null, next: WordStories | null, so
   }
   return { references, first: added.some(story => story.variant === 'first') }
 }
-function tableXml(node: ModelNode, previous: ModelNode, block: XmlNode, source: ReturnType<typeof partsFor>): string {
+function tableXml(node: ModelNode, previous: ModelNode, block: XmlNode, source: ReturnType<typeof partsFor>,
+  renderParagraph?: ComplexTableAdapters['renderParagraph']): string {
   const sameAttrs = (a: ModelNode, b: ModelNode) =>
     JSON.stringify(withoutIdentity({ ...a, content: [] })) === JSON.stringify(withoutIdentity({ ...b, content: [] }))
   if (!sameAttrs(node, previous) || node.content?.length !== previous.content?.length) throw new Error('Word table structure requires a grid adapter')
@@ -603,7 +775,7 @@ function tableXml(node: ModelNode, previous: ModelNode, block: XmlNode, source: 
         if (JSON.stringify(paragraph) === JSON.stringify(before)) return
         const original = paragraphs[paragraphIndex]
         replacements.push({ start: original.startIndex!, end: original.endIndex! + 1,
-          value: paragraphXml(paragraph, before, original, source) })
+          value: renderParagraph ? renderParagraph(paragraph, before, original) : paragraphXml(paragraph, before, original, source) })
       })
     })
   })
@@ -656,6 +828,9 @@ const normalizedNotes = (value: WordNotes | null): WordNotes | null => {
 /** Paragraphs carrying advanced source-bound image bindings. */
 const isMixedImageBlock = (node: ModelNode): boolean =>
   node.type === 'paragraph' && (node.attrs?.wordImageRuns != null || node.attrs?.wordAnchorStandalone != null)
+/** Model text of an object paragraph: objects contribute no `w:t` text. */
+const objectModelText = (node: ModelNode): string =>
+  (node.content ?? []).map(child => child.type === 'text' ? child.text || '' : '').join('')
 const isAuthoredStandaloneAnchor = (node: ModelNode): boolean =>
   node.type === 'paragraph' && node.attrs?.wordImageRuns == null && node.attrs?.wordAnchorStandalone == null &&
   node.content?.length === 1 && node.content[0].type === 'anchoredImage' && node.content[0].attrs?.wordAnchorRun == null
@@ -679,17 +854,24 @@ function comparableMixed(node: ModelNode): string {
         width: child.attrs?.width ?? null, height: child.attrs?.height ?? null }
     }
     if (child.type === 'anchoredImage') {
+      const poly = child.attrs?.wordWrapPolygon as { wrap?: string; polygon?: { points?: unknown } } | null | undefined
+      const geomPoly = (child.attrs?.wordAnchorGeometry as { polygon?: { points?: unknown } } | null | undefined)?.polygon
       return { anchored: true, src: child.attrs?.src ?? null, alt: child.attrs?.alt ?? null,
         width: child.attrs?.width ?? null, height: child.attrs?.height ?? null,
-        wrap: child.attrs?.wrap ?? null, behindDoc: child.attrs?.behindDoc === true,
-        positionH: child.attrs?.positionH ?? null, positionV: child.attrs?.positionV ?? null }
+        wrap: poly?.wrap ?? child.attrs?.wrap ?? null, behindDoc: child.attrs?.behindDoc === true,
+        positionH: child.attrs?.positionH ?? null, positionV: child.attrs?.positionV ?? null,
+        polygonPoints: poly?.polygon?.points ?? (child.attrs?.wordWrapPolygon === null ? null : geomPoly?.points ?? null),
+        effects: child.attrs?.wordEffects ?? null }
     }
     throw new Error('Unsupported Word inline content or marks')
   }))
 }
 
 function comparableTable(node: ModelNode, historical?: ModelNode): ModelNode {
-  const value = withoutIdentity(node)
+  // Word-object capture views that follow an edit (equation tokens/tree,
+  // chart caches, diagram texts, drawing frame values) compare through
+  // their edit-invariant pins only.
+  const value = withoutVolatileObjectCapture(withoutIdentity(node))
   delete value.attrs?.wordBlock
   const represented = (node: ModelNode, type: string): boolean =>
     !!node.marks?.some(mark => (mark as RunMark).type === type) || !!node.content?.some(child => represented(child, type))
@@ -701,9 +883,39 @@ function comparableTable(node: ModelNode, historical?: ModelNode): ModelNode {
         item.type === 'wordLanguage' ? { type: item.type, attrs: normalizedLanguage([item]) } : item
     })
     node.content?.forEach(normalize)
+    if (node.type === 'paragraph' && !isObjectParagraphNode(node) && node.content) {
+      const content: ModelNode[] = []
+      for (const child of node.content) {
+        if (child.type === 'text') {
+          child.marks = child.marks?.filter(mark => (mark as RunMark).type !== 'wordRun')
+          if (!child.marks?.length) delete child.marks
+        }
+        const last = content.at(-1)
+        if (child.type === 'text' && last?.type === 'text' &&
+          JSON.stringify(child.marks) === JSON.stringify(last.marks)) last.text = (last.text || '') + (child.text || '')
+        else content.push(child)
+      }
+      node.content = content
+    }
   }
   normalize(value)
   return value
+}
+
+/** A table can become plain when its last inline object is removed. Retain
+ * the richer source projection for proof, rather than discarding its grid. */
+function objectTableProjection(expected: ModelNode, projected: ModelNode, block: XmlNode,
+  ctx: ImagePackageContext): ModelNode {
+  if (expected.type !== 'table' || !!expected.attrs?.wordTableLayout === !!projected.attrs?.wordTableLayout) return projected
+  const object = (paragraph: XmlNode) => importObjectParagraph(paragraph, { sourceBlock: null, allowSlotPayloads: true }, ctx, { paragraphAttributes })
+  const rich = !expected.attrs?.wordTableLayout
+    ? tableModel(block, Number(expected.attrs?.wordBlock ?? 0), paragraph => object(paragraph)?.content ?? null)
+    : importComplexTable(block, Number(expected.attrs.wordBlock ?? 0), {
+    editableParagraph: paragraph => editable(paragraph) || !!object(paragraph),
+    importInline: paragraph => object(paragraph)?.content ?? inlineModel(paragraph),
+    paragraphAttributes, renderParagraph: () => { throw new Error('Import-only table projection') }
+  }, { extendedProperties: true })
+  return rich ? (canonicalModelJSON({ type: 'doc', content: [rich] }) as unknown as ModelNode).content![0] : projected
 }
 
 function paragraphXml(node: ModelNode, previous: ModelNode | undefined, block: XmlNode | undefined,
@@ -715,6 +927,9 @@ function paragraphXml(node: ModelNode, previous: ModelNode | undefined, block: X
     return `<w:p xmlns:w="${source.wordNamespace}"><w:r><w:br w:type="page"/></w:r></w:p>`
   }
   if (node.type !== 'paragraph') throw new Error('Unsupported Word structural block')
+  // A derived body-tab context is re-proven against the captured styles on
+  // every compile; it never grants ownership and is never compiled into XML.
+  verifyBodyTabContext(source.parts, node, block)
   // wordNumberingLabel/wordStyleDisplay are derived display metadata and are
   // never compiled; only wordNumbering is an authoritative reference.
   const allowed = new Set(['blockId', 'wordBlock', 'pageBreakBefore', 'keepWithNext', 'textAlign', 'styleId', 'wordStyleId',
@@ -801,7 +1016,7 @@ function paragraphXml(node: ModelNode, previous: ModelNode | undefined, block: X
   const runs = originalRuns.map(run => {
     const start = cursor
     cursor += children(run).map(child => name(child) === 'w:t' ? text(child) :
-      name(child) === 'w:br' ? '\n' : noteReference(child) ? '\uFFFC' : '').join('').length
+      name(child) === 'w:br' ? '\n' : name(child) === 'w:tab' ? '\t' : noteReference(child) ? '\uFFFC' : '').join('').length
     return { run, start, end: cursor }
   })
   const oldText = previous ? plainModelText(previous) : ''
@@ -832,7 +1047,7 @@ function paragraphXml(node: ModelNode, previous: ModelNode | undefined, block: X
   const runAt = (offset: number) => runs[upperBound(runEnds, offset)] || runs[runs.length - 1]
   const mappedEnds = runs.map(range => range.end <= prefix ? range.end :
     range.end >= oldEnd ? range.end + newEnd - oldEnd : -1).filter(position => position >= 0)
-  const renderRun = (value: string, marks: RunMark[], sourceRun?: XmlNode, hardBreak = false): string => {
+  const renderRun = (value: string, marks: RunMark[], sourceRun?: XmlNode, breakPayload?: 'line' | 'page' | 'tab'): string => {
     const types = marks.map(mark => mark.type)
     const rPr = sourceRun && children(sourceRun).find(child => name(child) === 'w:rPr')
     const original = sourceRun ? directMarks(sourceRun).map(mark => mark.type) : []
@@ -854,7 +1069,7 @@ function paragraphXml(node: ModelNode, previous: ModelNode | undefined, block: X
     }
     const opening = sourceRun ? raw(source.xml, sourceRun).match(/^<[^>]+>/)![0].replace(/\/>$/, '>') : '<w:r>'
     const close = sourceRun && 'name' in sourceRun ? sourceRun.name : 'w:r'
-    return `${opening}${properties}${hardBreak ? '<w:br/>' : `<w:t xml:space="preserve">${escapeXml(value)}</w:t>`}</${close}>`
+    return `${opening}${properties}${breakPayload ? (breakPayload === 'page' ? '<w:br w:type="page"/>' : breakPayload === 'tab' ? '<w:tab/>' : '<w:br/>') : `<w:t xml:space="preserve">${escapeXml(value)}</w:t>`}</${close}>`
   }
   let position = 0
   const rendered = (node.content || []).map((child, childIndex) => {
@@ -874,8 +1089,9 @@ function paragraphXml(node: ModelNode, previous: ModelNode | undefined, block: X
       }
       return renderNoteReferenceRun(reference.kind, reference.noteId)
     }
-    if (child.type === 'hardBreak') {
-      const result = renderRun('', marks, runAt(sourceOffset(position))?.run, true)
+    if (child.type === 'hardBreak' || child.type === 'inlinePageBreak' || child.type === 'wordTab') {
+      const result = renderRun('', marks, runAt(sourceOffset(position))?.run,
+        child.type === 'hardBreak' ? 'line' : child.type === 'inlinePageBreak' ? 'page' : 'tab')
       position++
       return result
     }
@@ -924,6 +1140,7 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   const next = canonicalModelJSON(model) as unknown as ModelNode
   const stripDerived = (attrs: ModelNode['attrs']) => ({
     ...attrs, wordPageLayout: null, wordStories: null, wordSections: null, wordStyles: null,
+    wordBodyTabDefaults: null, wordBodyTabDecimalProfile: null,
     wordNotes: null, wordAnnotations: null, wordFields: null, wordStyleAssets: null, wordStoryFields: null
   })
   if (JSON.stringify(stripDerived(before.attrs)) !== JSON.stringify(stripDerived(next.attrs))) {
@@ -935,6 +1152,19 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   if (JSON.stringify(before.attrs?.wordStyles ?? null) !== JSON.stringify(next.attrs?.wordStyles ?? null)) {
     throw new Error('Word style metadata is derived from the source package and cannot be edited directly')
   }
+  // The package default tab interval proof is derived from the source package
+  // too: it is stripped from the property comparison above and rejected here
+  // when an edit changes it.
+  if (JSON.stringify(before.attrs?.wordBodyTabDefaults ?? null) !== JSON.stringify(next.attrs?.wordBodyTabDefaults ?? null)) {
+    throw new Error('Word body tab defaults are derived from the source package and cannot be edited directly')
+  }
+  // The verified host decimal profile is derived metadata too: it is stripped
+  // from the property comparison above and rejected here when an edit changes
+  // it. The root value must also still match the profile verified for this
+  // compile, so a stale or forged root refuses instead of being trusted.
+  if (JSON.stringify(before.attrs?.wordBodyTabDecimalProfile ?? null) !== JSON.stringify(next.attrs?.wordBodyTabDecimalProfile ?? null)) {
+    throw new Error('Word body tab decimal profile is derived from the host and cannot be edited directly')
+  }
   if (JSON.stringify(before.attrs?.wordStyleAssets ?? null) !== JSON.stringify(next.attrs?.wordStyleAssets ?? null)) {
     throw new Error('Word style assets are derived from the source package and cannot be edited directly')
   }
@@ -943,10 +1173,68 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   }
   const source = partsFor(bytes)
   if (source.parts.some(part => /(?:^|\/)vbaProject\.bin$/i.test(part.name))) throw new Error('Macro-bearing Word packages cannot be exported')
+  // Compile-time tab proof mirrors import: only paragraphs whose effective
+  // explicit LEFT/RIGHT/CENTER stops (kinds freely mixed per stop, leaders
+  // limited to none/dot/hyphen/underscore/middleDot) — direct plus proven
+  // style-inherited — are provably effective can compile tab characters.
+  const tabResolver = bodyTabResolver(source.parts)
+  // Root decimal profile re-proof: the host profile is read independently fresh
+  // for this compile (the resolver is built for this compile's parts), so a
+  // locale change, a forged profile or an unknown host refuses the model
+  // instead of compiling a decimal alignment against an unverified separator.
+  const rootDecimalProfile = before.attrs?.wordBodyTabDecimalProfile ?? null
+  if (rootDecimalProfile !== null &&
+    (!isWordBodyTabDecimalProfile(rootDecimalProfile) ||
+      tabResolver.decimalProfile?.profileId !== rootDecimalProfile.profileId)) {
+    throw new Error('Word body tab decimal profile does not match the verified host profile')
+  }
   // footnoteContent bodies are canonical blocks but NOT physical body blocks;
   // they are bound through the trusted note metadata instead.
   const physicalBlock = (node: ModelNode) =>
     !['assetManifest', 'footnoteContent', 'wordNoteBody'].includes(node.type)
+  const objectKey = (node: ModelNode): string | null =>
+    node.type === 'paragraph' && typeof node.attrs?.blockId === 'string' ? `block:${node.attrs.blockId}` :
+      node.type === 'footnoteContent' && typeof node.attrs?.id === 'string'
+        ? `note:${node.attrs.id}:${node.attrs.notePart ?? 0}` : null
+  const collectObjectParagraphs = (root: ModelNode): Map<string, ModelNode> => {
+    const result = new Map<string, ModelNode>()
+    const visit = (node: ModelNode) => {
+      const key = objectKey(node)
+      if (key) {
+        if (result.has(key)) throw new Error('Duplicate Word paragraph identity')
+        result.set(key, node)
+      }
+      node.content?.forEach(visit)
+    }
+    visit(root)
+    return result
+  }
+  const authoredParagraphs = collectObjectParagraphs(next)
+  const previousParagraphs = collectObjectParagraphs(before)
+  const rebasedPrevious = new Map<string, ModelNode>(), rebasedNext = new Map<string, ModelNode>()
+  const objectPublications: Record<string, ObjectParagraphPublication> = {}
+  for (const [key, entry] of Object.entries(priorDerived?.objectParagraphs || {})) {
+    const prior = previousParagraphs.get(key)
+    if (!prior) throw new Error('Word object publication names a foreign paragraph')
+    const part = source.parts.find(item => item.name === entry.sourcePart)
+    if (!part || !find(parseXml(part.data.toString('utf8')), 'w:p').some(paragraph =>
+      `sha256:${digest(raw(part.data.toString('utf8'), paragraph))}` === entry.checksum)) {
+      throw new Error('Word object publication source checksum changed')
+    }
+    const requested = authoredParagraphs.get(key)
+    const rebased = rebaseObjectParagraph(prior, requested ?? prior, entry)
+    rebasedPrevious.set(key, rebased.previous)
+    if (requested) {
+      rebasedNext.set(key, rebased.node)
+      objectPublications[key] = entry
+    }
+  }
+  const rebaseTree = (node: ModelNode, entries: Map<string, ModelNode>): ModelNode => {
+    const replacement = entries.get(objectKey(node) || '') ?? node
+    return replacement.content ? { ...replacement, content: replacement.content.map(child => rebaseTree(child, entries)) } : replacement
+  }
+  before.content = before.content?.map(child => rebaseTree(child, rebasedPrevious))
+  next.content = next.content?.map(child => rebaseTree(child, rebasedNext))
   let oldBlocks = (before.content || []).filter(physicalBlock)
   let newBlocks = (next.content || []).filter(physicalBlock)
   if (oldBlocks.length !== source.blocks.length) throw new Error('Word baseline does not match source block count')
@@ -996,7 +1284,7 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     }
   }
   oldBlocks.forEach((node, index) => {
-    const projected = imported.content![index]
+    const projected = objectTableProjection(node, imported.content![index], source.blocks[index], ctx)
     if (isAuthoredStandaloneAnchor(node)) {
       const publication = priorDerived?.anchoredRuns?.[String(node.attrs?.blockId)]
       if (!isWordAnchoredDrawingPublication(publication)) throw new Error('Authored anchored drawing requires prior publication provenance')
@@ -1005,6 +1293,15 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     }
     // Historical sidecars may still expose a newly supported object as opaque.
     if (node.type === 'wordPreservedBlock' && node.attrs?.checksum === `sha256:${digest(raw(source.xml, source.blocks[index]))}`) return
+    if (isObjectParagraphNode(node)) {
+      // Object paragraphs compare exactly: their bindings are re-derived from
+      // the captured bytes by the importer, so any drift refuses.
+      if (!isObjectParagraphNode(projected) ||
+        comparableObjectParagraph(node) !== comparableObjectParagraph(projected)) {
+        throw new Error('Word baseline does not match source bytes')
+      }
+      return
+    }
     if (isMixedImageBlock(node)) {
       // Mixed/anchored paragraphs compare authored content (bindings and run
       // ordinals are derived provenance, pinned by the compile adapters).
@@ -1132,7 +1429,10 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     // Rich note bodies carry per-block identities that are re-minted on every
     // import; compare bodies with identities stripped. Multi-paragraph bodies
     // are consecutive blocks sharing one note id, so aggregate per id.
-    const bodyJson = (node: ModelNode) => JSON.stringify((node.content ?? []).map(child => withoutIdentity(child)))
+    // Volatile object capture views compare through their edit-invariant
+    // pins: the persisted model may predate the last publication's re-derive.
+    const bodyJson = (node: ModelNode) =>
+      JSON.stringify((node.content ?? []).map(child => withoutVolatileObjectCapture(withoutIdentity(child))))
     const bodiesById = (list: ModelNode[]) => {
       const map = new Map<string, string>()
       for (const block of list) {
@@ -1175,20 +1475,104 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       const fragment = raw(partXml, block)
       if (!/^<[^\s/>]+[>\s/]/.test(fragment)) continue
       if (previous) {
-        const fragmentText = find(parseXml(`<w:document xmlns:w="${source.wordNamespace}">${fragment}</w:document>`), 'w:t')
-          .map(text).join('')
-        if (fragmentText !== plainModelText(previous)) continue
+        // Object paragraphs may carry unmodeled source text (a field's cached
+        // result, text inside a tracked change), so they are identified by
+        // their modeled text: the `w:t` content outside those captured slots.
+        const fragmentText = isObjectParagraphNode(previous)
+          ? objectParagraphModeledText(fragment, source.wordNamespace)
+          : find(parseXml(`<w:document xmlns:w="${source.wordNamespace}">${fragment}</w:document>`), 'w:t')
+            .map(text).join('')
+        // Object paragraphs carry no modeled `w:t` text for their objects.
+        const expected = isObjectParagraphNode(previous) ? objectModelText(previous) : plainModelText(previous)
+        if (fragmentText !== expected) continue
       }
       matches.push(partXml)
     }
     if (matches.length !== 1) throw new Error('Word note body source is missing or ambiguous')
     return matches[0]
   }
+  const objectParagraphAdapters: ObjectParagraphAdapters = { paragraphAttributes }
+  const objectSideParts: ObjectSidePartUpdate[] = []
+  const refreshedObjectNodes = new Map<ModelNode, ModelNode>()
+  const refreshedObjectContent = new Map<ModelNode[], ModelNode[]>()
+  const refreshedObjectKeys = new Map<string, ModelNode[]>()
+  const contentKeys = new Map<ModelNode[], string>()
+  for (const [key, paragraph] of Array.from(collectObjectParagraphs(next))) {
+    if (paragraph.content) contentKeys.set(paragraph.content, key)
+  }
+  const objectDocPrIds = new Set<number>()
+  const compileObjectParagraphInExport = (xml: string, node: ModelNode, previous: ModelNode | undefined,
+    block: XmlNode | undefined): string => {
+    if (!block || name(block) !== 'w:p') throw new Error('Word object paragraphs require their captured source block')
+    if (!previous) throw new Error('New Word object paragraphs cannot be authored into a captured package')
+    const compiled = compileObjectParagraphParts(xml, node, previous, block, ctx,
+      { pending: objectSideParts, usedDocPrIds: objectDocPrIds })
+    objectSideParts.push(...compiled.sideParts)
+    if (compiled.bindings.length || compiled.content) {
+      let refreshed = { ...applyCompiledObjectBindings(node, compiled.bindings),
+        ...(compiled.content ? { content: compiled.content } : {}) }
+      let publishedContent: ModelNode[] | undefined
+      if (compiled.content) {
+        refreshed = (canonicalModelJSON({ type: 'doc', content: [refreshed] }) as unknown as ModelNode).content![0]
+        publishedContent = refreshed.content || []
+        if (!isObjectParagraphNode(refreshed)) {
+          const plain = { ...refreshed }
+          if (plain.content) plain.content = plain.content.map(child => ({ ...child,
+            ...(child.marks ? { marks: child.marks.filter(mark => (mark as RunMark).type !== 'wordRun') } : {}) }))
+          refreshed = (canonicalModelJSON({ type: 'doc', content: [plain] }) as unknown as ModelNode).content![0]
+        }
+      }
+      refreshedObjectNodes.set(node, refreshed)
+      if (compiled.content) {
+        if (node.content) refreshedObjectContent.set(node.content, refreshed.content || [])
+        let key = node.content ? contentKeys.get(node.content) : undefined
+        if (!key) key = objectKey(node) ?? undefined
+        if (!key || !authoredParagraphs.has(key)) {
+          const siblings = block.parent ? children(block.parent).filter(child => name(child) === 'w:p') : []
+          key = `note:${node.attrs?.blockId}:${siblings.indexOf(block)}`
+        }
+        if (!key || !compiled.ownerPart) throw new Error('Word object publication paragraph identity is missing')
+        if (!authoredParagraphs.has(key)) throw new Error('Word object publication paragraph identity is foreign')
+        refreshedObjectKeys.set(key, refreshed.content || [])
+        objectPublications[key] = { sourcePart: compiled.ownerPart, checksum: `sha256:${digest(compiled.xml)}`,
+          authored: structuredClone(authoredParagraphs.get(key)?.content || []), published: structuredClone(publishedContent || []) }
+      }
+      const beforeChildren = node.content || []
+      const afterChildren = refreshed.content || []
+      beforeChildren.forEach((child, index) => {
+        if (child.type === 'wordObject' && afterChildren[index] && afterChildren[index] !== child) {
+          refreshedObjectNodes.set(child, afterChildren[index])
+        }
+      })
+    }
+    return compiled.xml
+  }
+  const withRefreshedObjects = (value: ModelNode): ModelNode => {
+    const direct = refreshedObjectNodes.get(value)
+    if (direct && value.type === 'wordObject') return direct
+    if (direct) return direct
+    const content = refreshedObjectKeys.get(objectKey(value) || '') ??
+      (value.content && (refreshedObjectContent.get(value.content) ?? value.content.map(withRefreshedObjects)))
+    if (!content) return value
+    const attrs = { ...value.attrs }
+    delete attrs.wordObjectStructural
+    return { ...value, attrs, content }
+  }
+  const objectInline = (block: XmlNode): ModelNode[] | null => {
+    const node = importObjectParagraph(block, { sourceBlock: null, allowSlotPayloads: true }, ctx, objectParagraphAdapters)
+    return node ? node.content || [] : null
+  }
   const noteAdapters: NoteAdapters = {
-    editableParagraph: block => editable(withoutNoteMark(block)),
-    importInline: block => inlineModel(withoutNoteMark(block)),
+    // Object paragraphs stay editable note/table bodies; the compiler
+    // re-derives their provenance from the captured bytes.
+    editableParagraph: block => editable(withoutNoteMark(block)) || !!objectInline(withoutNoteMark(block)),
+    importInline: block => objectInline(block) ?? inlineModel(withoutNoteMark(block)),
     paragraphAttributes,
     renderParagraph: (node, previous, block) => {
+      // Source-bound object paragraphs compile against the note part XML.
+      if (node.attrs?.wordObjectStructural === true || isObjectParagraphNode(node) || isObjectParagraphNode(previous)) {
+        return compileObjectParagraphInExport(notePartXml(block!, previous), node, previous, block)
+      }
       if (!block) return paragraphXml(node, previous, undefined, source, notesMap)
       const partXml = notePartXml(block, previous)
       const rendered = paragraphXml(node, previous, block, { ...source, xml: partXml }, notesMap)
@@ -1205,7 +1589,9 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     editableParagraph: block => editable(block),
     importInline: block => inlineModel(block),
     paragraphAttributes,
-    renderParagraph: (node, previous, block) => paragraphXml(node, previous, block, source, notesMap)
+    renderParagraph: (node, previous, block) => node.attrs?.wordObjectStructural === true || isObjectParagraphNode(node) || isObjectParagraphNode(previous)
+      ? compileObjectParagraphInExport(source.xml, node, previous, block)
+      : paragraphXml(node, previous, block, source, notesMap)
   }
   // Complex tables inside rich note bodies compile against the note part XML
   // (the compiler passes it as ctx.xml); paragraph renders reuse the trusted
@@ -1214,11 +1600,13 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     structuralTables: true,
     importTable: (block, index) => importComplexTable(block, index, noteAdapters, { extendedProperties: true }),
     compileTable: (node, previous, block, tableCtx) => compileComplexTable(node, previous, block, tableCtx, {
-      editableParagraph: item => editable(withoutNoteMark(item)),
-      importInline: item => inlineModel(withoutNoteMark(item)),
+      editableParagraph: item => editable(withoutNoteMark(item)) || !!objectInline(item),
+      importInline: item => objectInline(item) ?? inlineModel(withoutNoteMark(item)),
       paragraphAttributes,
-      renderParagraph: (child, prior, item) => paragraphXml(child, prior, item, { ...source, xml: tableCtx.xml }, notesMap)
-    }, { extendedProperties: true })
+      renderParagraph: (child, prior, item) => child.attrs?.wordObjectStructural === true || isObjectParagraphNode(child) || isObjectParagraphNode(prior)
+        ? compileObjectParagraphInExport(tableCtx.xml, child, prior, item)
+        : paragraphXml(child, prior, item, { ...source, xml: tableCtx.xml }, notesMap)
+    }, { extendedProperties: true, structuralNestedTables: true })
   }
   if (notesChanged) {
     const kindById = new Map<string, WordNoteKind>()
@@ -1258,8 +1646,8 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     ['paragraph', 'wordPreservedBlock'].includes(node.type) && node.attrs?.wordBlock === index && node.attrs?.blockId === newBlocks[index].attrs?.blockId &&
     node.attrs?.wordImageRuns == null && node.attrs?.wordAnchorStandalone == null &&
     newBlocks[index].attrs?.wordImageRuns == null && newBlocks[index].attrs?.wordAnchorStandalone == null &&
-    !(node.content || []).some(child => ['hardBreak', 'footnoteReference', 'inlineImage', 'anchoredImage'].includes(child.type)) &&
-    !(newBlocks[index].content || []).some(child => ['hardBreak', 'footnoteReference', 'inlineImage', 'anchoredImage'].includes(child.type)) &&
+    !(node.content || []).some(child => ['hardBreak', 'inlinePageBreak', 'wordTab', 'footnoteReference', 'inlineImage', 'anchoredImage', 'wordObject'].includes(child.type)) &&
+    !(newBlocks[index].content || []).some(child => ['hardBreak', 'inlinePageBreak', 'wordTab', 'footnoteReference', 'inlineImage', 'anchoredImage', 'wordObject'].includes(child.type)) &&
     JSON.stringify({ ...node, content: [] }) === JSON.stringify({ ...newBlocks[index], content: [] }) &&
     JSON.stringify(markSegments(node).map(range => range.style)) === JSON.stringify(markSegments(newBlocks[index]).map(range => range.style)) &&
     JSON.stringify(markSegments(node).map(range => range.types)) === JSON.stringify(markSegments(newBlocks[index]).map(range => range.types)))
@@ -1292,6 +1680,17 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       return raw(source.xml, block!)
     }
     if (previous?.type === 'wordPreservedBlock') throw new Error('Preserved Word objects cannot be changed')
+    // ── Source-bound object paragraphs (equations/charts/SmartArt/embedded) ──
+    // Objects are never authored into a captured package: the paragraph must
+    // bind to its captured source block, and the compiler re-derives every
+    // binding from those bytes before applying a bounded equation text edit.
+    if (node.attrs?.wordObjectStructural === true || isObjectParagraphNode(node)) {
+      if (!previous || previous.type !== 'paragraph' || !block || name(block) !== 'w:p') {
+        throw new Error('Word object paragraphs require their captured source block')
+      }
+      return compileObjectParagraphInExport(source.xml, node, previous, block)
+    }
+    if (previous && isObjectParagraphNode(previous)) throw new Error('Word object paragraphs cannot be replaced')
     if (isAuthoredStandaloneAnchor(node)) {
       const publication = priorDerived?.anchoredRuns?.[id]
       if (previous && block) {
@@ -1358,7 +1757,8 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       // Enter/paste may retain a paragraph's formatting hint after its ID changes.
       // This is confined to the already captured package, never filesystem authority.
       const origin = oldBlocks.findIndex(item => item.attrs?.wordBlock === node.attrs?.wordBlock && item.type === 'paragraph')
-      if (origin < 0 || !editable(source.blocks[origin])) throw new Error('Unbound Word source reference')
+      if (origin < 0 || unprovenBodyTabBars(source.blocks[origin], tabResolver) ||
+        !editable(source.blocks[origin], false, null, true, provenBodyTabStops(source.blocks[origin], tabResolver))) throw new Error('Unbound Word source reference')
       template = source.blocks[origin]
     }
     if (previous && JSON.stringify(node) === JSON.stringify(previous)) return raw(source.xml, block!)
@@ -1384,12 +1784,13 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
       const beforeLayout = previous.attrs?.wordTableLayout
       if (layout != null || beforeLayout != null) {
         if (layout == null || beforeLayout == null) throw new Error('Word table layout binding changed')
-        return compileComplexTable(node, previous, block, { xml: source.xml, wordNamespace: source.wordNamespace }, tableAdapters, { extendedProperties: true })
+        return compileComplexTable(node, previous, block, { xml: source.xml, wordNamespace: source.wordNamespace }, tableAdapters, { extendedProperties: true, structuralNestedTables: true })
       }
-      return tableXml(node, previous, block, source)
+      return tableXml(node, previous, block, source, tableAdapters.renderParagraph)
     }
     const templateModel = !previous && template ? { type: 'paragraph', attrs: paragraphAttributes(template), content: [] } : undefined
-    return paragraphXml(node, previous?.type === 'paragraph' ? previous : templateModel, template && editable(template, !!before.attrs?.wordSections) ? template : undefined, source, notesMap)
+    return paragraphXml(node, previous?.type === 'paragraph' ? previous : templateModel, template && !unprovenBodyTabBars(template, tabResolver) &&
+      editable(template, !!before.attrs?.wordSections, null, true, provenBodyTabStops(template, tabResolver)) ? template : undefined, source, notesMap)
   })
   const bodyOpening = raw(source.xml, source.body).match(/^<[^>]+>/)![0].replace(/\/>$/, '>')
   const originalSections = children(source.body).filter(node => name(node) === 'w:sectPr')
@@ -1452,13 +1853,14 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   const xml = source.xml.slice(0, source.body.startIndex!) + bodyOpening + outputBlocks.join('') + sections + `</${close}>` +
     source.xml.slice(source.body.endIndex! + 1)
   source.part.data = Buffer.from(xml, 'utf8')
+  applyObjectSidePartUpdates(source.parts, objectSideParts)
   const output = new OoxmlPackage(writeZipParts(source.parts)).original()
   const projected = importWordFidelity(output) as unknown as ModelNode
   const projectedSource = partsFor(output)
   if (layoutChanged && Object.entries(next.attrs!.wordPageLayout as Record<string, unknown>).some(([key, value]) =>
     (projected.attrs?.wordPageLayout as Record<string, unknown> | undefined)?.[key] !== value)) throw new Error('Word output page layout does not match the canonical model')
   newBlocks.forEach((node, index) => {
-    const result = projected.content![index]
+    const result = objectTableProjection(node, projected.content![index], projectedSource.blocks[index], packageContext(projectedSource))
     if (isAuthoredStandaloneAnchor(node)) {
       const publication = anchoredDerived.get(String(node.attrs?.blockId))
       if (!isWordAnchoredDrawingPublication(publication)) throw new Error('Authored anchored output lost its publication provenance')
@@ -1469,6 +1871,15 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     if (node.type === 'wordPreservedBlock' && node.attrs?.checksum === `sha256:${digest(raw(projectedSource.xml, projectedSource.blocks[index]))}`) return
     const previousIndex = binding.blocks.get(String(node.attrs?.blockId || ''))
     const previous = previousIndex === undefined ? undefined : oldBlocks[previousIndex]
+    if (node.attrs?.wordObjectStructural === true || isObjectParagraphNode(node)) {
+      // Object paragraphs must round-trip exactly: provenance bindings are
+      // re-derived from the published bytes, so a drifted object refuses.
+      const verifiedNode = withRefreshedObjects(node)
+      if (!result || comparableObjectParagraph(verifiedNode) !== comparableObjectParagraph(result)) {
+        throw new Error('Word output object paragraph does not match the canonical model')
+      }
+      return
+    }
     if (node.type === 'image') {
       // Derived bindings (fresh checksums/ids) substitute the caller's model
       // for verification; the caller's snapshot itself is never mutated.
@@ -1495,7 +1906,7 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     const unmodeledStyle = !!previous && !(previous.content || []).some(child =>
       child.marks?.some(mark => (mark as RunMark).type === 'textStyle')) &&
       !(node.content || []).some(child => child.marks?.some(mark => (mark as RunMark).type === 'textStyle'))
-    if (node.type !== result?.type || (node.type === 'table' && JSON.stringify(comparableTable(node, previous && !hasMark(node, 'highlight') && !hasMark(node, 'wordLanguage') ? previous : undefined)) !==
+    if (node.type !== result?.type || (node.type === 'table' && JSON.stringify(comparableTable(withRefreshedObjects(node), previous && !hasMark(node, 'highlight') && !hasMark(node, 'wordLanguage') ? previous : undefined)) !==
       JSON.stringify(comparableTable(result, previous && !hasMark(node, 'highlight') && !hasMark(node, 'wordLanguage') ? previous : undefined))) ||
       (node.type === 'paragraph' && (plainModelText(node) !== plainModelText(result) ||
       JSON.stringify(comparisonSegments(node, unmodeledStyle, !!previous && !hasMark(previous, 'highlight') && !hasMark(node, 'highlight'),
@@ -1555,7 +1966,10 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
         content: slimContent(block.content) }))
       .sort((a, b) => String(a.id) < String(b.id) ? -1 : 1)
     const projectedNoteBlocks = (projected.content || []).filter(isNoteBody)
-    if (JSON.stringify(slim(projectedNoteBlocks)) !== JSON.stringify(slim(newNoteBlocks))) {
+    // Object bindings compare through their edit-invariant pins: volatile
+    // capture views are re-derived from the published bytes on re-import.
+    if (JSON.stringify(slim(projectedNoteBlocks.map(withoutVolatileObjectCapture))) !==
+      JSON.stringify(slim(newNoteBlocks.map(block => withoutVolatileObjectCapture(withRefreshedObjects(block)))))) {
       throw new Error('Word output note bodies do not match the canonical model')
     }
     // Reference runs must resolve to the same noteIds the model names.
@@ -1584,7 +1998,24 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     const extendedXml = extendedPartName
       ? projectedSource.parts.find(part => part.name === extendedPartName)!.data.toString('utf8') : null
     const projectedAnnotations = importWordAnnotations(projectedSource.xml, commentsXml, newBlockIds, extendedXml)
-    if (JSON.stringify(projectedAnnotations) !== JSON.stringify(nextAnnotations ?? emptyWordAnnotations())) {
+    // Canonical rich-body claims are proven exactly whenever the model makes
+    // one. A claim the model drops (the plain text rewrite re-renders the
+    // definition from text alone) is recaptured by this very reimport, so the
+    // comparison ignores bodies only where the model side makes no claim; the
+    // catalog bridge has already refused a dropped claim with unchanged text.
+    const dropUnclaimedBodies = (catalog: WordAnnotations, claims: WordAnnotations): WordAnnotations => ({
+      ...catalog,
+      comments: catalog.comments.map(comment => {
+        const claim = claims.comments.find(entry => entry.id === comment.id)
+        if (comment.body == null || claim?.body != null) return comment
+        const copy = { ...comment }
+        delete copy.body
+        return copy
+      })
+    })
+    const expectedAnnotations = nextAnnotations ?? emptyWordAnnotations()
+    if (JSON.stringify(dropUnclaimedBodies(projectedAnnotations, expectedAnnotations)) !==
+        JSON.stringify(dropUnclaimedBodies(expectedAnnotations, projectedAnnotations))) {
       throw new Error('Word output annotations do not match the canonical model')
     }
   }
@@ -1613,7 +2044,10 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     if (Object.keys(images).length) derived.images = images
     if (mixedDerived.size) derived.mixedParagraphs = Object.fromEntries(mixedDerived)
     if (anchoredDerived.size) derived.anchoredRuns = Object.fromEntries(anchoredDerived)
-    if (derived.notes || derived.images || derived.mixedParagraphs || derived.anchoredRuns) options.captureDerived(derived)
+    if (Object.keys(objectPublications).length) derived.objectParagraphs = objectPublications
+    // An empty result clears stale provenance when the last authored drawing
+    // is removed; absence of a callback must not preserve its old bindings.
+    options.captureDerived(derived)
   }
   return output
 }

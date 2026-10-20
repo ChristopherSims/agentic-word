@@ -7,16 +7,19 @@ import NavigateBeforeIcon from '@mui/icons-material/NavigateBefore'
 import NavigateNextIcon from '@mui/icons-material/NavigateNext'
 import { useAppStore } from '../store/app-store'
 import DOMPurify from 'dompurify'
+import { projectStoryPageFields } from '../utils/word-story-page-fields'
 import { DEFAULT_WORD_PAGE_LAYOUT, isWordPageLayout } from '../../shared/word-formatting'
 import { DOCUMENT_PRINT_CSS, DOCUMENT_PREVIEW_CSS } from '../utils/document-pagination'
 import { paginateOoxmlSections, buildOoxmlPrintDocument, presentOoxmlPage, type OoxmlPaginationResult } from '../utils/ooxml-print'
 import { layoutWarningsBlockPrint } from '../utils/ooxml-print-validation'
 import { canonicalLayoutSections } from '../utils/ooxml-layout-canonical'
+import { wordStylesChecksum } from '../utils/word-body-tab-layout'
+import { isWordBodyTabDefaults } from '../../shared/word-body-tab-defaults'
+import { isWordBodyTabDecimalProfile } from '../../shared/word-body-tab-decimal'
 import { selectStoryVariant, type OoxmlLayoutWarning } from '../utils/ooxml-layout'
 import { isWordSections, effectiveStorySlots, type WordColumns, type WordSectionBreakType, type WordSectionPageNumbering } from '../../shared/ooxml-sections'
 import { isWordStories, type WordStories } from '../../shared/word-stories'
 import { editStoryParagraph } from '../utils/word-story-edit'
-import { DOMSerializer } from '@tiptap/pm/model'
 import { editSectionGeometry } from '../utils/word-section-edit'
 import { NativeWordCatalogDialog } from './NativeWordCatalogDialog'
 import { NativeWordStyleDialog } from './NativeWordStyleDialog'
@@ -26,6 +29,10 @@ import { isWordRichStories, isWordStoryRichModel } from '../../shared/word-story
 import type { WordRichStoryCatalogs, WordRichStoryRequest } from '../../shared/word-story-rich-request'
 import { nativeMutationToast, submitNativeMutation } from '../utils/native-word-mutation'
 import { projectNativeEndnotes, projectNativeNoteNumbers } from '../utils/native-note-projection'
+import type { WordStoryPreviewResult } from '../../shared/word-story-rich-preview'
+import { verifyWordStoryPreviewFit } from '../utils/word-story-preview-fit'
+import type { WordNumberingLayoutProjection } from '../../shared/word-numbering-layout'
+import { applyMeasuredChapterLabels, measureNumberingPositions } from '../utils/measured-numbering-layout'
 
 /**
  * Closed-gate wrapper: the preview overlay used to stay mounted app-wide with
@@ -80,13 +87,49 @@ const PrintPreviewBody: FC = () => {
   const activeAttrs = useAppStore.getState().editor?.state.doc.attrs || model?.attrs as Record<string, unknown> | undefined
   const storyCandidate = activeAttrs?.wordStories
   const stories = isWordRichStories(storyCandidate) ? storyCandidate : null
-  const richStoryPreviewBlocked = !!stories?.stories.some(story => {
-    const value = JSON.stringify(story.model)
-    return value.includes('"wordStoryImage"') || value.includes('"wordStoryTable"') ||
-      ((story.model?.content ?? []) as Array<{ attrs?: Record<string, unknown> }>).some(node =>
-        node.attrs?.styleId != null || node.attrs?.wordNumbering != null)
-  })
-  const warningsBlockPrint = layoutWarningsBlockPrint(layoutWarnings) || richStoryPreviewBlocked
+  const storiesIdentity = JSON.stringify(stories)
+  const sourceModelIdentity = JSON.stringify(model)
+  const nativeNumberingRequired = /\.docx$/i.test(docTabs.find(tab => tab.id === activeTabId)?.filePath ?? '')
+  const [numberingProjection, setNumberingProjection] = useState<{ documentId: string; value: WordNumberingLayoutProjection } | null>(null)
+  const [numberingError, setNumberingError] = useState('')
+  const numbering = numberingProjection?.documentId === documentId &&
+    numberingProjection.value.modelIdentity === sourceModelIdentity ? numberingProjection.value : undefined
+  useEffect(() => {
+    let cancelled = false
+    setNumberingProjection(null); setNumberingError('')
+    if (!nativeNumberingRequired || !sourceModelIdentity) return
+    void window.wordapp.ooxmlMutation.numberingLayout(sourceModelIdentity).then(value => {
+      if ('error' in value) throw new Error(String(value.error))
+      if (!cancelled && value.version === 1 && value.modelIdentity === sourceModelIdentity) setNumberingProjection({ documentId, value })
+      else if (!cancelled) setNumberingError('Source numbering identity changed')
+    }).catch(error => {
+      if (!cancelled) setNumberingError(error instanceof Error ? error.message : 'Source numbering resolution failed')
+    })
+    return () => { cancelled = true }
+  }, [documentId, nativeNumberingRequired, sourceModelIdentity])
+  const [storyPreview, setStoryPreview] = useState<{ documentId: string; sourceModelIdentity: string; result: WordStoryPreviewResult } | null>(null)
+  const [storyPreviewError, setStoryPreviewError] = useState('')
+  const resolvedStories = storyPreview?.documentId === documentId && storyPreview.sourceModelIdentity === sourceModelIdentity &&
+    storyPreview.result.storiesIdentity === storiesIdentity ? storyPreview.result : null
+  const richStoryPreviewBlocked = !!stories?.stories.length && !resolvedStories
+  useEffect(() => {
+    let cancelled = false
+    setStoryPreview(null); setStoryPreviewError('')
+    if (!stories?.stories.length) return
+    void window.wordapp.ooxmlMutation.storyPreview(storiesIdentity).then(result => {
+      if ('error' in result) throw new Error(String(result.error))
+      if (!cancelled && result.version === 1 && result.storiesIdentity === storiesIdentity &&
+        result.html.length === stories.stories.length) setStoryPreview({ documentId, sourceModelIdentity, result })
+      else if (!cancelled) setStoryPreviewError('Source story preview identity changed')
+    }).catch(error => {
+      if (!cancelled) setStoryPreviewError(error instanceof Error ? error.message : 'Source story preview failed')
+    })
+    return () => { cancelled = true }
+  }, [documentId, storiesIdentity, sourceModelIdentity])
+  const [storyFitIdentity, setStoryFitIdentity] = useState<string | null>(null)
+  const [storyFitError, setStoryFitError] = useState('')
+  const warningsBlockPrint = layoutWarningsBlockPrint(layoutWarnings) || richStoryPreviewBlocked || (nativeNumberingRequired && !numbering) ||
+    (!!stories?.stories.length && storyFitIdentity !== JSON.stringify([sourceModelIdentity, paginationIdentity, resolvedStories?.packageHash]))
   const openRichStories = async () => {
     const state = useAppStore.getState()
     if (!state.editor) return
@@ -139,12 +182,12 @@ const PrintPreviewBody: FC = () => {
     const target = variant && available[variant]
     const story = stories?.stories.find(story => story.kind === kind && (target?.startsWith('model:')
       ? target === `model:${kind}:${story.variant}` : story.partName === target))
-    const editor = useAppStore.getState().editor
-    if (!story?.model || !editor) return ''
-    if (richStoryPreviewBlocked) return '<p>Rich story preview requires resolved source styles, lists and media. Printing is blocked.</p>'
-    const holder = document.createElement('div')
-    holder.appendChild(DOMSerializer.fromSchema(editor.schema).serializeFragment(editor.schema.nodeFromJSON(story.model).content))
-    return DOMPurify.sanitize(holder.innerHTML)
+    if (!story?.model) return ''
+    if (richStoryPreviewBlocked) return `<p>${DOMPurify.sanitize(storyPreviewError || 'Resolving source-owned rich stories…')}</p>`
+    const html = DOMPurify.sanitize(resolvedStories?.html[stories!.stories.indexOf(story)] ?? '')
+    if (!page || !pagination) return html
+    return projectStoryPageFields(html, { pageNumber: page.pageNumber, displayNumber: page.displayNumber,
+      chapterComposite: !!sectionCatalog?.sections[page.sectionIndex]?.pageNumberingChapter }, pagination.pages.length)
   }
   const candidate = activeAttrs?.wordPageLayout
   const geometry = isWordPageLayout(candidate) ? candidate : DEFAULT_WORD_PAGE_LAYOUT
@@ -179,7 +222,8 @@ const PrintPreviewBody: FC = () => {
   // Sanitize/parse the document once per content change. Page navigation and
   // dialog state changes re-render the overlay but must not re-run this.
   const prepared = useMemo(() => {
-    const sanitized = DOMPurify.sanitize(documentContent, { FORBID_TAGS: ['iframe', 'object', 'embed', 'form'],
+    const sanitized = DOMPurify.sanitize(numbering?.html ?? documentContent, { FORBID_TAGS: ['iframe', 'object', 'embed', 'form'],
+      ADD_TAGS: ['footnote-reference', 'endnote-reference'],
       FORBID_ATTR: ['srcset', 'href'], ALLOWED_URI_REGEXP: /^data:image\/(?:png|jpeg|gif|webp);base64,/i })
     const parsed = new DOMParser().parseFromString(sanitized, 'text/html')
     parsed.querySelectorAll('img').forEach(image => {
@@ -190,7 +234,7 @@ const PrintPreviewBody: FC = () => {
     })
     projectNativeEndnotes(parsed.body, activeAttrs?.wordNotes)
     let projectionError = ''
-    try { projectNativeNoteNumbers(parsed.body, activeAttrs?.wordNotes) }
+    try { projectNativeNoteNumbers(parsed.body, activeAttrs?.wordNotes, !!numbering) }
     catch (error) { projectionError = (error as Error).message }
     return {
       safeContent: parsed.body.innerHTML,
@@ -198,11 +242,18 @@ const PrintPreviewBody: FC = () => {
       hasPreservedObjects: !!parsed.querySelector('[data-word-preserved]'),
       hasUnmeasuredBlocks: !!parsed.querySelector('[data-word-block]')
     }
-  }, [documentContent, activeAttrs?.wordNotes])
+  }, [documentContent, activeAttrs?.wordNotes, numbering])
   const { safeContent } = prepared
+  // Trustworthy root style checksum: inherited body-tab contexts bind to it.
+  const rootStylesChecksum = wordStylesChecksum(activeAttrs?.wordStyles)
+  // Trustworthy root default tab interval: derived default-tab contexts bind to it.
+  const rootTabDefaults = isWordBodyTabDefaults(activeAttrs?.wordBodyTabDefaults) ? activeAttrs.wordBodyTabDefaults : null
+  // Trustworthy root decimal profile: derived decimal-alignment contexts bind to it.
+  const rootDecimalProfile = isWordBodyTabDecimalProfile(activeAttrs?.wordBodyTabDecimalProfile)
+    ? activeAttrs.wordBodyTabDecimalProfile : null
   const layoutIdentity = useMemo(
-    () => JSON.stringify([documentId, safeContent, geometry, activeAttrs?.wordSections, stories]),
-    [documentId, safeContent, geometry, activeAttrs, stories])
+    () => JSON.stringify([documentId, safeContent, geometry, activeAttrs?.wordSections, stories, numbering, rootStylesChecksum, rootTabDefaults, rootDecimalProfile]),
+    [documentId, safeContent, geometry, activeAttrs, stories, numbering, rootStylesChecksum, rootTabDefaults, rootDecimalProfile])
   const pagination = paginationIdentity === layoutIdentity ? paginationResult : null
   const hasUnrenderedObjects = prepared.hasPreservedObjects ||
     !!stories?.stories.some(story => !story.model) || unknownEvenActivation
@@ -211,13 +262,17 @@ const PrintPreviewBody: FC = () => {
     const controller = new AbortController()
     setPagination(null); setPaginationIdentity(null); setLayoutError(''); setLayoutWarnings([])
     const layout = async () => {
+      if (nativeNumberingRequired && !numbering) throw new Error(numberingError || 'Resolving source-owned numbering…')
       if (prepared.projectionError) throw new Error(prepared.projectionError)
       if (!sectionCatalog && !isWordPageLayout(candidate) && prepared.hasUnmeasuredBlocks) {
         throw new Error('Captured Word page geometry is unknown. Preview will not guess an authored page size.')
       }
-      const adapted = canonicalLayoutSections(safeContent, geometry, activeAttrs?.wordSections)
+      const adapted = canonicalLayoutSections(safeContent, geometry, activeAttrs?.wordSections, numbering,
+        { rootStylesChecksum, rootTabDefaults, rootDecimalProfile })
       const result = await paginateOoxmlSections({ sections: adapted.sections, css: DOCUMENT_PRINT_CSS, signal: controller.signal,
+        noteNumbering: numbering?.notePolicies,
         evenAndOddHeaders: evenAndOddHeaders === true })
+      if (numbering?.chapterSections.length) applyMeasuredChapterLabels(result, numbering, await measureNumberingPositions(result, controller.signal))
       return { ...result, warnings: [...adapted.warnings, ...result.warnings] }
     }
     void layout()
@@ -230,7 +285,7 @@ const PrintPreviewBody: FC = () => {
         if (!controller.signal.aborted) setLayoutError(error instanceof Error ? error.message : 'Page layout failed')
       })
     return () => controller.abort()
-  }, [layoutIdentity, evenAndOddHeaders])
+  }, [layoutIdentity, evenAndOddHeaders, numberingError])
 
   useEffect(() => {
     setLocalHF(pageHeaderFooter)
@@ -274,8 +329,8 @@ const PrintPreviewBody: FC = () => {
     )
   }
 
-  const measuredPrintHtml = () => {
-    if (!pagination || hasUnrenderedObjects || warningsBlockPrint) throw new Error('Document layout is not verified for printing')
+  const assemblePrintHtml = () => {
+    if (!pagination || hasUnrenderedObjects || richStoryPreviewBlocked) throw new Error('Document layout is not verified for printing')
     const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     const hf = (page: number, header: boolean) => {
       if (stories) return storyHtml(header ? 'header' : 'footer', pagination.pages[page - 1])
@@ -289,6 +344,22 @@ const PrintPreviewBody: FC = () => {
     return buildOoxmlPrintDocument(pagination, { title: documentTitle,
       pageStories: page => page.blank ? { header: '', footer: '' } :
         ({ header: hf(page.index + 1, true), footer: hf(page.index + 1, false) }) })
+  }
+  const fitIdentity = JSON.stringify([sourceModelIdentity, paginationIdentity, resolvedStories?.packageHash])
+  useEffect(() => {
+    const controller = new AbortController()
+    setStoryFitIdentity(null); setStoryFitError('')
+    if (!stories?.stories.length || !resolvedStories || !pagination || hasUnrenderedObjects) return
+    void verifyWordStoryPreviewFit(assemblePrintHtml(), controller.signal).then(() => {
+      if (!controller.signal.aborted) setStoryFitIdentity(fitIdentity)
+    }).catch(error => {
+      if (!controller.signal.aborted) setStoryFitError(error instanceof Error ? error.message : 'Rich story layout failed')
+    })
+    return () => controller.abort()
+  }, [fitIdentity, !!pagination, hasUnrenderedObjects])
+  const measuredPrintHtml = () => {
+    if (warningsBlockPrint) throw new Error(storyFitError || storyPreviewError || 'Document layout is not verified for printing')
+    return assemblePrintHtml()
   }
   const handlePdf = async () => {
     if (printing) return
@@ -416,6 +487,7 @@ const PrintPreviewBody: FC = () => {
         {layoutWarnings.map((warning, index) => <Typography key={index} color="warning.main">{warning.message}</Typography>)}
         <style>{DOCUMENT_PREVIEW_CSS}</style>
         {!pagination && <Typography>{layoutError || 'Calculating pages…'}</Typography>}
+        {(storyPreviewError || storyFitError || numberingError) && <Typography color="error">{storyPreviewError || storyFitError || numberingError}</Typography>}
         <Typography variant="caption">Browser layout preview. Complex Word objects and substituted fonts may differ from Word.</Typography>
         {hasUnrenderedObjects && <Typography color="error">Printing is unavailable while this document contains unrendered Word objects.</Typography>}
         {pages}
@@ -478,6 +550,9 @@ const PrintPreviewBody: FC = () => {
               }}>
               <MenuItem value="">Inherit</MenuItem><MenuItem value="decimal">1, 2, 3</MenuItem>
               <MenuItem value="decimalZero">01, 02, 03</MenuItem>
+              <MenuItem value="hex">Hexadecimal (1, …, A, …)</MenuItem>
+              <MenuItem value="decimalFullWidth">Full-width digits (１, ２, ３)</MenuItem>
+              <MenuItem value="decimalEnclosedCircle">Circled digits (①–⑳ only)</MenuItem>
               <MenuItem value="upperRoman">I, II, III</MenuItem><MenuItem value="lowerRoman">i, ii, iii</MenuItem>
               <MenuItem value="upperLetter">A, B, C</MenuItem><MenuItem value="lowerLetter">a, b, c</MenuItem>
             </Select></FormControl>

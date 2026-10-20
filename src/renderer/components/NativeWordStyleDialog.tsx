@@ -10,7 +10,7 @@ import { isOoxmlMutationDomainRequest, type OoxmlMutationDomainRequest } from '.
 import {
   buildLinkStylesOp, buildNumberingContinuationOp, buildNumberingLevelOverrideOp, buildNumberingOverrideLevelOp,
   buildNumberingStyleLinkOp, buildRemoveStylePropertyOp, buildStylePropertyOp, buildThemeColorOp, buildThemeFontOp,
-  buildThemeColorTransformsOp, buildThemeSupplementalFontOp,
+  buildThemeColorTransformsOp, buildThemeSupplementalFontOp, isWordThemeColorTransformValue, wordThemeColorTransformMinimum,
   isWordStyleAuthoringRequest, WORD_NUMBERING_FORMATS, WORD_NUMBERING_SUFFIXES, WORD_THEME_COLOR_SLOTS,
   WORD_THEME_COLOR_TRANSFORMS, WORD_THEME_FONT_SCRIPTS, WORD_THEME_SUPPLEMENTAL_SCRIPT_PRESETS,
   type WordThemeColorTransform, type WordThemeColorTransformKind,
@@ -209,19 +209,20 @@ export function NativeWordStyleDialog({ open, onClose, onRequestReview }: {
   const queueThemeSupplementalFont = (clear: boolean) => {
     pushAuthoring(() => buildThemeSupplementalFontOp(themeSuppScheme, themeSuppScript, clear ? null : themeSuppTypeface))
   }
-  /** Stage one modeled transform (percent 0–100, up to 3 decimals → ST_Percentage thousandths). */
+  /** Stage a bounded percent, signed for offsets, with up to three decimals. */
   const addTransformDraft = () => {
     const trimmed = transformPct.trim()
-    if (!/^\d{1,3}(\.\d{1,3})?$/.test(trimmed)) { fail('Transform value must be a percent between 0 and 100 (up to 3 decimals)'); return }
+    const range = `between ${wordThemeColorTransformMinimum(transformKind) / 1000} and 100`
+    if (!/^-?\d{1,3}(\.\d{1,3})?$/.test(trimmed)) { fail(`Transform value must be a percent ${range} (up to 3 decimals)`); return }
     const percent = Number(trimmed)
-    if (percent > 100) { fail('Transform value must be a percent between 0 and 100'); return }
     const value = Math.round(percent * 1000)
+    if (!isWordThemeColorTransformValue(transformKind, value)) { fail(`Transform value must be a percent ${range}`); return }
     setTransformDrafts(current => {
       if (current.some(entry => entry.kind === transformKind)) {
         fail(`Transform "${transformKind}" is already staged; each kind applies at most once`)
         return current
       }
-      return [...current.slice(-4), { kind: transformKind, value }]
+      return [...current, { kind: transformKind, value }]
     })
   }
   /** Replace the selected palette slot's transform list (modeled subset), or clear it. */
@@ -476,7 +477,7 @@ export function NativeWordStyleDialog({ open, onClose, onRequestReview }: {
           ))}
           <Button size="small" disabled={!transformDrafts.length}
             onClick={() => queueThemeTransforms(false)}>Queue transforms</Button>
-          {/* Captured transforms outside the modeled subset (satMod, hue, gamma,
+          {/* Captured transforms outside the modeled subset (hue, gamma,
               …) are preserved-only: the main process refuses to edit such a
               slot instead of deleting unknown DrawingML content. */}
           <Button size="small" onClick={() => queueThemeTransforms(true)}>Queue clear transforms</Button>

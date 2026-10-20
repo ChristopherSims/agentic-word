@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { mkdtemp, readFile, writeFile } from 'fs/promises'
+import { tmpdir } from 'os'
+import { join } from 'path'
+import { DocumentStore } from '../../src/main/document-store'
 import { exportWordFidelity, importWordFidelity } from '../../src/main/word-fidelity'
 import { writeZipParts, readZipParts } from '../../src/main/ooxml-zip'
 import { isWordDerivedPublication, type WordDerivedPublication } from '../../src/main/ooxml/derived-publication'
@@ -18,6 +22,60 @@ const anchor = (id: string) => ({ type: 'paragraph', attrs: { blockId: id }, con
     positionH: { align: 'center' }, positionV: { align: 'top' } }
 }] })
 describe('authored anchored canonical export integration', () => {
+  it('rehydrates derived drawing provenance on open and after restart before editing/removal', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'lexicon-anchor-reopen-')), source = join(root, 'source.docx'),
+      target = join(root, 'saved.docx'), bindingDirectory = join(root, 'bindings')
+    const original = fixture()
+    await writeFile(source, original)
+    const store = new DocumentStore({ bindingDirectory })
+    const opened = await store.openFile(source), inserted = structuredClone(opened.model!)
+    ;(inserted.content as unknown[]).push(anchor('lifecycle'))
+    await store.saveFile(target, '', { documentId: 'drawing-doc', sourceFilePath: source, model: inserted })
+    expect((await store.openFile(target)).model).toEqual(inserted)
+    expect(store.capturedWordBaseline(target)?.derived?.anchoredRuns?.lifecycle).toBeTruthy()
+    const restarted = new DocumentStore({ bindingDirectory })
+    const reopened = await restarted.openFile(target), edited = structuredClone(reopened.model!) as any
+    edited.content[1].content[0].attrs.alt = 'After restart'
+    edited.content[1].content[0].attrs.positionH = { align: 'center', relativeFrom: 'margin' }
+    edited.content[1].content[0].attrs.positionV = { align: 'top', relativeFrom: 'line' }
+    await restarted.saveFile(target, '', { documentId: 'drawing-doc', sourceFilePath: target, model: edited })
+    expect((await restarted.openFile(target)).model).toEqual(edited)
+    const xml = readZipParts(await readFile(target)).find(part => part.name === 'word/document.xml')!.data.toString()
+    expect(xml).toContain('<wp:positionH relativeFrom="margin">')
+    expect(xml).toContain('<wp:positionV relativeFrom="line">')
+    const restartedAgain = new DocumentStore({ bindingDirectory })
+    expect((await restartedAgain.openFile(target)).model).toEqual(edited)
+    const unchanged = readZipParts(original).filter(part => part.name === '_rels/.rels')
+    const savedParts = readZipParts(await readFile(target))
+    unchanged.forEach(part => expect(savedParts.find(saved => saved.name === part.name)!.data).toEqual(part.data))
+    const removed = structuredClone(edited)
+    removed.content.splice(1, 1)
+    await restarted.saveFile(target, '', { documentId: 'drawing-doc', sourceFilePath: target, model: removed })
+    expect((await restarted.openFile(target)).model).toEqual(removed)
+    expect(restarted.capturedWordBaseline(target)?.derived?.anchoredRuns).toBeUndefined()
+    removed.content[0].content[0].text = 'Still editable after deletion'
+    await restarted.saveFile(target, '', { documentId: 'drawing-doc', sourceFilePath: target, model: removed })
+    expect((await restarted.openFile(target)).model).toEqual(removed)
+    expect(await readFile(source)).toEqual(original)
+  })
+  it('admits explicit insertion references and authored polygon wrapping without dropping them', () => {
+    const bytes = fixture(), baseline = importWordFidelity(bytes), model = structuredClone(baseline)
+    const drawing = anchor('polygon')
+    Object.assign(drawing.content[0].attrs, {
+      wrap: 'tight', positionH: { align: 'center', relativeFrom: 'margin' },
+      positionV: { offsetEmu: 9525, relativeFrom: 'line' },
+      wordWrapPolygon: { version: 1, wrap: 'tight', wrapText: 'bothSides',
+        polygon: { width: 19050, height: 19050, points: [
+          { x: 0, y: 0 }, { x: 19050, y: 0 }, { x: 19050, y: 19050 }, { x: 0, y: 19050 }, { x: 0, y: 0 }] } }
+    })
+    ;(model.content as unknown[]).push(drawing)
+    const output = exportWordFidelity(bytes, baseline, model)
+    const xml = readZipParts(output).find(part => part.name === 'word/document.xml')!.data.toString()
+    expect(xml).toContain('relativeFrom="margin"')
+    expect(xml).toContain('relativeFrom="line"')
+    expect(xml).toContain('<wp:wrapTight')
+    expect(xml).toContain('<wp:wrapPolygon')
+  })
   it('inserts multiple drawings, edits after publication, reorders/removes and retains exact model snapshots', () => {
     const bytes = fixture(), baseline = importWordFidelity(bytes)
     const model = structuredClone(baseline)

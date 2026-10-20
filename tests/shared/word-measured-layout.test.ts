@@ -44,6 +44,29 @@ describe('measured layout contract', () => {
     expect(isWordMeasuredTocPage({ heading: 1, page: 2, label: 'x' })).toBe(false)
     expect(isWordMeasuredChapterCounter({ section: 0, counter: 1, style: 1 })).toBe(false)
   })
+
+  it('carries an optional bounded raw source number for format-switched fields', () => {
+    expect(isWordMeasuredFieldValue({ fieldId: 'field-1', cached: 'IV', page: 4 })).toBe(true)
+    expect(isWordMeasuredFieldValue({ fieldId: 'field-1', cached: 'IV', page: 0 })).toBe(true)
+    expect(isWordMeasuredLayout({ ...payload(), fields: [{ fieldId: 'field-1', cached: 'IV', page: 4 }] })).toBe(true)
+    expect(isWordMeasuredFieldValue({ fieldId: 'field-1', cached: 'IV', page: -1 })).toBe(false)
+    expect(isWordMeasuredFieldValue({ fieldId: 'field-1', cached: 'IV', page: 1_000_001 })).toBe(false)
+    expect(isWordMeasuredFieldValue({ fieldId: 'field-1', cached: 'IV', page: 1.5 })).toBe(false)
+    expect(isWordMeasuredFieldValue({ fieldId: 'field-1', cached: 'IV', page: '4' })).toBe(false)
+    expect(isWordMeasuredLayout({ ...payload(), fields: [{ fieldId: 'field-1', cached: 'IV', page: 4, raw: 4 }] })).toBe(false)
+  })
+
+  it('carries an optional bounded TOC level for selection cross-checks', () => {
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: 1 })).toBe(true)
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: 9 })).toBe(true)
+    expect(isWordMeasuredLayout({ ...payload(),
+      tocPages: [{ heading: 1, page: 1, displayNumber: '1', level: 1 }] })).toBe(true)
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: 0 })).toBe(false)
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: 10 })).toBe(false)
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: 1.5 })).toBe(false)
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: '1' })).toBe(false)
+    expect(isWordMeasuredTocPage({ heading: 1, page: 2, level: 1, extra: 1 })).toBe(false)
+  })
 })
 
 describe('chapter composite display', () => {

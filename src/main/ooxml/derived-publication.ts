@@ -16,6 +16,7 @@ import {
   type WordImageBinding, type WordNotes, type WordMixedParagraphPublication, type WordAnchoredPublication
 } from '../../shared/ooxml-complex-content'
 import { isWordAnchoredDrawingPublication, type WordAnchoredDrawingPublication } from '../../shared/ooxml-anchored-drawings'
+import { isObjectParagraphPublication, type ObjectParagraphPublication } from './inline-objects'
 
 export interface WordDerivedPublication {
   /** Derived note publication metadata (allocated ids, part checksums). */
@@ -32,6 +33,8 @@ export interface WordDerivedPublication {
   mixedParagraphs?: Record<string, WordMixedParagraphPublication>
   /** Derived standalone anchored-image bindings keyed by trusted blockId. */
   anchoredRuns?: Record<string, WordAnchoredPublication | WordAnchoredDrawingPublication>
+  /** Authored-to-published inline run/slot correspondence, never canonical edits. */
+  objectParagraphs?: Record<string, ObjectParagraphPublication>
 }
 
 /** Bounded string-keyed record check shared by the keyed derived maps. */
@@ -46,11 +49,12 @@ const keyedMap = (value: unknown, guard: (entry: unknown) => boolean): boolean =
 export function isWordDerivedPublication(value: unknown): value is WordDerivedPublication {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const derived = value as Record<string, unknown>
-  if (Object.keys(derived).some(key => !['notes', 'images', 'mixedParagraphs', 'anchoredRuns'].includes(key))) return false
+  if (Object.keys(derived).some(key => !['notes', 'images', 'mixedParagraphs', 'anchoredRuns', 'objectParagraphs'].includes(key))) return false
   if (derived.notes !== undefined && !isWordNotes(derived.notes)) return false
   if (derived.images !== undefined && !keyedMap(derived.images, isWordImageBinding)) return false
   if (derived.mixedParagraphs !== undefined && !keyedMap(derived.mixedParagraphs, isWordMixedParagraphPublication)) return false
   if (derived.anchoredRuns !== undefined && !keyedMap(derived.anchoredRuns,
     entry => isWordAnchoredPublication(entry) || isWordAnchoredDrawingPublication(entry))) return false
+  if (derived.objectParagraphs !== undefined && !keyedMap(derived.objectParagraphs, isObjectParagraphPublication)) return false
   return true
 }

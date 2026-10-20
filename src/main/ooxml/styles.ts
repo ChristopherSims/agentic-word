@@ -105,6 +105,48 @@ function stylesRoot(part: OoxmlZipPart): { xml: string; root: XmlNode; namespace
 }
 
 /**
+ * The styles part reached through an actual internal `word/document.xml`
+ * relationship, or `null` when no styles relationship is declared at all.
+ * External, duplicate, mistyped, unsafe or missing targets refuse. An orphan
+ * conventional `word/styles.xml` is deliberately NOT returned: styles are only
+ * effective Word source when the main document part references them, so
+ * callers that need authority use this resolver instead of the fallback.
+ */
+export function resolveLinkedStylesPartName(parts: OoxmlZipPart[]): string | null {
+  const relations = parts.find(part => part.name === 'word/_rels/document.xml.rels')
+  if (!relations) return null
+  const parsed = parseXml(relations.data.toString('utf8'))
+  const roots = parsed.children.filter(node => node.type === 'tag')
+  const packageElement = (node: XmlNode, local: string): boolean => {
+    if (!('name' in node)) return false
+    const pieces = node.name.split(':')
+    return pieces[pieces.length - 1] === local &&
+      namespace(node, pieces.length === 2 ? pieces[0] : '') === 'http://schemas.openxmlformats.org/package/2006/relationships'
+  }
+  if (roots.length !== 1 || !packageElement(roots[0], 'Relationships')) throw new Error('Invalid Word relationship root')
+  const types = new Set(['http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles',
+    'http://purl.oclc.org/ooxml/officeDocument/relationships/styles'])
+  const matches = children(roots[0]).filter(node => packageElement(node, 'Relationship') &&
+    'attribs' in node && types.has(node.attribs.Type))
+  if (matches.length > 1) throw new Error('Ambiguous Word styles relationships')
+  if (!matches.length) return null
+  const relationship = matches[0]
+  if (!('attribs' in relationship)) throw new Error('Invalid Word styles relationship')
+  if (relationship.attribs.TargetMode === 'External') throw new Error('External Word styles are never resolved')
+  if (relationship.attribs.TargetMode !== undefined && relationship.attribs.TargetMode !== 'Internal') {
+    throw new Error('Non-internal Word styles are never resolved')
+  }
+  const target = relationship.attribs.Target
+  if (!target || /\\|[?#%]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || /[\u0000-\u0020]/.test(target)) {
+    throw new Error('Unsafe Word styles target')
+  }
+  const filename = posix.normalize(target.startsWith('/') ? target.slice(1) : posix.join('word', target))
+  if (filename === '..' || filename.startsWith('../')) throw new Error('Unsafe Word styles target')
+  if (!parts.some(part => part.name === filename)) throw new Error('Word styles relationship target missing')
+  return filename
+}
+
+/**
  * Resolve the styles part through the main document relationships whenever a
  * styles relationship exists: external, duplicate, missing, mistyped or unsafe
  * targets refuse. Only when *no* styles relationship is declared does the
@@ -113,29 +155,8 @@ function stylesRoot(part: OoxmlZipPart): { xml: string; root: XmlNode; namespace
  * treated as authority over a declared relationship.
  */
 export function resolveStylesPartName(parts: OoxmlZipPart[]): string | null {
-  const relations = parts.find(part => part.name === 'word/_rels/document.xml.rels')
-  const matches = (() => {
-    if (!relations) return []
-    const parsed = parseXml(relations.data.toString('utf8'))
-    const roots = parsed.children.filter(node => node.type === 'tag')
-    if (roots.length !== 1) throw new Error('Invalid Word relationship root')
-    return children(roots[0]).filter(node => 'attribs' in node &&
-      typeof node.attribs.Type === 'string' && node.attribs.Type.endsWith('/styles'))
-  })()
-  if (matches.length > 1) throw new Error('Ambiguous Word styles relationships')
-  if (matches.length) {
-    const relationship = matches[0]
-    if (!('attribs' in relationship)) throw new Error('Invalid Word styles relationship')
-    if (relationship.attribs.TargetMode === 'External') throw new Error('External Word styles are never resolved')
-    const target = relationship.attribs.Target
-    if (!target || /\\|[?#%]|^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || /[\u0000-\u0020]/.test(target)) {
-      throw new Error('Unsafe Word styles target')
-    }
-    const filename = posix.normalize(target.startsWith('/') ? target.slice(1) : posix.join('word', target))
-    if (filename === '..' || filename.startsWith('../')) throw new Error('Unsafe Word styles target')
-    if (!parts.some(part => part.name === filename)) throw new Error('Word styles relationship target missing')
-    return filename
-  }
+  const linked = resolveLinkedStylesPartName(parts)
+  if (linked) return linked
   return parts.some(part => part.name === 'word/styles.xml') ? 'word/styles.xml' : null
 }
 

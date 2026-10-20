@@ -3,8 +3,10 @@ import { describe, expect, it } from 'vitest'
 import type { OoxmlZipPart } from '../../src/main/ooxml-zip'
 import {
   authorRichWordStoryPart, importRichWordStoryPart, proveRichWordStoryPart, renderRichWordStoryPart,
-  wordStoryRichContext, type WordStoryRichContext
+  verifyRichStoryModelCorrespondence, wordStoryRichContext, type WordStoryRichContext
 } from '../../src/main/ooxml/story-rich-authoring'
+import { renderWordStoryPart } from '../../src/main/ooxml/story-authoring'
+import { WORD_STORY_AUTHORED_TABLE_LOOK } from '../../src/main/ooxml/story-table-look'
 import { publishStoryRelationshipsPart } from '../../src/main/ooxml/story-publication'
 import {
   isWordRichStories, isWordStoryRichModel, richStoryModelBlockIds, WORD_STORY_IMAGE_NODE,
@@ -25,7 +27,8 @@ const GIF = Buffer.concat([Buffer.from('GIF89a', 'ascii'), Buffer.alloc(16, 3)])
 
 const STYLES = `<w:styles xmlns:w="${W}">` +
   '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>' +
-  '<w:style w:type="character" w:styleId="Emphasis"><w:name w:val="Emphasis"/></w:style>' +
+  '<w:style w:type="character" w:styleId="Emphasis"><w:name w:val="Emphasis"/><w:rPr><w:i/></w:rPr></w:style>' +
+  '<w:style w:type="character" w:styleId="Strong"><w:name w:val="Strong"/><w:rPr><w:b/></w:rPr></w:style>' +
   '<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/></w:style>' +
   '</w:styles>'
 const NUMBERING = `<w:numbering xmlns:w="${W}">` +
@@ -177,6 +180,26 @@ describe('rich story rendering: styles, lists, images and tables', () => {
 })
 
 describe('rich story publication and proof', () => {
+  it('ignores the inert shared structural-object default but refuses active or forged values', () => {
+    for (const value of [null, true, false, 'true', {}]) {
+      const parts = fixture()
+      const before = parts.map(part => ({ name: part.name, data: Buffer.from(part.data) }))
+      const model = { type: 'doc', content: [{ type: 'paragraph', attrs: { wordObjectStructural: value },
+        content: [{ type: 'text', text: 'Plain header' }] }] }
+      const publish = () => authorRichWordStoryPart(parts, story(model), wordStoryRichContext(parts, W))
+      if (value === null) {
+        expect(renderWordStoryPart(story(model), W).toString()).toContain('Plain header')
+        const authored = publish()
+        expect(authored.bytes.toString()).toContain('Plain header')
+        expect(authored.bytes.toString()).not.toContain('wordObjectStructural')
+      } else {
+        expect(() => renderWordStoryPart(story(model), W)).toThrow()
+        expect(publish).toThrow()
+        expect(parts).toEqual(before)
+      }
+    }
+  })
+
   it('publishes part, relationships and content types and proves the full model', () => {
     const parts = fixture()
     const before = new Map(parts.map(part => [part.name, part.data.toString('base64')]))
@@ -277,29 +300,29 @@ describe('rich story publication and proof', () => {
   })
 })
 
-describe('rich story semantic reimport', () => {
-  /** Block-identity-free, mark-order-insensitive projection for semantic round-trip comparison. */
-  const projection = (model: unknown): unknown => {
-    const stripped = JSON.parse(JSON.stringify(model, (key, value) => {
-      if (key === 'blockId') return undefined
-      if (key === 'marks' && Array.isArray(value)) {
-        return [...value].sort((a, b) => String(a.type).localeCompare(String(b.type)))
-      }
-      return value
-    }))
-    const clean = (node: unknown): void => {
-      if (!node || typeof node !== 'object') return
-      if (Array.isArray(node)) return node.forEach(clean)
-      const record = node as Record<string, unknown>
-      if (record.attrs && typeof record.attrs === 'object' && !Object.keys(record.attrs as object).length) {
-        delete record.attrs
-      }
-      Object.values(record).forEach(clean)
+/** Block-identity-free, mark-order-insensitive projection for semantic round-trip comparison. */
+function projection(model: unknown): unknown {
+  const stripped = JSON.parse(JSON.stringify(model, (key, value) => {
+    if (key === 'blockId') return undefined
+    if (key === 'marks' && Array.isArray(value)) {
+      return [...value].sort((a, b) => String(a.type).localeCompare(String(b.type)))
     }
-    clean(stripped)
-    return stripped
+    return value
+  }))
+  const clean = (node: unknown): void => {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) return node.forEach(clean)
+    const record = node as Record<string, unknown>
+    if (record.attrs && typeof record.attrs === 'object' && !Object.keys(record.attrs as object).length) {
+      delete record.attrs
+    }
+    Object.values(record).forEach(clean)
   }
+  clean(stripped)
+  return stripped
+}
 
+describe('rich story semantic reimport', () => {
   it('reimports rendered parts semantically (styles, lists, images, tables, fields, marks)', () => {
     const parts = fixture()
     const ctx = wordStoryRichContext(parts, W)
@@ -366,5 +389,115 @@ describe('rich story semantic reimport', () => {
       '<pic:pic><pic:blipFill><a:blip r:embed="lexicon-story-image-1"/></pic:blipFill></pic:pic>' +
       '</a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:hdr>'
     expect(() => importRichWordStoryPart(Buffer.from(drawing), blank, ctx)).toThrow(/no trusted relationship/)
+  })
+})
+
+describe('rich story character styles and tab stops', () => {
+  it('authors character-style runs through the package catalog and reimports them', () => {
+    const parts = fixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const model = { type: 'doc', content: [
+      { type: 'paragraph', attrs: { blockId: 'p-1' }, content: [
+        { type: 'text', text: 'Styled',
+          marks: [{ type: 'textStyle', attrs: { characterStyleId: 'Emphasis', color: '#00FF00' } }] }
+      ] }
+    ] }
+    const authored = authorRichWordStoryPart(parts, story(model), ctx)
+    const xml = authored.bytes.toString('utf8')
+    // CT_RPr order: rStyle precedes the direct run properties.
+    expect(xml).toContain('<w:rStyle w:val="Emphasis"/>')
+    expect(xml.indexOf('<w:rStyle')).toBeLessThan(xml.indexOf('<w:color'))
+    expect(authored.proof.characterStyles).toEqual(['Emphasis'])
+    expect(projection(importRichWordStoryPart(authored.bytes, null, ctx))).toEqual(projection(model))
+  })
+
+  it('refuses unknown, mistyped, malformed or conflicting character style references', () => {
+    const parts = fixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const paragraph = (marks: Array<Record<string, unknown>>) => story({ type: 'doc', content: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'x', marks }] }
+    ] })
+    expect(() => renderRichWordStoryPart(paragraph([{ type: 'textStyle', attrs: { characterStyleId: 'Missing' } }]), ctx))
+      .toThrow(/Unknown Word story style/)
+    expect(() => renderRichWordStoryPart(paragraph([{ type: 'textStyle', attrs: { characterStyleId: 'Heading1' } }]), ctx))
+      .toThrow(/not a character style/)
+    expect(() => renderRichWordStoryPart(paragraph([{ type: 'textStyle', attrs: { characterStyleId: 'Bad!' } }]), ctx))
+      .toThrow(/Invalid Word story character style reference/)
+    expect(() => renderRichWordStoryPart(paragraph([
+      { type: 'textStyle', attrs: { characterStyleId: 'Emphasis' } },
+      { type: 'textStyle', attrs: { characterStyleId: 'Strong' } }
+    ]), ctx)).toThrow(/Conflicting Word story character style references/)
+    // The plain (non-rich) renderer never silently drops a character style.
+    expect(() => renderWordStoryPart(paragraph([{ type: 'textStyle', attrs: { characterStyleId: 'Emphasis' } }]), W))
+      .toThrow(/source-bound story renderer/)
+  })
+
+  it('authors custom tab stops, proves them and refuses unmodeled tab stops', () => {
+    const parts = fixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const model = { type: 'doc', content: [
+      { type: 'paragraph', attrs: { blockId: 'p-1',
+        wordParagraphFormat: { version: 1, tabs: [
+          { position: 720, alignment: 'left' }, { position: 1440, alignment: 'right', leader: 'dot' }
+        ] } },
+        content: [{ type: 'text', text: 'ab' }] }
+    ] }
+    const authored = authorRichWordStoryPart(parts, story(model), ctx)
+    expect(authored.bytes.toString('utf8')).toContain(
+      '<w:tabs><w:tab w:pos="720" w:val="left"/><w:tab w:pos="1440" w:val="right" w:leader="dot"/></w:tabs>')
+    expect(authored.proof.tabs).toEqual([[
+      { position: 720, alignment: 'left' }, { position: 1440, alignment: 'right', leader: 'dot' }
+    ]])
+    expect(projection(importRichWordStoryPart(authored.bytes, null, ctx))).toEqual(projection(model))
+    // A tab stop the modeled paragraph format cannot carry refuses instead of disappearing.
+    expect(() => importRichWordStoryPart(Buffer.from(
+      `<w:hdr xmlns:w="${W}"><w:p><w:pPr><w:tabs><w:tab/></w:tabs></w:pPr><w:r><w:t>x</w:t></w:r></w:p></w:hdr>`),
+    null, ctx)).toThrow(/Unsupported Word story tab stops/)
+  })
+
+  it('records the authored table look and the paragraph tab sequence in the proof', () => {
+    const parts = fixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const authored = authorRichWordStoryPart(parts, story(RICH_MODEL), ctx)
+    expect(authored.proof.tableLooks).toEqual([WORD_STORY_AUTHORED_TABLE_LOOK])
+    expect(authored.proof.characterStyles).toEqual([])
+    // One entry per paragraph in document order (top-level and table cells).
+    expect(authored.proof.tabs).toEqual([null, null, null, null, null])
+  })
+
+  it('serializes modeled tab characters as w:tab elements and proves them per paragraph', () => {
+    const parts = fixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const model = { type: 'doc', content: [
+      { type: 'paragraph', attrs: { blockId: 'p-1', wordParagraphFormat: { version: 1, tabs: [
+        { position: 1440, alignment: 'left' }, { position: 4320, alignment: 'right', leader: 'dot' }
+      ] } }, content: [{ type: 'text', text: 'Left\tMid\tRight' }] },
+      { type: 'paragraph', attrs: { blockId: 'p-2' }, content: [{ type: 'text', text: 'Plain' }] }
+    ] }
+    const authored = authorRichWordStoryPart(parts, story(model), ctx)
+    const xml = authored.bytes.toString('utf8')
+    // Word's own tab element, never a literal tab inside w:t.
+    expect(xml).toContain('<w:t>Left</w:t><w:tab/><w:t>Mid</w:t><w:tab/><w:t>Right</w:t>')
+    expect(xml).not.toContain('\t')
+    expect(xml).toContain('<w:tabs><w:tab w:pos="1440" w:val="left"/><w:tab w:pos="4320" w:val="right" w:leader="dot"/></w:tabs>')
+    // The proof counts tab characters per paragraph in document order, so a
+    // part that dropped or duplicated a tab cannot pass correspondence.
+    expect(authored.proof.tabCharacters).toEqual([2, 0])
+    expect(projection(importRichWordStoryPart(authored.bytes, null, ctx))).toEqual(projection(model))
+    const untabbed = structuredClone(model)
+    untabbed.content[0].content[0].text = 'Left Mid Right'
+    const plainParts = fixture()
+    const dropped = authorRichWordStoryPart(plainParts, story(untabbed), wordStoryRichContext(plainParts, W))
+    expect(dropped.proof.tabCharacters).toEqual([0, 0])
+    expect(() => verifyRichStoryModelCorrespondence(model, dropped.proof, []))
+      .toThrow(/tab characters do not match/)
+    // A tab inside a field cache is modeled (Word writes tabs in TOC results):
+    // the rich import maps the source `w:tab` back into the cached text.
+    const cachedPart = importRichWordStoryPart(Buffer.from(`<w:hdr xmlns:w="${W}"><w:p>` +
+      '<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText>PAGE</w:instrText></w:r>' +
+      '<w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>1</w:t></w:r><w:r><w:tab/></w:r>' +
+      '<w:r><w:t>2</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r></w:p></w:hdr>'), null, ctx) as {
+      content: Array<{ content: Array<{ attrs: { cached: string } }> }> }
+    expect(cachedPart.content[0].content[0].attrs.cached).toBe('1\t2')
   })
 })

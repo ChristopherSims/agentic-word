@@ -35,10 +35,15 @@ import { importWordFidelity } from '../word-fidelity'
 import { canonicalModelJSON } from '../canonical-model'
 import { applyWordCatalogEdits, type WordCatalogReceipt } from './annotation-publication'
 import {
-  commentAnchorsForRange, commentRangeTargetFromAnchors, importWordAnnotations, insertTrackedText,
-  markTrackedDeletionRange, nextRevisionSourceId,
-  resolveCommentsExtendedPartName, resolveCommentsPartName
+  classicCommentParaId, commentAnchorsForRange, commentRangeTargetFromAnchors, importWordAnnotations,
+  insertTrackedText,
+  markTrackedDeletionRange, nextCommentParaId, nextRevisionSourceId,
+  resolveCommentsExtendedPartName, resolveCommentsPartName, wordCommentParaIdPrefix
 } from './annotations'
+import {
+  WORD_COMMENT_BODY_VERSION, flattenWordCommentBody,
+  type WordCommentBody
+} from '../../shared/ooxml-comment-body'
 import { importWordFields, importWordStoryFields } from './fields'
 import { authorWordCitation } from './citations'
 import { children, name, parseXml } from './xml'
@@ -62,6 +67,26 @@ const stableStringify = (value: unknown): string => {
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, entry]) => `${JSON.stringify(key)}:${stableStringify(entry)}`)
   return `{${entries.join(',')}}`
+}
+
+/**
+ * Prepend wrapper attributes to a captured body's first paragraph. The
+ * paragraph identity is allocated by the preparation (deterministically and
+ * collision-free), so a draft body that already carries one is refused rather
+ * than emitting a duplicate attribute.
+ */
+const withFirstParagraphAttributes = (body: WordCommentBody, attributes: string): WordCommentBody => {
+  const first = body.paragraphs[0]
+  if (first?.attributes != null && /(?:^|\s)(?:[A-Za-z_][\w.-]*:)?paraId\s*=/.test(first.attributes)) {
+    throw new Error('Word comment body must not carry a paragraph identity')
+  }
+  return {
+    version: WORD_COMMENT_BODY_VERSION,
+    paragraphs: body.paragraphs.map((paragraph, index) => index === 0
+      ? { ...paragraph, attributes: [attributes, paragraph.attributes]
+          .filter((value): value is string => value !== null).join(' ') }
+      : paragraph)
+  }
 }
 
 /**
@@ -190,6 +215,10 @@ export function applyWordCatalogOperation(
   sourceParts: readonly OoxmlZipPart[], blockIds: string[],
   baseline: WordCatalogBaseline, operation: WordCatalogOperation
 ): WordCatalogBridgeApplication {
+  if ((operation.op === 'comment-create' || operation.op === 'comment-create-range' || operation.op === 'comment-reply') &&
+      operation.body?.paragraphs.some(paragraph => paragraph.attributes !== null)) {
+    throw new Error('Word comment body must not carry a paragraph identity or other captured metadata')
+  }
   const annotations = structuredClone(baseline.annotations)
   const fields = baseline.fields ? structuredClone(baseline.fields) : undefined
   const storyFields = (baseline.storyFields ?? []).map(story => structuredClone(story))
@@ -216,10 +245,13 @@ export function applyWordCatalogOperation(
     parts = authored.parts
     authoredCitation = { sourceKey: authored.sourceKey, sourcesPart: authored.sourcesPart, createdPart: authored.createdPart }
     receipt = {
-      commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [], resolvedComments: [],
+      commentTextEdits: [], commentBodyEdits: [], createdComments: [], removedComments: [], movedComments: [], reanchoredComments: [],
+      bootstrappedThreads: [],
+      resolvedComments: [],
       createdRevisions: [], resolvedRevisions: [], refreshedFields: [], changedParts: authored.changedParts,
       bodyChanged: true, bodyModelPreserved: false,
-      requiresModelReprojection: true, rebindOnly: false, touchedBlockIds: [operation.blockId]
+      requiresModelReprojection: true, rebindOnly: false, touchedBlockIds: [operation.blockId],
+      removedBlockIds: [], mergedParagraphs: 0
     }
     return { parts, receipt, authoredCitation }
   }
@@ -273,11 +305,14 @@ export function applyWordCatalogOperation(
       part.name === 'word/document.xml' ? { name: part.name, data: Buffer.from(nextDocument) } : part)
     const touchedBlockIds = Array.from(new Set(anchors.map(anchor => anchor.blockId)))
     receipt = {
-      commentTextEdits: [], createdComments: [], removedComments: [], movedComments: [], resolvedComments: [],
+      commentTextEdits: [], commentBodyEdits: [], createdComments: [], removedComments: [], movedComments: [], reanchoredComments: [],
+      resolvedComments: [],
+      bootstrappedThreads: [],
       createdRevisions: [{ id: operation.id, sourceId, anchors }],
       resolvedRevisions: [], refreshedFields: [], changedParts: ['word/document.xml'],
       bodyChanged: true, bodyModelPreserved: false,
-      requiresModelReprojection: true, rebindOnly: false, touchedBlockIds
+      requiresModelReprojection: true, rebindOnly: false, touchedBlockIds,
+      removedBlockIds: [], mergedParagraphs: 0
     }
     return { parts, receipt, authoredCitation }
   }
@@ -285,6 +320,12 @@ export function applyWordCatalogOperation(
   const afterAnnotations = structuredClone(annotations)
   const afterFields = fields ? structuredClone(fields) : undefined
   const afterStories = storyFields.map(story => structuredClone(story))
+  // Rich comment bodies ride the canonical catalog: the after-model carries
+  // the bounded captured body beside its flat projection, so a formatting-only
+  // edit is a real canonical change (a new target model hash), and the bridge
+  // proves each published definition reimports to exactly the requested body.
+  const createdCommentBodies = new Map<string, WordCommentBody>()
+  const commentBodyEdits = new Map<string, WordCommentBody>()
   const documentXmlOf = (): string => {
     const part = sourceParts.find(entry => entry.name === 'word/document.xml')
     if (!part) throw new Error('Word package part missing: word/document.xml')
@@ -300,11 +341,129 @@ export function applyWordCatalogOperation(
       const anchors = operation.op === 'comment-create'
         ? [operation.anchor]
         : commentAnchorsForRange(documentXmlOf(), blockIds, operation)
+      const body = operation.body ?? null
+      if (body !== null) createdCommentBodies.set(operation.id, body)
       afterAnnotations.comments.push({
         id: operation.id, sourceId: null, author: operation.author, initials: operation.initials,
-        date: operation.date, status: 'open', text: operation.text,
-        editableBody: true, bodyChecksum: null, anchors, thread: null
+        date: operation.date, status: 'open', text: body ? flattenWordCommentBody(body) : operation.text,
+        body, editableBody: true, bodyChecksum: null, anchors, thread: null
       })
+      break
+    }
+    case 'comment-reply': {
+      // Reply creation: definition-only. The parent must carry a captured
+      // thread; a classic parent (no thread in the catalog) gains its exact
+      // paragraph identity through the deterministic bootstrap — a valid,
+      // unambiguous `w14:paraId` on its first paragraph is reused, otherwise
+      // a single-paragraph classic comment gets a freshly allocated identity
+      // and a sealed `bootstrappedThreads` entry. The reply's own identity is
+      // allocated deterministically across the comments, commentsExtended and
+      // body parts so it can never collide.
+      if (afterAnnotations.comments.some(comment => comment.id === operation.id)) {
+        throw new Error('Word comment identity already exists')
+      }
+      const parent = findComment(afterAnnotations, operation.parentId)
+      const commentsPartName = resolveCommentsPartName(sourceParts)
+      const extendedPartName = resolveCommentsExtendedPartName(sourceParts)
+      const commentsXml = commentsPartName
+        ? sourceParts.find(part => part.name === commentsPartName)?.data.toString('utf8') ?? null
+        : null
+      const extendedXml = extendedPartName
+        ? sourceParts.find(part => part.name === extendedPartName)?.data.toString('utf8') ?? null
+        : null
+      if (commentsXml === null) {
+        throw new Error('Word comment replies require the comments part')
+      }
+      let parentParaId: string
+      if (parent.thread) {
+        parentParaId = parent.thread.paraId
+      } else {
+        if (parent.sourceId === null) throw new Error('Word comment replies require a source-bound parent')
+        const classic = classicCommentParaId(commentsXml, parent.sourceId)
+        if (classic.paraId) {
+          parentParaId = classic.paraId
+        } else if (classic.allocatable) {
+          parentParaId = nextCommentParaId(commentsXml, extendedXml, documentXmlOf())
+        } else {
+          throw new Error('Word comment replies to a classic comment require an exact single-paragraph thread identity')
+        }
+        // The bootstrap surfaces in the sealed plan through the bridge
+        // receipt (the parent gains a captured thread in the after catalog).
+        parent.thread = { paraId: parentParaId, paraIdParent: null, done: false }
+      }
+      // The freshly allocated parent identity is not in any part yet, so the
+      // reply's own allocation must exclude it explicitly.
+      const paraId = nextCommentParaId(commentsXml, extendedXml, documentXmlOf(), `w14:paraId="${parentParaId}"`)
+      if (paraId === parentParaId) throw new Error('Word comment paragraph identity allocation collided')
+      const draftBody = operation.body ?? null
+      // The reply's first paragraph carries the allocated identity, so the
+      // rendered definition (and the reprojected catalog) mirror each other
+      // byte-for-byte.
+      const replyBody = draftBody
+        ? withFirstParagraphAttributes(draftBody, `${wordCommentParaIdPrefix(commentsXml)}:paraId="${paraId}"`)
+        : null
+      if (replyBody !== null) createdCommentBodies.set(operation.id, replyBody)
+      afterAnnotations.comments.push({
+        id: operation.id, sourceId: null, author: operation.author, initials: operation.initials,
+        date: operation.date, status: 'open', text: replyBody ? flattenWordCommentBody(replyBody) : operation.text,
+        body: replyBody, editableBody: true, bodyChecksum: null, anchors: [],
+        thread: { paraId, paraIdParent: parentParaId, done: false }
+      })
+      break
+    }
+    case 'comment-reanchor': {
+      // Reply reanchoring: definition-only. A captured reply relocates its
+      // captured parent linkage onto another captured comment of the same
+      // package; a non-leaf reply carries its entire captured subtree along,
+      // so the subtree must be acyclic, within the chain-depth budget, and
+      // the new parent must not hang inside it. The new parent's fully
+      // captured ancestor chain must reach a root without passing through the
+      // reply. Everything else refuses rather than rethreading ambiguously.
+      const reply = findComment(afterAnnotations, operation.id)
+      if (!reply.thread || reply.thread.paraIdParent === null) {
+        throw new Error('Word comment reanchoring requires a captured modern-comment reply')
+      }
+      const parent = findComment(afterAnnotations, operation.parentId)
+      if (!parent.thread) {
+        throw new Error('Word comment reanchoring requires a captured modern-comment parent')
+      }
+      if (parent.thread.paraId === reply.thread.paraId) {
+        throw new Error('A Word comment reply cannot be its own parent')
+      }
+      if (parent.thread.paraId === reply.thread.paraIdParent) {
+        throw new Error('Word comment reply already has this captured parent')
+      }
+      const childrenOf = new Map<string, string[]>()
+      for (const comment of afterAnnotations.comments) {
+        if (!comment.thread?.paraIdParent) continue
+        const list = childrenOf.get(comment.thread.paraIdParent) ?? []
+        list.push(comment.thread.paraId)
+        childrenOf.set(comment.thread.paraIdParent, list)
+      }
+      const subtree = new Set<string>([reply.thread.paraId])
+      const frontier = [reply.thread.paraId]
+      while (frontier.length) {
+        for (const paraId of childrenOf.get(frontier.pop()!) ?? []) {
+          if (subtree.has(paraId)) throw new Error('Word comment thread cycle in the catalog')
+          subtree.add(paraId)
+          frontier.push(paraId)
+          if (subtree.size > 1000) throw new Error('Word comment thread chain budget exceeded')
+        }
+      }
+      if (subtree.has(parent.thread.paraId)) {
+        throw new Error('Word comment reanchoring would create a thread cycle')
+      }
+      const byParaId = new Map(afterAnnotations.comments.map(comment => [comment.thread?.paraId, comment]))
+      const seen = new Set<string>(subtree)
+      let cursor: string | null = parent.thread.paraId
+      while (cursor !== null) {
+        if (seen.has(cursor)) throw new Error('Word comment reanchoring would create a thread cycle')
+        const ancestor = byParaId.get(cursor)
+        if (!ancestor?.thread) throw new Error('Word comment reanchoring requires a captured parent chain')
+        seen.add(cursor)
+        cursor = ancestor.thread.paraIdParent
+      }
+      reply.thread = { ...reply.thread, paraIdParent: parent.thread.paraId }
       break
     }
     case 'comment-delete': {
@@ -314,7 +473,28 @@ export function applyWordCatalogOperation(
       break
     }
     case 'comment-text': {
-      findComment(afterAnnotations, operation.id).text = operation.text
+      const comment = findComment(afterAnnotations, operation.id)
+      if (comment.text !== operation.text) {
+        // The flat rewrite re-renders the definition from text alone; the
+        // previous canonical body no longer describes it, so the after-model
+        // carries no body claim and the reprojected reimport recaptures it.
+        comment.body = null
+      }
+      comment.text = operation.text
+      break
+    }
+    case 'comment-body': {
+      // Rich body replacement: the definition is re-rendered from the typed
+      // model beside the catalog, and the flat projection is what the
+      // reprojected catalog will carry. Whether the captured body is modeled
+      // at all is proven against the verified source bytes by the bridge.
+      const comment = findComment(afterAnnotations, operation.id)
+      if (comment.sourceId === null) throw new Error('Word comment body edit requires a source-bound comment')
+      commentBodyEdits.set(operation.id, operation.body)
+      comment.text = flattenWordCommentBody(operation.body)
+      // The after-model carries the requested body as its canonical claim;
+      // source-owned paragraph wrappers are re-attached by the bridge.
+      comment.body = operation.body
       break
     }
     case 'comment-move': {
@@ -332,6 +512,22 @@ export function applyWordCatalogOperation(
       // mirrors both the status and the thread's done flag so the reprojected
       // reimport matches exactly.
       const comment = findComment(afterAnnotations, operation.id)
+      if (!comment.thread && operation.status === 'resolved') {
+        if (comment.sourceId === null || !comment.editableBody) {
+          throw new Error('Classic comment resolution requires a source-bound plain comment')
+        }
+        const commentsName = resolveCommentsPartName(parts)
+        const commentsXml = commentsName ? parts.find(part => part.name === commentsName)!.data.toString() : null
+        if (!commentsXml) throw new Error('Word comments part is missing')
+        const classic = classicCommentParaId(commentsXml, comment.sourceId)
+        if (!classic.paraId && !classic.allocatable) {
+          throw new Error('Classic comment resolution requires a single-paragraph thread identity')
+        }
+        const extendedName = resolveCommentsExtendedPartName(parts)
+        const extendedXml = extendedName ? parts.find(part => part.name === extendedName)!.data.toString() : null
+        const paraId = classic.paraId ?? nextCommentParaId(commentsXml, extendedXml, documentXmlOf())
+        comment.thread = { paraId, paraIdParent: null, done: false }
+      }
       comment.status = operation.status
       if (comment.thread) comment.thread = { ...comment.thread, done: operation.status === 'resolved' }
       break
@@ -340,6 +536,11 @@ export function applyWordCatalogOperation(
       const revision = afterAnnotations.revisions.find(entry => entry.id === operation.id)
       if (!revision) throw new Error('Word catalog operation targets an unknown revision')
       revision.state = operation.action === 'accept' ? 'accepted' : 'rejected'
+      if (revision.pairedSourceId) {
+        const paired = afterAnnotations.revisions.find(entry => entry.sourceId === revision.pairedSourceId)
+        if (!paired || paired.pairedSourceId !== revision.sourceId || paired.readOnly) throw new Error('Move pair lost its source correspondence')
+        paired.state = revision.state
+      }
       break
     }
     case 'field-cache': {
@@ -363,6 +564,8 @@ export function applyWordCatalogOperation(
     parts: sourceParts, blockIds,
     beforeAnnotations: annotations, afterAnnotations,
     ...(fields && afterFields ? { beforeFields: fields, afterFields } : {}),
+    ...(createdCommentBodies.size ? { createdCommentBodies } : {}),
+    ...(commentBodyEdits.size ? { commentBodyEdits } : {}),
     storyFields: storyFields.map((story, index) => ({
       scope: story.scope, blockIds: story.blockIds,
       before: story.fields, after: afterStories[index].fields
@@ -424,11 +627,24 @@ export function reprojectWordCatalogTarget(
     if (!comment || stableStringify(comment.anchors) !== stableStringify(created.anchors)) {
       throw new Error('Word comment creation reprojection mismatch')
     }
+    // Replies additionally prove the captured parent linkage round-trips.
+    if (created.thread && stableStringify(comment.thread ?? null) !== stableStringify(created.thread)) {
+      throw new Error('Word comment reply reprojection mismatch')
+    }
   }
   for (const moved of receipt.movedComments) {
     const comment = reimported.comments.find(entry => entry.id === moved.id)
     if (!comment || stableStringify(comment.anchors) !== stableStringify(moved.anchors)) {
       throw new Error('Word comment range reprojection mismatch')
+    }
+  }
+  // Reanchored replies must reimport with exactly the requested parent linkage:
+  // the byte-precise `w15:paraIdParent` round-trip is proven, never assumed.
+  for (const reanchored of receipt.reanchoredComments) {
+    const comment = reimported.comments.find(entry => entry.id === reanchored.id)
+    if (!comment || comment.thread?.paraId !== reanchored.paraId ||
+        comment.thread?.paraIdParent !== reanchored.paraIdParent) {
+      throw new Error('Word comment reanchoring reprojection mismatch')
     }
   }
   // Resolved/reopened comments must reimport with exactly the requested
@@ -527,9 +743,15 @@ export function prepareWordCatalogChange(input: WordCatalogPreparationInput): Wo
     targetPackageHash,
     targetModelHash,
     operation: input.operation,
-    createdComments: receipt.createdComments.map(({ id, sourceId }) => ({ id, sourceId })),
+    createdComments: receipt.createdComments.map(({ id, sourceId, thread }) => ({ id, sourceId,
+      ...(thread !== undefined ? { thread } : {}) })),
     removedComments: receipt.removedComments.map(({ id, sourceId }) => ({ id, sourceId })),
     movedComments: receipt.movedComments.map(({ id, sourceId }) => ({ id, sourceId })),
+    reanchoredComments: receipt.reanchoredComments.map(({ id, sourceId, paraId, paraIdParent }) =>
+      ({ id, sourceId, paraId, paraIdParent })),
+    ...(receipt.bootstrappedThreads.length ? {
+      bootstrappedThreads: receipt.bootstrappedThreads.map(({ id, sourceId, paraId }) => ({ id, sourceId, paraId }))
+    } : {}),
     resolvedComments: receipt.resolvedComments,
     createdRevisions: receipt.createdRevisions.map(({ id, sourceId }) => ({ id, sourceId })),
     resolvedRevisions: receipt.resolvedRevisions,
@@ -675,9 +897,27 @@ function rekeyNode(
     if (baselineId !== undefined) out.attrs.blockId = baselineId
   }
   const bChildren = baseline.content ?? []
-  out.content = (candidate.content ?? []).map((child, index) => {
-    const before = bChildren[index]
+  const cChildren = candidate.content ?? []
+  // A structural resolution (a table row or cell removed by accept/reject)
+  // changes how many children the touched block has. Index pairing would then
+  // bind every following node to the wrong baseline identity, so survivors are
+  // paired to their own baseline node by semantic identity instead — and a
+  // candidate node that matches no baseline node refuses rather than silently
+  // becoming a "new" node.
+  const structural = bChildren.length !== cChildren.length
+  const consumed = new Set<number>()
+  out.content = cChildren.map((child, index) => {
     const childId = child.attrs?.blockId as string | undefined
+    let before = bChildren[index]
+    if (structural && childId !== undefined) {
+      const match = bChildren.findIndex((entry, position) => !consumed.has(position) &&
+        entry.type === child.type && sameStripped(entry, child))
+      if (match === -1) {
+        throw new Error('Word canonical structural reprojection could not match a nested block to the baseline')
+      }
+      consumed.add(match)
+      before = bChildren[match]
+    }
     if (before && before.type === child.type && childId !== undefined &&
         before.attrs?.blockId !== undefined) {
       return rekeyNode(before, child, touched, fresh)
@@ -730,7 +970,8 @@ function mergeStoryBindings(
 
 /** Physical body blocks are the content prefix carrying `wordBlock` source references. */
 function physicalSplit(content: CanonNode[]): { physical: CanonNode[]; notes: CanonNode[] } {
-  const index = content.findIndex(node => node.attrs?.wordBlock === undefined)
+  const index = content.findIndex(node => node.attrs?.wordBlock === undefined ||
+    node.type === 'footnoteContent' || node.type === 'wordNoteBody')
   const physical = index === -1 ? content : content.slice(0, index)
   const notes = index === -1 ? [] : content.slice(index)
   physical.forEach((node, position) => {
@@ -921,37 +1162,80 @@ export function prepareCanonicalWordCatalogChange(
   const catalogDigest = wordCatalogBaselineDigest(baselineCatalogs)
 
   const applied = applyWordCatalogOperation(sourceParts, blockIds, baselineCatalogs, input.operation)
-  const catalogs = reprojectWordCatalogTarget(applied.parts, blockIds, baselineCatalogs, applied.receipt)
+  // Rebind the trusted block list onto the candidate package: a proven
+  // paragraph-mark merge absorbs the following sibling, so its block
+  // identity leaves the top-level list.
+  const mergedAway = new Set(applied.receipt.removedBlockIds)
+  const candidateBlockIds = mergedAway.size ? blockIds.filter(id => !mergedAway.has(id)) : blockIds
+  if (mergedAway.size && candidateBlockIds.length === 0) {
+    throw new Error('Word paragraph-mark merge removed every body block')
+  }
+  const catalogs = reprojectWordCatalogTarget(applied.parts, candidateBlockIds, baselineCatalogs, applied.receipt)
 
   // Round-trip through real ZIP bytes and the central read-only importer.
   const candidateBytes = writeZipParts(applied.parts)
   const candidateModel = importWordFidelity(candidateBytes)
   const candidateContent = candidateModel.content as CanonNode[]
   const candidateSplit = physicalSplit(candidateContent)
-  if (candidateSplit.physical.length !== physical.length ||
+  if (candidateSplit.physical.length !== physical.length - mergedAway.size ||
       candidateSplit.notes.length !== notes.length) {
     throw new Error('Word canonical block count changed during reprojection')
   }
 
   const touched = new Set(applied.receipt.touchedBlockIds)
   const fresh = new Set<string>()
-  const content = candidateContent.map((node, index) =>
-    rekeyNode(baselineContent[index], node, touched, fresh))
+  // Skip merged-away baseline blocks; the surviving order must align
+  // one-to-one with the candidate content.
+  const content: CanonNode[] = []
+  let candidateIndex = 0
+  for (const baselineNode of baselineContent) {
+    const baselineId = String((baselineNode.attrs ?? {}).blockId ?? '')
+    if (mergedAway.has(baselineId)) continue
+    const candidateNode = candidateContent[candidateIndex++]
+    if (!candidateNode) throw new Error('Word canonical block count changed during reprojection')
+    content.push(rekeyNode(baselineNode, candidateNode, touched, fresh))
+  }
+  if (candidateIndex !== candidateContent.length) {
+    throw new Error('Word canonical block count changed during reprojection')
+  }
   const rekeyed = new Set<string>()
   content.forEach(node => collectNodeIds(node, rekeyed))
   fresh.forEach(id => rekeyed.delete(id))
 
-  // Root attrs: derived display metadata must be unchanged; catalogs come
-  // from the reprojection; story bindings advance checksums only.
+  // Only a captured section revision can advance section/page geometry.
+  // The candidate values above come from the verified candidate package.
   const baselineAttrs = (baselineModel.attrs ?? {}) as Record<string, unknown>
   const candidateAttrs = { ...((candidateModel.attrs ?? {}) as Record<string, unknown>) }
-  for (const key of ['wordPageLayout', 'wordSections', 'wordStyles', 'wordNotes'] as const) {
+  const operation = input.operation
+  const sectionResolution = operation.op === 'revision-resolve' &&
+    baselineCatalogs.annotations?.revisions.some(revision =>
+      revision.id === operation.id && revision.kind === 'section-format' &&
+      revision.state === 'pending' && !revision.readOnly)
+  for (const key of ['wordPageLayout', 'wordSections', 'wordStyles', 'wordBodyTabDefaults', 'wordBodyTabDecimalProfile', 'wordNotes'] as const) {
+    if (sectionResolution && (key === 'wordPageLayout' || key === 'wordSections')) continue
     if (JSON.stringify(baselineAttrs[key] ?? null) !== JSON.stringify(candidateAttrs[key] ?? null)) {
       throw new Error(`Word canonical root metadata changed during reprojection: ${key}`)
     }
   }
+  const expectedStories = structuredClone(baselineAttrs.wordStories) as WordStories | undefined
+  if (input.operation.op === 'field-cache' && input.operation.scope.scope === 'story') {
+    const operation = input.operation
+    const partName = input.operation.scope.partName
+    const catalog = baselineCatalogs.storyFields?.find(entry => sameScope(entry.scope, operation.scope))
+    const fieldIndex = catalog?.fields.fields.findIndex(field => field.id === operation.id)
+    const expected = expectedStories?.stories.find(story => story.partName === partName)
+    let ordinal = 0
+    const update = (node: CanonNode): void => {
+      if (node.type === 'wordField') {
+        if (ordinal === fieldIndex) node.attrs = { ...node.attrs, cached: operation.cached }
+        ordinal++
+      }
+      node.content?.forEach(update)
+    }
+    if (expected?.model) update(expected.model as CanonNode)
+  }
   const stories = mergeStoryBindings(
-    (baselineAttrs.wordStories ?? undefined) as WordStories | undefined,
+    expectedStories,
     (candidateAttrs.wordStories ?? undefined) as WordStories | undefined)
   delete candidateAttrs.wordAnnotations
   delete candidateAttrs.wordFields
@@ -996,9 +1280,15 @@ export function prepareCanonicalWordCatalogChange(
     targetModelHash,
     targetCatalogDigest,
     operation: input.operation,
-    createdComments: applied.receipt.createdComments.map(({ id, sourceId }) => ({ id, sourceId })),
+    createdComments: applied.receipt.createdComments.map(({ id, sourceId, thread }) => ({ id, sourceId,
+      ...(thread !== undefined ? { thread } : {}) })),
     removedComments: applied.receipt.removedComments.map(({ id, sourceId }) => ({ id, sourceId })),
     movedComments: applied.receipt.movedComments.map(({ id, sourceId }) => ({ id, sourceId })),
+    reanchoredComments: applied.receipt.reanchoredComments.map(({ id, sourceId, paraId, paraIdParent }) =>
+      ({ id, sourceId, paraId, paraIdParent })),
+    ...(applied.receipt.bootstrappedThreads.length ? {
+      bootstrappedThreads: applied.receipt.bootstrappedThreads.map(({ id, sourceId, paraId }) => ({ id, sourceId, paraId }))
+    } : {}),
     resolvedComments: applied.receipt.resolvedComments,
     createdRevisions: applied.receipt.createdRevisions.map(({ id, sourceId }) => ({ id, sourceId })),
     resolvedRevisions: applied.receipt.resolvedRevisions,

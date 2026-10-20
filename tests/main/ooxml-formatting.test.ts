@@ -49,7 +49,13 @@ describe('OOXML styles and paragraph format adapters', () => {
     expect(xml(output)).toContain('w:pStyle w:val="lexicon-title"')
     const unknown = structuredClone(baseline)
     unknown.content[0].attrs.wordStyleId = 'NotInPackage'
-    expect(() => exportWordFidelity(bytes, baseline, unknown)).toThrow('not defined')
+    // The derived body-tab display still pins the captured style binding, so a
+    // lone style reference change refuses as a stale pin before resolution.
+    expect(() => exportWordFidelity(bytes, baseline, unknown)).toThrow('body tab context style binding')
+    const unbound = structuredClone(baseline)
+    delete unbound.content[0].attrs.wordStyleDisplay
+    unbound.content[0].attrs.wordStyleId = 'NotInPackage'
+    expect(() => exportWordFidelity(bytes, baseline, unbound)).toThrow('not defined')
     next.content[0].attrs.wordParagraphFormat = { version: 1, tabs: [{ position: -1, alignment: 'left' }] }
     expect(() => exportWordFidelity(bytes, baseline, next)).toThrow('formatting')
   })

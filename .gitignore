@@ -68,11 +68,14 @@ examples
 
 !INSTALLER_GUIDE.md
 
-# Track only the OOXML migration plan and its implementation support matrix.
+# Track OOXML migration, compatibility and release-validation reports.
 !docs/
 docs/*
 !docs/ooxml-migration-plan.md
 !docs/ooxml-compatibility-matrix.md
+!docs/ooxml-layout-performance-workstreams.md
+!docs/ooxml-annotation-workstreams.md
+!docs/release-validation-2026-10-14.md
 
 # Generated, isolated Word reference-render evidence (not application source).
 /tmp/word-authoring-render-*/

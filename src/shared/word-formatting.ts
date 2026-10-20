@@ -4,7 +4,7 @@ export interface WordParagraphFormat {
   lineRule?: 'auto' | 'exact' | 'atLeast'
   left?: number; right?: number; firstLine?: number; hanging?: number
   keepLines?: boolean; widowControl?: boolean; bidi?: boolean
-  tabs?: Array<{ position: number; alignment: 'left' | 'right' | 'center' | 'decimal' | 'bar' | 'clear'; leader?: 'none' | 'dot' | 'hyphen' | 'underscore' }>
+  tabs?: Array<{ position: number; alignment: 'left' | 'right' | 'center' | 'decimal' | 'bar' | 'clear'; leader?: 'none' | 'dot' | 'hyphen' | 'underscore' | 'middleDot' }>
 }
 export interface WordPageLayout {
   version: 1; width: number; height: number
@@ -46,7 +46,7 @@ export function isWordParagraphFormat(value: unknown): value is WordParagraphFor
       if (!tab || typeof tab !== 'object' || Object.keys(tab).some(key => !['position', 'alignment', 'leader'].includes(key)) ||
         !Number.isInteger(tab.position) || (tab.position as number) < 0 || (tab.position as number) > 31680 ||
         positions.has(tab.position as number) || !['left', 'right', 'center', 'decimal', 'bar', 'clear'].includes(String(tab.alignment)) ||
-        (tab.leader !== undefined && !['none', 'dot', 'hyphen', 'underscore'].includes(String(tab.leader)))) return false
+        (tab.leader !== undefined && !['none', 'dot', 'hyphen', 'underscore', 'middleDot'].includes(String(tab.leader)))) return false
       positions.add(tab.position as number)
     }
   }

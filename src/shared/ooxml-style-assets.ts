@@ -1,3 +1,5 @@
+import { isWordThemeColorTransformList, type WordThemeColorTransform } from './ooxml-style-authoring'
+
 /** Read-only, source-derived catalog projection used by reviewed style authoring. */
 export interface WordStyleAssets {
   version: 1
@@ -6,7 +8,7 @@ export interface WordStyleAssets {
     partName: string
     checksum: string
     colors: Record<string, string>
-    colorTransforms?: Record<string, Array<{ kind: 'tint' | 'shade' | 'lumMod' | 'lumOff' | 'alpha'; value: number }>>
+    colorTransforms?: Record<string, WordThemeColorTransform[]>
     fonts: Record<string, unknown>
   } | null
 }
@@ -44,15 +46,7 @@ export function isWordStyleAssets(value: unknown): value is WordStyleAssets {
       if (!theme.colorTransforms || Array.isArray(theme.colorTransforms) || typeof theme.colorTransforms !== 'object') return false
       for (const [slot, transforms] of Object.entries(theme.colorTransforms)) {
         if (!['dk1', 'lt1', 'dk2', 'lt2', 'accent1', 'accent2', 'accent3', 'accent4', 'accent5', 'accent6', 'hlink', 'folHlink'].includes(slot) ||
-          !Array.isArray(transforms) || !transforms.length || transforms.length > 5) return false
-        const kinds = new Set<string>()
-        for (const transform of transforms) {
-          if (!transform || typeof transform !== 'object' || Array.isArray(transform) ||
-            Object.keys(transform).some(key => !['kind', 'value'].includes(key)) ||
-            !['tint', 'shade', 'lumMod', 'lumOff', 'alpha'].includes(transform.kind) ||
-            kinds.has(transform.kind) || !Number.isInteger(transform.value) || transform.value < 0 || transform.value > 100000) return false
-          kinds.add(transform.kind)
-        }
+          !isWordThemeColorTransformList(transforms) || !transforms.length) return false
       }
     }
   }

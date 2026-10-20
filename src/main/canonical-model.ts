@@ -24,6 +24,8 @@ import { isWordAuthoredPolygonWrap, isWordDrawingEffects } from '../shared/ooxml
 import { isWordSections } from '../shared/ooxml-sections'
 import { isWordNumbering, isWordNumberingLabel } from '../shared/ooxml-numbering'
 import { isWordStyleDisplay, isWordStyleSummary } from '../shared/ooxml-style-metadata'
+import { isWordBodyTabDefaults } from '../shared/word-body-tab-defaults'
+import { isWordBodyTabDecimalProfile } from '../shared/word-body-tab-decimal'
 import { isWordStyleAssets } from '../shared/ooxml-style-assets'
 import { WordFieldNode } from '../shared/story-field-node'
 import { isWordStoryFields } from '../shared/ooxml-story-fields'
@@ -35,7 +37,7 @@ import {
 } from '../shared/ooxml-complex-content'
 import { isWordAnnotations, isWordFields } from '../shared/ooxml-annotations'
 import {
-  NamedStyles, SectionBreak, Citation, CitationSource, Bibliography, CompatibilityMetadata,
+  NamedStyles, SectionBreak, InlinePageBreak, WordTab, Citation, CitationSource, Bibliography, CompatibilityMetadata,
   AssetManifest, AssetEntry, AssetReferences,
   isNamedStyleId, isSectionBreakType, isSectionOrientation, isCitationKind, isCitationSourceId,
   isMetadataText, isSafeSourceUrl,
@@ -61,7 +63,7 @@ const schema = getSchema([
   PortableTable, TableRow, TableCell, TableHeader, TextStyle, Color, FontFamily,
   FontSize, WordHighlight.configure({ multicolor: true }), WordRunLanguageMark, TextAlign.configure({ types: ['heading', 'paragraph'] }),
   FootnoteReference, FootnoteContent, PageBreak, CommentMark, RevisionHistory, BlockIdentities,
-  NamedStyles, SectionBreak, Citation, CitationSource, Bibliography, CompatibilityMetadata,
+  NamedStyles, SectionBreak, InlinePageBreak, WordTab, Citation, CitationSource, Bibliography, CompatibilityMetadata,
   AssetManifest, AssetEntry, AssetReferences, WordSourceReferences, WordPreservedBlock
 ])
 const serializer = DOMSerializer.fromSchema(schema)
@@ -136,7 +138,8 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
     if (!definition) throw new Error(`Unsupported canonical ${mark ? 'mark' : 'node'} type`)
     const fields = mark ? ['type', 'attrs'] : type === 'text' ? ['type', 'text', 'marks'] : ['type', 'attrs', 'content', 'marks']
     if (Object.keys(value).some(key => !fields.includes(key))) throw new Error('Unsupported canonical model field')
-    for (const [key, entry] of Object.entries((value.attrs ?? {}) as Record<string, unknown>)) {
+    const attrs = (value.attrs ?? {}) as Record<string, unknown>
+    for (const [key, entry] of Object.entries(attrs)) {
       if (!Object.prototype.hasOwnProperty.call(definition.spec.attrs ?? {}, key)) throw new Error(`Unsupported canonical model attribute: ${type}.${key}`)
       if (key === 'blockId' && entry !== null) {
         if (!isBlockIdentity(entry) || identities.has(entry)) throw new Error('Invalid or duplicate canonical block identity')
@@ -191,6 +194,8 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
       if (entry !== null && key === 'wordNumberingLabel' && !isWordNumberingLabel(entry)) throw new Error('Invalid Word numbering label')
       if (entry !== null && key === 'wordStyleDisplay' && !isWordStyleDisplay(entry)) throw new Error('Invalid Word style display metadata')
       if (entry !== null && key === 'wordStyles' && !isWordStyleSummary(entry)) throw new Error('Invalid Word style summary')
+      if (entry !== null && key === 'wordBodyTabDefaults' && !isWordBodyTabDefaults(entry)) throw new Error('Invalid Word body tab defaults')
+      if (entry !== null && key === 'wordBodyTabDecimalProfile' && !isWordBodyTabDecimalProfile(entry)) throw new Error('Invalid Word body tab decimal profile')
       if (entry !== null && key === 'wordStyleAssets' && !isWordStyleAssets(entry)) throw new Error('Invalid Word style assets')
       if (entry !== null && key === 'wordRowProperties' && !isWordRowProperties(entry)) throw new Error('Invalid Word row properties')
       if (entry !== null && key === 'wordCellProperties' && !isWordCellProperties(entry)) throw new Error('Invalid Word cell properties')
@@ -203,20 +208,27 @@ export function canonicalModelHTML(model: Record<string, unknown>): string {
       if (entry !== null && key === 'wordTableLayout' && !isWordTableLayout(entry)) throw new Error('Invalid Word table layout')
       if (entry !== null && key === 'wordImageRuns' && !isWordImageParagraph(entry)) throw new Error('Invalid Word image paragraph binding')
       if (entry !== null && key === 'wordAnchorStandalone' && !isWordAnchoredImage(entry)) throw new Error('Invalid Word anchored image binding')
+      if (entry !== null && key === 'wordObjectStructural' && entry !== true) throw new Error('Invalid Word structural object flag')
       if (entry !== null && key === 'wordNoteBody' && !isWordNoteBodyRef(entry)) throw new Error('Invalid Word note body binding')
       if (entry !== null && key === 'wordImageRun' && !isWordImageRunBinding(entry)) throw new Error('Invalid Word image run binding')
       if (entry !== null && key === 'wordAnchorRun' && !isWordAnchoredRunImage(entry)) throw new Error('Invalid Word anchored run binding')
       if (entry !== null && key === 'runOrdinal' &&
         (!Number.isInteger(entry) || (entry as number) < 0 || (entry as number) > 10000)) throw new Error('Invalid Word run ordinal')
-      if (entry !== null && key === 'wrap' && !wordAnchorSafeWraps.includes(entry as never)) throw new Error('Invalid Word anchor wrap')
+      if (entry !== null && key === 'wrap' && !wordAnchorSafeWraps.includes(entry as never) &&
+          !(type === 'anchoredImage' && ['tight', 'through'].includes(String(entry)) &&
+            ((attrs.wordWrapPolygon as { polygon?: unknown } | undefined)?.polygon ||
+              (attrs.wordAnchorGeometry as { polygon?: unknown } | undefined)?.polygon))) throw new Error('Invalid Word anchor wrap')
       if (entry !== null && key === 'behindDoc' && typeof entry !== 'boolean') throw new Error('Invalid Word anchor flag')
       if (entry !== null && ['positionH', 'positionV'].includes(key)) {
         const position = entry as Record<string, unknown>
         const alignments = key === 'positionH'
           ? ['left', 'center', 'right', 'inside', 'outside'] : ['top', 'center', 'bottom', 'inside', 'outside']
+        const axisKeys = Object.keys(position ?? {}).filter(field => field !== 'relativeFrom')
+        const relatives = key === 'positionH' ? ['page', 'margin', 'column'] : ['page', 'margin', 'paragraph', 'line']
         const valid = !!position && typeof position === 'object' && !Array.isArray(position) &&
-          ((Object.keys(position).length === 1 && typeof position.align === 'string' && alignments.includes(position.align)) ||
-            (Object.keys(position).length === 1 && Number.isInteger(position.offsetEmu) &&
+          (position.relativeFrom === undefined || (typeof position.relativeFrom === 'string' && relatives.includes(position.relativeFrom))) &&
+          ((axisKeys.length === 1 && typeof position.align === 'string' && alignments.includes(position.align)) ||
+            (axisKeys.length === 1 && Number.isInteger(position.offsetEmu) &&
               Math.abs(position.offsetEmu as number) <= MAX_ANCHOR_OFFSET_EMU))
         if (!valid) throw new Error('Invalid Word anchor position')
       }

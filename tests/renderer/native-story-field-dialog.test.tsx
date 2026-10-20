@@ -37,17 +37,29 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 const review = () => Array.from(document.querySelectorAll('button')).find(button => button.textContent === 'Review story field change')!
+const select = async (index: number, label: string) => {
+  await act(async () => document.querySelectorAll('[role="combobox"]')[index]
+    .dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
+  const option = Array.from(document.querySelectorAll('[role="option"]')).find(item => item.textContent === label)
+  expect(option).toBeTruthy()
+  await act(async () => (option as HTMLElement).click())
+}
+const fieldInput = (prefix: string): HTMLInputElement => {
+  const label = Array.from(document.querySelectorAll('label')).find(item => item.textContent?.startsWith(prefix))
+  expect(label, prefix).toBeTruthy()
+  return document.getElementById((label as HTMLLabelElement).htmlFor) as HTMLInputElement
+}
+const typeInto = async (input: HTMLInputElement, value: string) => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!
+  await act(async () => {
+    setter.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
 describe('native story field controls', () => {
   it('requests main-owned PAGE measurement rather than supplying renderer counts', async () => {
     vi.stubGlobal('crypto', webcrypto)
     const { prepare } = await mount()
-    const select = async (index: number, label: string) => {
-      await act(async () => document.querySelectorAll('[role="combobox"]')[index]
-        .dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 })))
-      const option = Array.from(document.querySelectorAll('[role="option"]')).find(item => item.textContent === label)
-      expect(option).toBeTruthy()
-      await act(async () => (option as HTMLElement).click())
-    }
     await select(1, 'Verify source or measured cache')
     await select(2, 'field-1: page')
     await act(async () => review().click())
@@ -65,6 +77,87 @@ describe('native story field controls', () => {
       params: { kind: 'page' }, cached: '1', form: 'complex'
     } })
     expect(document.body.textContent).toContain('Manual caches are not verified')
+  })
+  it('authors a PAGE display number format as a typed switch only', async () => {
+    const { prepare } = await mount()
+    await select(3, 'ROMAN (I, II, III)')
+    await act(async () => review().click())
+    expect(prepare).toHaveBeenCalledWith({ version: 1, domain: 'storyField', operation: {
+      op: 'story-field-author', scope, blockId: 'story-footer-default-block-1',
+      params: { kind: 'page', numberFormat: 'ROMAN' }, cached: '1', form: 'complex'
+    } })
+  })
+  it('authors TOC page-number omission and refuses a separator it cannot emit', async () => {
+    const { prepare } = await mount()
+    await select(2, 'TOC, heading levels 1–3')
+    const separator = fieldInput('Entry/page separator')
+    // The separator is meaningless without a page column, so it is disabled.
+    await act(async () => (document.querySelectorAll('input[type="checkbox"]')[2] as HTMLInputElement).click())
+    expect(separator.disabled).toBe(true)
+    await act(async () => review().click())
+    expect(prepare).toHaveBeenCalledWith({ version: 1, domain: 'storyField', operation: {
+      op: 'story-field-author', scope, blockId: 'story-footer-default-block-1',
+      params: { kind: 'toc', levels: { from: 1, to: 3 }, pageNumbers: false }, cached: '1', form: 'complex'
+    } })
+  })
+  it('authors a bounded TOC separator and refuses an unrepresentable one without IPC', async () => {
+    const { prepare } = await mount()
+    await select(2, 'TOC, heading levels 1–3')
+    await typeInto(fieldInput('Entry/page separator'), ' - ')
+    await act(async () => review().click())
+    expect(prepare).toHaveBeenCalledWith({ version: 1, domain: 'storyField', operation: {
+      op: 'story-field-author', scope, blockId: 'story-footer-default-block-1',
+      params: { kind: 'toc', levels: { from: 1, to: 3 }, separator: ' - ' }, cached: '1', form: 'complex'
+    } })
+    prepare.mockClear()
+    await typeInto(fieldInput('Entry/page separator'), 'a"b')
+    await act(async () => review().click())
+    expect(prepare).not.toHaveBeenCalled()
+    expect(document.body.textContent).toContain('separator must be')
+  })
+  it('authors structured TOC switches (omission window, style mappings, bookmark scope)', async () => {
+    const { prepare } = await mount()
+    await select(2, 'TOC, heading levels 1–3')
+    await typeInto(fieldInput('Omit page numbers for levels'), '2-3')
+    await typeInto(fieldInput('Custom style mappings'), 'Custom Head,1;Sidebar,2')
+    await typeInto(fieldInput('Bookmark scope'), 'PartTwo')
+    await act(async () => review().click())
+    expect(prepare).toHaveBeenCalledWith({ version: 1, domain: 'storyField', operation: {
+      op: 'story-field-author', scope, blockId: 'story-footer-default-block-1',
+      params: { kind: 'toc', levels: { from: 1, to: 3 }, omitLevels: { from: 2, to: 3 },
+        styleMappings: [{ style: 'Custom Head', level: 1 }, { style: 'Sidebar', level: 2 }],
+        scopeBookmark: 'PartTwo' },
+      cached: '1', form: 'complex'
+    } })
+    prepare.mockClear()
+    await typeInto(fieldInput('Omit page numbers for levels'), '4-2')
+    await act(async () => review().click())
+    expect(prepare).not.toHaveBeenCalled()
+    expect(document.body.textContent).toContain('page-omission window')
+  })
+  it('authors a REF case format and refuses an invalid one without IPC', async () => {
+    const { prepare } = await mount()
+    await select(2, 'REF')
+    await typeInto(fieldInput('Existing bookmark'), 'Target')
+    await select(3, 'Caps (First Letter Of Each Word)')
+    await act(async () => review().click())
+    expect(prepare).toHaveBeenCalledWith({ version: 1, domain: 'storyField', operation: {
+      op: 'story-field-author', scope, blockId: 'story-footer-default-block-1',
+      params: { kind: 'ref', bookmark: 'Target', caseFormat: 'Caps' }, cached: '1', form: 'complex'
+    } })
+  })
+  it('authors TOC whitespace preservation as typed switches', async () => {
+    const { prepare } = await mount()
+    await select(2, 'TOC, heading levels 1–3')
+    await act(async () => {
+      const inputs = document.querySelectorAll('input[type="checkbox"]')
+      ;(inputs[0] as HTMLInputElement).click()
+      ;(inputs[1] as HTMLInputElement).click()
+    })
+    await act(async () => review().click())
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ operation: expect.objectContaining({
+      params: { kind: 'toc', levels: { from: 1, to: 3 }, preserveTabs: true, preserveLineBreaks: true }
+    }) }))
   })
   it('refuses a stale document snapshot without sending IPC', async () => {
     const { prepare } = await mount()

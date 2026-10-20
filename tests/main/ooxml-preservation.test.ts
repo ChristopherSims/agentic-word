@@ -99,7 +99,11 @@ describe('analyzeDocxPackage', () => {
   })
 })
 
-describe('mergeDocxPreservingPackage', () => {
+// Legacy coverage: `mergeDocxPreservingPackage` is the HTML round-trip era
+// merge with no production caller. Native publication compiles captured DOCX
+// content through the source-bound WordprocessingML compiler instead; these
+// tests pin the retained legacy contract only.
+describe('mergeDocxPreservingPackage (legacy HTML round-trip merge)', () => {
   it('replaces the body and preserves every unsupported part byte-for-byte', async () => {
     const original = makeOriginalDocx()
     const exported = await exportDocx('<p>Edited <strong>bold</strong> text</p>')

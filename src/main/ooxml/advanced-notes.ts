@@ -30,7 +30,7 @@ import {
   type WordNoteKind, type WordNotes, type WordNoteStorySettings
 } from '../../shared/ooxml-complex-content'
 import {
-  noteStory, allocateNoteId, createNoteStory, noteRendererId,
+  noteStory, noteSettingsRoot, allocateNoteId, createNoteStory, noteRendererId,
   type NoteAdapters, type NotesPackageContext, type NoteStory, type ImportedNotes, type PublishedNotes
 } from './notes'
 import { renderAuthoredTable, renderAuthoredNoteBody } from './expanded-complex-content'
@@ -79,8 +79,10 @@ function noteBodySignature(value: unknown, attributes = false): string {
 }
 type NumberingKey = (typeof NUMBERING_ORDER)[number]
 
-const bodyAsParagraph = (block: ModelNode): ModelNode =>
-  ({ type: 'paragraph', attrs: { blockId: block.attrs?.id }, content: block.content })
+const bodyAsParagraph = (block: ModelNode): ModelNode => {
+  const { id, number: _number, notePart: _notePart, ...rest } = (block.attrs || {}) as Record<string, unknown>
+  return { type: 'paragraph', attrs: { ...rest, blockId: id }, content: block.content }
+}
 
 /** Editable note body: only bounded editable paragraphs, nothing else. */
 function editableBody(element: XmlNode, adapters: NoteAdapters): XmlNode[] | null {
@@ -135,10 +137,11 @@ export function importRichNotes(ctx: NotesPackageContext, adapters: NoteAdapters
   const metadata: WordNotes = { version: 1 }
   const blocks: ModelNode[] = []
   const referenceIds: Record<WordNoteKind, Map<number, string>> = { footnote: new Map(), endnote: new Map() }
+  const settingsRoot = noteSettingsRoot(ctx)
   for (const story of stories) {
     const settings: WordNoteStorySettings = { partName: story.partName, checksum: digest(story.part.data), notes: [] }
-    const props = elements(story.root).find(node => name(node) === propsName(story.kind))
-    if (props) {
+    for (const props of [elements(story.root).find(node => name(node) === propsName(story.kind)), settingsRoot && elements(settingsRoot).find(node => name(node) === propsName(story.kind))]) {
+      if (!props) continue
       const value = (tag: string) => {
         const node = elements(props).find(item => name(item) === tag)
         return node ? attribute(node, 'val') : undefined

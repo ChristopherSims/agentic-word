@@ -9,7 +9,7 @@ import {
   acknowledgeWordCatalogPreparation, applyWordCatalogOperation, prepareWordCatalogChange,
   reprojectWordCatalogTarget, wordCatalogBaselineDigest, wordCatalogPartsDigest
 } from '../../src/main/ooxml/annotation-preparation'
-import { isWordAnnotations, isWordCatalogOperation, type WordAnnotations } from '../../src/shared/ooxml-annotations'
+import { isWordAnnotations, isWordCatalogOperation, isWordCatalogPreparationPlan, type WordAnnotations } from '../../src/shared/ooxml-annotations'
 import type { OoxmlZipPart } from '../../src/main/ooxml-zip'
 
 const W = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -255,6 +255,71 @@ function threadedCatalog(): WordAnnotations {
 }
 
 describe('comment status operations', () => {
+  it('keeps an already-open classic comment byte-exact without allocating thread metadata', () => {
+    const parts = threadedParts(), baseline = { annotations: threadedCatalog() }
+    const result = applyWordCatalogOperation(parts, ids(1), baseline,
+      { op: 'comment-status', id: 'comment-2', status: 'open' })
+    expect(result.receipt.changedParts).toEqual([])
+    expect(result.receipt.bootstrappedThreads).toEqual([])
+    result.parts.forEach((part, index) => expect(part.data).toEqual(parts[index].data))
+  })
+
+  it.each([false, true])('bootstraps classic resolve/reopen with an existing extension part: %s', existing => {
+    const parts = threadedParts().filter(part => existing || part.name !== 'word/commentsExtended.xml')
+    if (!existing) {
+      const relations = parts.find(part => part.name === 'word/_rels/document.xml.rels')!
+      relations.data = Buffer.from(relations.data.toString().replace(
+        `<Relationship Id="ce1" Type="${OFFICE_EX}" Target="commentsExtended.xml"/>`, ''))
+    }
+    const before = importWordAnnotations(THREADED_DOCUMENT, THREADED_COMMENTS, ids(1), existing ? THREADED_EXTENDED : null)
+    const original = parts.map(part => Buffer.from(part.data))
+    const baseline = { annotations: before }
+    const prepared = prepareWordCatalogChange({
+      documentId: 'doc-classic', sequence: 1, nonce: 'nonce-classic-status',
+      sourcePackageHash: wordCatalogPartsDigest(parts), modelHash: wordCatalogBaselineDigest(baseline),
+      parts, blockIds: ids(1), baseline,
+      operation: { op: 'comment-status', id: 'comment-2', status: 'resolved' }
+    })
+    expect(isWordCatalogPreparationPlan(prepared.plan)).toBe(true)
+    expect(isWordCatalogPreparationPlan({ ...prepared.plan,
+      operation: { op: 'comment-status', id: 'comment-2', status: 'open' } })).toBe(false)
+    expect(isWordCatalogPreparationPlan({ ...prepared.plan,
+      operation: { op: 'comment-status', id: 'comment-0', status: 'resolved' } })).toBe(false)
+    expect(isWordCatalogPreparationPlan({ ...prepared.plan,
+      resolvedComments: [{ id: 'comment-2', sourceId: '999', status: 'resolved' }] })).toBe(false)
+    const applied = applyWordCatalogOperation(parts, ids(1), { annotations: before },
+      { op: 'comment-status', id: 'comment-2', status: 'resolved' })
+    const target = reprojectWordCatalogTarget(applied.parts, ids(1), { annotations: before }, applied.receipt)
+    const classic = target.annotations.comments.find(comment => comment.id === 'comment-2')!
+    expect(classic.status).toBe('resolved')
+    expect(classic.thread).toMatchObject({ paraIdParent: null, done: true })
+    expect(applied.receipt.bootstrappedThreads).toHaveLength(1)
+    expect(applied.receipt.bodyModelPreserved).toBe(true)
+    expect(applied.parts.find(part => part.name === 'word/document.xml')!.data).toEqual(parts[0].data)
+    const comments = applied.parts.find(part => part.name === 'word/comments.xml')!.data.toString()
+    expect(comments).toContain('<w:t>Classic</w:t>')
+    expect(comments).toContain(THREADED_COMMENTS.match(/<w:comment w:id="0"[\s\S]*?<\/w:comment>/)![0])
+    parts.forEach((part, index) => expect(part.data).toEqual(original[index]))
+    const reopened = applyWordCatalogOperation(applied.parts, ids(1), target,
+      { op: 'comment-status', id: 'comment-2', status: 'open' })
+    expect(reopened.receipt.bootstrappedThreads).toEqual([])
+    expect(reopened.receipt.changedParts).toEqual([resolveCommentsExtendedPartName(applied.parts)])
+    const opened = reprojectWordCatalogTarget(reopened.parts, ids(1), target, reopened.receipt)
+    expect(opened.annotations.comments.find(comment => comment.id === 'comment-2')!.status).toBe('open')
+  })
+
+  it('refuses multi-paragraph classic identity allocation without mutating inputs', () => {
+    const parts = threadedParts()
+    const comments = parts.find(part => part.name === 'word/comments.xml')!
+    comments.data = Buffer.from(THREADED_COMMENTS.replace('<w:t>Classic</w:t></w:r></w:p>',
+      '<w:t>Classic</w:t></w:r></w:p><w:p><w:r><w:t>Second</w:t></w:r></w:p>'))
+    const before = importWordAnnotations(THREADED_DOCUMENT, comments.data.toString(), ids(1), THREADED_EXTENDED)
+    const original = parts.map(part => Buffer.from(part.data))
+    expect(() => applyWordCatalogOperation(parts, ids(1), { annotations: before },
+      { op: 'comment-status', id: 'comment-2', status: 'resolved' })).toThrow(/single-paragraph/)
+    parts.forEach((part, index) => expect(part.data).toEqual(original[index]))
+  })
+
   it('validates the operation shape', () => {
     expect(isWordCatalogOperation({ op: 'comment-status', id: 'comment-0', status: 'resolved' })).toBe(true)
     expect(isWordCatalogOperation({ op: 'comment-status', id: 'comment-0', status: 'closed' })).toBe(false)

@@ -197,6 +197,7 @@ describe('revision authoring operations', () => {
       .toThrow(/Stale Word canonical baseline/)
     const tamperedBaseline = baseline()
     tamperedBaseline.annotations.comments[0].text = 'forged'
+    tamperedBaseline.annotations.comments[0].body = null
     expect(() => prepareWordCatalogChange({ ...input, baseline: tamperedBaseline,
       modelHash: wordCatalogBaselineDigest(tamperedBaseline) }))
       .toThrow(/Stale Word annotation catalog/)

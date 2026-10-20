@@ -97,6 +97,8 @@ export function writeZipParts(parts: readonly OoxmlZipPart[]): Buffer {
     total += part.data.length
     if (total > MAX_TOTAL_PART_BYTES) throw new OoxmlZipError('Package exceeds the decompressed size limit')
     zip.addFile(part.name, part.data)
+    // Prepared targets and logical-source hashes must not depend on wall time.
+    zip.getEntry(part.name)!.header.time = new Date(2000, 0, 1, 0, 0, 0)
   }
   return zip.toBuffer()
 }

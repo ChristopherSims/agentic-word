@@ -88,6 +88,27 @@ const roundTrip = (parts: OoxmlZipPart[]): OoxmlZipPart[] => readZipParts(writeZ
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 const partBytes = (parts: OoxmlZipPart[]): Map<string, Buffer> => new Map(parts.map(part => [part.name, Buffer.from(part.data)]))
 
+describe('expanded deterministic list formats', () => {
+  it.each(['hex', 'decimalFullWidth', 'decimalEnclosedCircle'] as const)(
+    'publishes a %s override without changing unrelated package bytes', numFmt => {
+      const parts = packageParts()
+      const prepared = prepareStyleAuthoringMutation(parts, {
+        modelHash: 'sha256:' + 'c'.repeat(64), styles: importStyleCatalog(parts),
+        numberingChecksum: readNumberingCatalog(parts)!.checksum,
+        themeChecksum: sha256(themeXml)
+      }, [{ op: 'setNumberingOverrideLevel', numId: 5, ilvl: 0,
+        level: { numFmt, lvlText: '%1.', start: 19 } }])
+      const reopened = roundTrip(prepared.candidateParts)
+      expect(readNumberingCatalog(reopened)!.nums[0].overrides[0].level!.numFmt).toBe(numFmt)
+      for (const part of reopened) {
+        if (part.name !== 'word/numbering.xml') {
+          expect(part.data).toEqual(parts.find(source => source.name === part.name)!.data)
+        }
+      }
+      expect(readNumberingCatalog(parts)!.nums[0].overrides).toEqual([])
+    })
+})
+
 const baseBaseline = (parts: OoxmlZipPart[]) => ({
   modelHash: 'sha256:' + 'a'.repeat(64),
   styles: importStyleCatalog(parts),

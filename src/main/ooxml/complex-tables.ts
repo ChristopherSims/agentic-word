@@ -14,6 +14,7 @@
  *   renderer-supplied offsets are never trusted.
  */
 import { randomUUID } from 'crypto'
+import { renderAuthoredTable } from './expanded-complex-content'
 import { attribute, children, name, namespace, WORD_NAMESPACES, raw, escapeXml, parseXml, type XmlNode } from './xml'
 import {
   isWordTableLayout, isWordRowProperties, isWordCellProperties, wordTableAlignments,
@@ -44,6 +45,8 @@ export interface ComplexTableAdapters {
 export interface ComplexTableOptions {
   /** Capture/compile `wordRowProperties`/`wordCellProperties`/alignment. */
   extendedProperties?: boolean
+  /** New nested cells use the bounded authored-table compiler, never a source guess. */
+  structuralNestedTables?: boolean
 }
 
 const MAX_ROWS = 1000
@@ -499,6 +502,11 @@ function compileCell(cell: ModelNode, source: SourceCell | undefined, previousCe
     const sourceBlock = previousChild && source ? source.body[previousContent.indexOf(previousChild)] : undefined
     if (child.type === 'table') {
       if (!previousChild || !sourceBlock || name(sourceBlock) !== 'w:tbl') {
+        if (!previousChild && options?.structuralNestedTables && child.attrs?.wordBlock == null) {
+          if (!['paragraph', 'pageBreak'].includes(cell.content?.at(-1)?.type ?? '')) throw new Error('New nested Word tables require a closing cell paragraph')
+          return renderAuthoredTable(child, { wordNamespace: ctx.wordNamespace,
+            renderParagraph: (paragraph, before, block) => adapters.renderParagraph(paragraph, before, block) })
+        }
         throw new Error('New nested Word tables require a structural adapter')
       }
       return compileComplexTable(child, previousChild, sourceBlock, ctx, adapters, options)

@@ -99,6 +99,7 @@ describe('applyWordCatalogEdits authority', () => {
     canonicalized.comments[0].id = 'canonical-comment-1'
     const after = clone(canonicalized)
     after.comments[0].text = 'Updated'
+    after.comments[0].body = null
     const result = applyWordCatalogEdits(input({ beforeAnnotations: canonicalized, afterAnnotations: after }))
     expect(result.receipt.commentTextEdits).toEqual(['canonical-comment-1'])
     const xml = result.parts.find(part => part.name === 'word/comments.xml')!.data.toString()
@@ -117,6 +118,7 @@ describe('comment catalog edits', () => {
     const { parts, annotations } = fixture()
     const after = clone(annotations)
     after.comments[0].text = 'Revised body'
+    after.comments[0].body = null
     const result = applyWordCatalogEdits(input({ parts, beforeAnnotations: annotations, afterAnnotations: after }))
     expect(result.receipt.changedParts).toEqual(['word/comments.xml'])
     expect(result.receipt.bodyModelPreserved).toBe(true)
@@ -157,6 +159,7 @@ describe('comment catalog edits', () => {
     // A second edit rebound against the new catalog succeeds.
     const secondAfter = clone(rebound)
     secondAfter.comments[1].text = 'Revised again'
+    secondAfter.comments[1].body = null
     const second = applyWordCatalogEdits({ parts: result.parts, blockIds: BODY_IDS,
       beforeAnnotations: rebound, afterAnnotations: secondAfter })
     expect(second.parts.find(part => part.name === 'word/comments.xml')!.data.toString()).toContain('>Revised again<')

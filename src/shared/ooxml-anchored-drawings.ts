@@ -56,7 +56,7 @@ const isChecksum = (value: unknown): value is string =>
 export interface WordAnchoredAxisPosition<A extends string> {
   align?: A
   offsetEmu?: number
-  /** `relativeFrom` anchor; fixed at insertion, preserved by edits. */
+  /** Explicit bounded reference; absence in an edit preserves the source. */
   relativeFrom?: string
 }
 

@@ -45,6 +45,13 @@ const makeResult = (overrides: Partial<OoxmlPaginationResult> = {}): OoxmlPagina
 })
 
 describe('measured anchor index', () => {
+  it('preserves word boundaries across source line breaks in heading evidence', () => {
+    const html = '<h1 id="break">Intro\tA<br/>B</h1>'
+    const result = makeResult()
+    result.flows[0].pagination.pages = [html, '']
+    expect(buildMeasuredAnchorIndex(result, { sections: [section(html)] }).anchors[0].textPreview).toBe('Intro A B')
+    expect(result.flows[0].pagination.pages[0]).toBe(html)
+  })
   it('measures native styled paragraphs as headings without changing their visual tag', () => {
     const first = '<p id="native-heading-1" data-word-measured-heading="1" data-word-style="Heading1">Native title</p>'
     const second = '<p id="native-heading-9" data-word-measured-heading="9" data-word-style="Heading9">Native deep title</p>'

@@ -728,9 +728,8 @@ describe('canonical story field cache refresh', () => {
     const stories = (baselineModel.attrs as Record<string, unknown>).wordStories as
       { stories: Array<{ partName?: string; checksum?: string; model: { content: CanonNode[] } | null }> }
     expect(stories.stories[0].partName).toBe('word/header1.xml')
-    // A field-bearing story is preservation-only: its model stays null and the
-    // catalog scope binds to deterministic physical block labels instead.
-    expect(stories.stories[0].model).toBeNull()
+    // Supported fields retain a typed mirror while catalogs bind source slots.
+    expect(stories.stories[0].model).not.toBeNull()
     const prepared = prepareCanonicalWordCatalogChange({
       documentId: 'doc-story', sequence: 1, nonce: 'main-nonce-s',
       sourceBytes, baselineModel,
@@ -743,7 +742,7 @@ describe('canonical story field cache refresh', () => {
     expect(afterStories.stories[0].checksum).not.toBe(stories.stories[0].checksum)
     const header = prepared.candidateParts.find(part => part.name === 'word/header1.xml')!
     expect(afterStories.stories[0].checksum).toBe(`sha256:${sha256hex(header.data)}`)
-    expect(afterStories.stories[0].model).toBeNull()
+    expect((afterStories.stories[0].model as any).content[0].content.at(-1).attrs.cached).toBe('12')
     expect(header.data.toString()).toContain('>12<')
     // Body untouched; story catalog target refreshed.
     expect(JSON.stringify(prepared.targetModel.content)).toBe(JSON.stringify(baselineModel.content))

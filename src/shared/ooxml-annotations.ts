@@ -8,14 +8,23 @@
  * executes field instructions or fetches external resources.
  *
  * Boundaries:
- * - Only run-level `w:ins`/`w:del` revisions are modeled. Move ranges, property
- *   change records and other revision constructs stay preserved/read-only.
+ * - Run insert/delete, proven paired text moves and bounded property snapshots
+ *   resolve through source-owned adapters. Structural row/cell insertion and
+ *   deletion resolve when the exact source-owned object (table row, table
+ *   cell, paragraph mark) is proven; unproven, competing or nested structural
+ *   histories stay read-only. Paragraph-mark merges, section/numbering
+ *   property restores that the source cannot reconstruct, and ambiguous
+ *   histories never resolve.
  * - Only PAGE/NUMPAGES fields are authorable. REF/TOC/citation fields are
  *   imported with their verbatim instruction and cached display text; unknown
  *   fields are preserved read-only and their instructions are never interpreted.
  * - Citation field display text is a cached render hint, never verification
  *   evidence. Evidence comes only from citation-verification.
  */
+
+import {
+  flattenWordCommentBody, isWordCommentBody, type WordCommentBody
+} from './ooxml-comment-body'
 
 // ─── Shared primitives ───
 
@@ -148,6 +157,14 @@ export interface WordComment {
   status: WordCommentStatus
   /** Plain-text body. Bounded; multi-paragraph bodies use `\n` separators. */
   text: string
+  /**
+   * Canonical representation of the captured rich body: present (non-null)
+   * exactly when the definition body is fully captured by the bounded rich
+   * model, so a formatting-only edit is a real canonical change that survives
+   * publication, reimport and restart. Absent (or null) in older catalogs and
+   * for preserved-only bodies; when present its plain projection is `text`.
+   */
+  body?: WordCommentBody | null
   /** False when the captured body XML is preserved-only (edit refuses, never flattens). */
   editableBody: boolean
   /** Fingerprint of the captured body XML when `editableBody` is false. */
@@ -164,7 +181,7 @@ export interface WordComment {
 }
 
 export const MAX_WORD_COMMENTS = 1000
-const commentKeys = ['id', 'sourceId', 'author', 'initials', 'date', 'status', 'text', 'editableBody', 'bodyChecksum', 'anchors', 'thread']
+const commentKeys = ['id', 'sourceId', 'author', 'initials', 'date', 'status', 'text', 'body', 'editableBody', 'bodyChecksum', 'anchors', 'thread']
 export const isWordComment = (value: unknown): value is WordComment => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const comment = value as Record<string, unknown>
@@ -176,6 +193,9 @@ export const isWordComment = (value: unknown): value is WordComment => {
       !(typeof comment.initials === 'string' && comment.initials.length <= 16 && hasNoControls(comment.initials))) return false
   if (comment.date !== null && !isWordAnnotationDate(comment.date)) return false
   if (!isWordCommentStatus(comment.status) || !isWordCommentText(comment.text)) return false
+  // The canonical rich body must never disagree with its plain projection.
+  if (comment.body !== undefined && comment.body !== null &&
+      (!isWordCommentBody(comment.body) || flattenWordCommentBody(comment.body) !== comment.text)) return false
   if (typeof comment.editableBody !== 'boolean') return false
   if (comment.bodyChecksum !== null && !isChecksum(comment.bodyChecksum)) return false
   if (comment.editableBody && comment.bodyChecksum !== null) return false
@@ -185,7 +205,7 @@ export const isWordComment = (value: unknown): value is WordComment => {
 
 // ─── Revisions ───
 
-export const wordRevisionKinds = ['insert', 'delete'] as const
+export const wordRevisionKinds = ['insert', 'delete', 'run-format', 'paragraph-format', 'table-format', 'row-format', 'cell-format', 'section-format', 'numbering', 'move-from', 'move-to', 'cell-insert', 'cell-delete', 'cell-merge', 'row-insert', 'row-delete', 'paragraph-mark-insert', 'paragraph-mark-delete'] as const
 export type WordRevisionKind = typeof wordRevisionKinds[number]
 export const isWordRevisionKind = (value: unknown): value is WordRevisionKind =>
   typeof value === 'string' && (wordRevisionKinds as readonly string[]).includes(value)
@@ -204,10 +224,26 @@ export interface WordRevision {
   date: string | null
   state: WordRevisionState
   anchors: WordAnnotationAnchor[]
+  /** Recognized source construct that cannot safely be resolved by this adapter. */
+  readOnly?: boolean
+  /**
+   * Subset of resolvable actions when only one direction is provable (e.g. a
+   * bare `w:numberingChange` accepts but cannot reconstruct the previous
+   * numbering on reject, or a structural record whose removal competes with
+   * other tracked changes). Absent means both actions are resolvable; the
+   * field is only ever present on non-readOnly revisions.
+   */
+  resolvableActions?: Array<'accept' | 'reject'>
+  /**
+   * Atomically paired revision: both halves of a proven source move, or a
+   * proven compound numbering history (`w:numberingChange` backed by its
+   * `w:pPrChange` snapshot), resolve together under one decision.
+   */
+  pairedSourceId?: string
 }
 
 export const MAX_WORD_REVISIONS = 5000
-const revisionKeys = ['id', 'sourceId', 'kind', 'author', 'date', 'state', 'anchors']
+const revisionKeys = ['id', 'sourceId', 'kind', 'author', 'date', 'state', 'anchors', 'readOnly', 'resolvableActions', 'pairedSourceId']
 export const isWordRevision = (value: unknown): value is WordRevision => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const revision = value as Record<string, unknown>
@@ -217,6 +253,18 @@ export const isWordRevision = (value: unknown): value is WordRevision => {
   if (revision.author !== null && !isWordAnnotationAuthor(revision.author)) return false
   if (revision.date !== null && !isWordAnnotationDate(revision.date)) return false
   if (!isWordRevisionKind(revision.kind) || !isWordRevisionState(revision.state)) return false
+  if (revision.readOnly !== undefined && typeof revision.readOnly !== 'boolean') return false
+  if (revision.resolvableActions !== undefined) {
+    if (!Array.isArray(revision.resolvableActions) || !revision.resolvableActions.length ||
+        revision.resolvableActions.length > 2 ||
+        new Set(revision.resolvableActions).size !== revision.resolvableActions.length ||
+        !revision.resolvableActions.every(action => action === 'accept' || action === 'reject')) return false
+    if (revision.resolvableActions.length === 2) return false // unrestricted is omitted
+    if (revision.readOnly) return false
+  }
+  if (revision.pairedSourceId !== undefined && (!isWordAnnotationSourceId(revision.pairedSourceId) ||
+      !['move-from', 'move-to', 'numbering', 'paragraph-format'].includes(String(revision.kind)) ||
+      revision.pairedSourceId === revision.sourceId)) return false
   return isAnchorList(revision.anchors, 200)
 }
 
@@ -260,6 +308,22 @@ export const isWordAnnotations = (value: unknown): value is WordAnnotations => {
       if (revisionSourceIds.has(revision.sourceId)) return false
       revisionSourceIds.add(revision.sourceId)
     }
+  }
+  const revisions = root.revisions as WordRevision[]
+  const compoundNumberingPair = (a: WordRevision, b: WordRevision): boolean =>
+    (a.kind === 'numbering' && b.kind === 'paragraph-format') ||
+    (a.kind === 'paragraph-format' && b.kind === 'numbering')
+  for (const revision of revisions) {
+    if (!revision.pairedSourceId) continue
+    const paired = revisions.find(entry => entry.sourceId === revision.pairedSourceId)
+    if (!paired || revision.sourceId === null || paired.pairedSourceId !== revision.sourceId ||
+        paired.kind === revision.kind ||
+        !(['move-from', 'move-to'].includes(paired.kind) || compoundNumberingPair(revision, paired)) ||
+        revision.readOnly || paired.readOnly || paired.state !== revision.state) return false
+    // A compound numbering pair is fully resolvable in both directions; the
+    // accept-only restriction belongs to bare markers only.
+    if (compoundNumberingPair(revision, paired) &&
+        (revision.resolvableActions !== undefined || paired.resolvableActions !== undefined)) return false
   }
   return true
 }
@@ -452,12 +516,16 @@ const isHash64 = (value: unknown): value is string => typeof value === 'string' 
  */
 export type WordCatalogOperation =
   | { op: 'comment-create'; id: string; anchor: WordAnnotationAnchor;
-      author: string | null; initials: string | null; date: string | null; text: string }
+      author: string | null; initials: string | null; date: string | null; text: string; body?: WordCommentBody | null }
   | { op: 'comment-create-range'; id: string; startBlockId: string; startOffset: number;
       endBlockId: string; endOffset: number;
-      author: string | null; initials: string | null; date: string | null; text: string }
+      author: string | null; initials: string | null; date: string | null; text: string; body?: WordCommentBody | null }
+  | { op: 'comment-reply'; id: string; parentId: string;
+      author: string | null; initials: string | null; date: string | null; text: string; body?: WordCommentBody | null }
+  | { op: 'comment-reanchor'; id: string; parentId: string }
   | { op: 'comment-delete'; id: string }
   | { op: 'comment-text'; id: string; text: string }
+  | { op: 'comment-body'; id: string; body: WordCommentBody }
   | { op: 'comment-move'; id: string; anchor: WordAnnotationAnchor }
   | { op: 'comment-move-range'; id: string; startBlockId: string; startOffset: number;
       endBlockId: string; endOffset: number }
@@ -471,7 +539,8 @@ export type WordCatalogOperation =
   | { op: 'citation-author'; blockId: string; source: WordCitationSource; displayText: string }
 
 export const wordCatalogOperationKinds = [
-  'comment-create', 'comment-create-range', 'comment-delete', 'comment-text',
+  'comment-create', 'comment-create-range', 'comment-reply', 'comment-reanchor', 'comment-delete', 'comment-text',
+  'comment-body',
   'comment-move', 'comment-move-range', 'comment-status',
   'revision-resolve', 'revision-insert', 'revision-delete-range',
   'field-cache', 'citation-author'
@@ -481,21 +550,32 @@ export const wordCatalogOperationKinds = [
 const isAnnotationOffset = (value: unknown): value is number =>
   Number.isInteger(value) && (value as number) >= 0 && (value as number) <= ANNOTATION_OFFSET_LIMIT
 
+/**
+ * A supplied draft body is optional; when present it must be a valid captured
+ * body whose plain projection is exactly the operation's `text`, so the model
+ * can never disagree with the published definition.
+ */
+const isOptionalCommentBody = (operation: Record<string, unknown>): boolean => {
+  const body = operation.body
+  if (body === undefined || body === null) return true
+  return isWordCommentBody(body) && flattenWordCommentBody(body) === operation.text
+}
+
 export const isWordCatalogOperation = (value: unknown): value is WordCatalogOperation => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const operation = value as Record<string, unknown>
   switch (operation.op) {
     case 'comment-create':
-      return Object.keys(operation).every(key => ['op', 'id', 'anchor', 'author', 'initials', 'date', 'text'].includes(key)) &&
+      return Object.keys(operation).every(key => ['op', 'id', 'anchor', 'author', 'initials', 'date', 'text', 'body'].includes(key)) &&
         isWordAnnotationId(operation.id) && isWordAnnotationAnchor(operation.anchor) &&
         (operation.author === null || isWordAnnotationAuthor(operation.author)) &&
         (operation.initials === null ||
           (typeof operation.initials === 'string' && operation.initials.length <= 16 && hasNoControls(operation.initials))) &&
         (operation.date === null || isWordAnnotationDate(operation.date)) &&
-        isWordCommentText(operation.text)
+        isWordCommentText(operation.text) && isOptionalCommentBody(operation)
     case 'comment-create-range':
       return Object.keys(operation).every(key =>
-        ['op', 'id', 'startBlockId', 'startOffset', 'endBlockId', 'endOffset', 'author', 'initials', 'date', 'text'].includes(key)) &&
+        ['op', 'id', 'startBlockId', 'startOffset', 'endBlockId', 'endOffset', 'author', 'initials', 'date', 'text', 'body'].includes(key)) &&
         isWordAnnotationId(operation.id) &&
         isAnnotationBlockId(operation.startBlockId) && isAnnotationBlockId(operation.endBlockId) &&
         isAnnotationOffset(operation.startOffset) && isAnnotationOffset(operation.endOffset) &&
@@ -503,12 +583,29 @@ export const isWordCatalogOperation = (value: unknown): value is WordCatalogOper
         (operation.initials === null ||
           (typeof operation.initials === 'string' && operation.initials.length <= 16 && hasNoControls(operation.initials))) &&
         (operation.date === null || isWordAnnotationDate(operation.date)) &&
-        isWordCommentText(operation.text)
+        isWordCommentText(operation.text) && isOptionalCommentBody(operation)
+    case 'comment-reply':
+      return Object.keys(operation).every(key =>
+        ['op', 'id', 'parentId', 'author', 'initials', 'date', 'text', 'body'].includes(key)) &&
+        isWordAnnotationId(operation.id) && isWordAnnotationId(operation.parentId) &&
+        operation.parentId !== operation.id &&
+        (operation.author === null || isWordAnnotationAuthor(operation.author)) &&
+        (operation.initials === null ||
+          (typeof operation.initials === 'string' && operation.initials.length <= 16 && hasNoControls(operation.initials))) &&
+        (operation.date === null || isWordAnnotationDate(operation.date)) &&
+        isWordCommentText(operation.text) && isOptionalCommentBody(operation)
+    case 'comment-reanchor':
+      return Object.keys(operation).every(key => ['op', 'id', 'parentId'].includes(key)) &&
+        isWordAnnotationId(operation.id) && isWordAnnotationId(operation.parentId) &&
+        operation.parentId !== operation.id
     case 'comment-delete':
       return Object.keys(operation).every(key => ['op', 'id'].includes(key)) && isWordAnnotationId(operation.id)
     case 'comment-text':
       return Object.keys(operation).every(key => ['op', 'id', 'text'].includes(key)) &&
         isWordAnnotationId(operation.id) && isWordCommentText(operation.text)
+    case 'comment-body':
+      return Object.keys(operation).every(key => ['op', 'id', 'body'].includes(key)) &&
+        isWordAnnotationId(operation.id) && isWordCommentBody(operation.body)
     case 'comment-move':
       return Object.keys(operation).every(key => ['op', 'id', 'anchor'].includes(key)) &&
         isWordAnnotationId(operation.id) && isWordAnnotationAnchor(operation.anchor)
@@ -598,9 +695,21 @@ export interface WordCatalogPreparationPlan {
   targetModelHash: string
   operation: WordCatalogOperation
   /** Stable identities allocated/touched by the operation. */
-  createdComments: Array<{ id: string; sourceId: string }>
+  createdComments: Array<{ id: string; sourceId: string; thread?: WordCommentThread | null }>
   removedComments: Array<{ id: string; sourceId: string }>
   movedComments: Array<{ id: string; sourceId: string }>
+  /**
+   * Replies whose captured parent linkage was relocated to another captured
+   * comment in the same package (`commentsExtended.xml` only).
+   */
+  /** Absent in older version-1 plans; omission never authorizes a reanchor. */
+  reanchoredComments?: Array<{ id: string; sourceId: string; paraId: string; paraIdParent: string }>
+  /**
+   * Classic comments whose thread linkage was bootstrapped (paragraph identity
+   * migration plus a new `commentsExtended` root entry) for a reply or explicit
+   * resolve. Absent in older version-1 plans; omission never asserts one.
+   */
+  bootstrappedThreads?: Array<{ id: string; sourceId: string; paraId: string }>
   /** Modern-comment resolve/reopen transitions applied via commentsExtended. */
   resolvedComments: Array<{ id: string; sourceId: string; status: WordCommentStatus }>
   /** Authored tracked changes with their allocated source identities. */
@@ -629,7 +738,7 @@ export const isWordCatalogPreparationPlan = (value: unknown): value is WordCatal
   const plan = value as Record<string, unknown>
   const keys = ['format', 'version', 'documentId', 'sequence', 'nonce', 'sourcePackageHash', 'modelHash',
     'targetPackageHash', 'targetModelHash', 'operation', 'createdComments', 'removedComments', 'movedComments',
-    'resolvedComments', 'createdRevisions', 'resolvedRevisions', 'refreshedFields', 'authoredCitation',
+    'reanchoredComments', 'bootstrappedThreads', 'resolvedComments', 'createdRevisions', 'resolvedRevisions', 'refreshedFields', 'authoredCitation',
     'touchedBlockIds', 'changedParts',
     'rebindings', 'bodyChanged', 'bodyModelPreserved', 'requiresModelReprojection', 'rebindOnly', 'digest']
   if (Object.keys(plan).some(key => !keys.includes(key))) return false
@@ -648,8 +757,46 @@ const isWordCatalogPlanTail = (plan: Record<string, unknown>): boolean => {
   if (!isWordCatalogOperation(plan.operation)) return false
   const pairs = (list: unknown, limit: number): boolean =>
     Array.isArray(list) && list.length <= limit && list.every(isIdSourcePair)
-  if (!pairs(plan.createdComments, MAX_WORD_COMMENTS) || !pairs(plan.removedComments, MAX_WORD_COMMENTS) ||
+  const createdComment = (entry: unknown): boolean => {
+    if (!isIdSourcePair(entry)) return false
+    const value = entry as Record<string, unknown>
+    return Object.keys(value).every(key => ['id', 'sourceId', 'thread'].includes(key)) &&
+      (value.thread === undefined || value.thread === null || isWordCommentThread(value.thread))
+  }
+  if (!Array.isArray(plan.createdComments) || plan.createdComments.length > MAX_WORD_COMMENTS ||
+      !plan.createdComments.every(createdComment) || !pairs(plan.removedComments, MAX_WORD_COMMENTS) ||
       !pairs(plan.movedComments, MAX_WORD_COMMENTS)) return false
+  if (plan.reanchoredComments !== undefined && (!Array.isArray(plan.reanchoredComments) || plan.reanchoredComments.length > MAX_WORD_COMMENTS ||
+      !(plan.reanchoredComments as unknown[]).every(entry => {
+        if (!isIdSourcePair(entry)) return false
+        const reanchor = entry as Record<string, unknown>
+        return Object.keys(reanchor).every(key => ['id', 'sourceId', 'paraId', 'paraIdParent'].includes(key)) &&
+          isWordCommentParaId(reanchor.paraId) && isWordCommentParaId(reanchor.paraIdParent) &&
+          reanchor.paraId !== reanchor.paraIdParent
+      }))) return false
+  if ((plan.operation as WordCatalogOperation).op === 'comment-reanchor' &&
+      (!Array.isArray(plan.reanchoredComments) || plan.reanchoredComments.length !== 1)) return false
+  if (plan.bootstrappedThreads !== undefined) {
+    if (!Array.isArray(plan.bootstrappedThreads) || plan.bootstrappedThreads.length > MAX_WORD_COMMENTS ||
+        !(plan.bootstrappedThreads as unknown[]).every(entry => {
+          if (!isIdSourcePair(entry)) return false
+          const bootstrap = entry as Record<string, unknown>
+          return Object.keys(bootstrap).every(key => ['id', 'sourceId', 'paraId'].includes(key)) &&
+            isWordCommentParaId(bootstrap.paraId)
+        })) return false
+    // Only an explicit reply or a matching classic-root resolve may bootstrap
+    // one thread. Reopen and unrelated operations never gain this authority.
+    const operation = plan.operation as WordCatalogOperation
+    if (operation.op !== 'comment-reply' && plan.bootstrappedThreads.length) {
+      const bootstrap = plan.bootstrappedThreads[0] as { id: string; sourceId: string }
+      if (operation.op !== 'comment-status' || operation.status !== 'resolved' || operation.id !== bootstrap.id ||
+          !Array.isArray(plan.resolvedComments) || plan.resolvedComments.length !== 1 ||
+          !isIdSourcePair(plan.resolvedComments[0]) ||
+          plan.resolvedComments[0].id !== bootstrap.id || plan.resolvedComments[0].sourceId !== bootstrap.sourceId ||
+          plan.resolvedComments[0].status !== 'resolved') return false
+    }
+    if (plan.bootstrappedThreads.length > 1) return false
+  }
   if (!Array.isArray(plan.resolvedComments) || plan.resolvedComments.length > MAX_WORD_COMMENTS ||
       !(plan.resolvedComments as unknown[]).every(entry =>
         isIdSourcePair(entry) && isWordCommentStatus((entry as Record<string, unknown>).status))) return false
@@ -715,9 +862,21 @@ export interface WordCanonicalCatalogPlan {
   targetModelHash: string
   targetCatalogDigest: string
   operation: WordCatalogOperation
-  createdComments: Array<{ id: string; sourceId: string }>
+  createdComments: Array<{ id: string; sourceId: string; thread?: WordCommentThread | null }>
   removedComments: Array<{ id: string; sourceId: string }>
   movedComments: Array<{ id: string; sourceId: string }>
+  /**
+   * Replies whose captured parent linkage was relocated to another captured
+   * comment in the same package (`commentsExtended.xml` only).
+   */
+  /** Absent in older version-1 plans; omission never authorizes a reanchor. */
+  reanchoredComments?: Array<{ id: string; sourceId: string; paraId: string; paraIdParent: string }>
+  /**
+   * Classic comments whose thread linkage was bootstrapped (paragraph identity
+   * migration plus a new `commentsExtended` root entry) for a reply or explicit
+   * resolve. Absent in older version-1 plans; omission never asserts one.
+   */
+  bootstrappedThreads?: Array<{ id: string; sourceId: string; paraId: string }>
   /** Modern-comment resolve/reopen transitions applied via commentsExtended. */
   resolvedComments: Array<{ id: string; sourceId: string; status: WordCommentStatus }>
   /** Authored tracked changes with their allocated source identities. */
@@ -745,7 +904,8 @@ export const isWordCanonicalCatalogPlan = (value: unknown): value is WordCanonic
   const plan = value as Record<string, unknown>
   const keys = ['format', 'version', 'documentId', 'sequence', 'nonce', 'sourcePackageHash', 'sourcePartsDigest',
     'modelHash', 'catalogDigest', 'targetPackageHash', 'targetPartsDigest', 'targetModelHash', 'targetCatalogDigest',
-    'operation', 'createdComments', 'removedComments', 'movedComments', 'resolvedComments', 'createdRevisions',
+    'operation', 'createdComments', 'removedComments', 'movedComments', 'reanchoredComments', 'bootstrappedThreads', 'resolvedComments',
+    'createdRevisions',
     'resolvedRevisions', 'refreshedFields', 'authoredCitation', 'touchedBlockIds', 'changedParts', 'rebindings',
     'rekeyedNodeIds', 'freshNodeIds',
     'bodyChanged', 'bodyModelPreserved', 'requiresModelReprojection', 'rebindOnly', 'digest']

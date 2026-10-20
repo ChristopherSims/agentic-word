@@ -99,10 +99,15 @@ describe('OOXML numbering/style canonical integration', () => {
     const model = importWordFidelity(fixture()) as any
     const heading = model.content[3]
     expect(heading.attrs.wordStyleDisplay).toEqual({ version: 1, bold: true, color: '4472C4', fontSize: 32 })
+    // Heading1 remains outside ordinary-body tabs even when the captured
+    // reduced style definition omits its outline level.
     // No authoritative marks were invented: the text carries no bold mark.
     expect(heading.content[0].marks ?? []).toEqual([])
-    // Plain paragraphs with no resolvable formatting carry no display metadata.
-    expect(model.content[7].attrs.wordStyleDisplay).toBeNull()
+    // A plain paragraph keeps no inherited formatting but still describes the
+    // provable default grid so insertion needs no re-parse of styles.
+    expect(model.content[7].attrs.wordStyleDisplay).toMatchObject({ version: 1, bodyTabDefaults: { intervalTwips: 720 } })
+    // A style whose inherited layer carries numbering stays unprovable.
+    expect(model.content[4].attrs.wordStyleDisplay).toBeNull()
     // The HTML projection exposes data attributes only; no visible prefix text.
     const html = canonicalModelHTML(model)
     expect(html).toContain('data-numbering-label="1."')

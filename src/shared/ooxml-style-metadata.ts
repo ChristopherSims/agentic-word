@@ -9,6 +9,10 @@
  * flattening or replacing direct formatting marks.
  */
 
+import { isWordBodyTabContext, type WordBodyTabContext } from './word-body-tab-context'
+import { isWordBodyTabDefaultContext, type WordBodyTabDefaultContext } from './word-body-tab-defaults'
+import { isWordBodyTabDecimalContext, type WordBodyTabDecimalContext } from './word-body-tab-decimal'
+
 export interface WordStyleDisplay {
   version: 1
   bold?: boolean
@@ -19,6 +23,26 @@ export interface WordStyleDisplay {
   /** Half-points, as captured in w:sz. */
   fontSize?: number
   alignment?: 'left' | 'right' | 'center' | 'justify'
+  /**
+   * Derived styles-only inherited body tab stop proof, bound to the captured
+   * styles part checksum. Never authoritative and never compiled back.
+   */
+  bodyTabs?: WordBodyTabContext
+  /**
+   * Derived default-interval proof for this paragraph, bound to the captured
+   * settings and styles part checksums. Never authoritative and never
+   * compiled back; the native compiler reproves the bindings every compile.
+   */
+  bodyTabDefaults?: WordBodyTabDefaultContext
+  /**
+   * Derived decimal-alignment proof for this paragraph: the verified host
+   * decimal profile id plus the captured styles binding and the paragraph's
+   * direct style reference. Emitted only when the captured paragraph has an
+   * active (post-clear) decimal target. Never authoritative and never compiled
+   * back; the native compiler reproves the actual stops, the profile and the
+   * captured source every compile.
+   */
+  bodyTabDecimal?: WordBodyTabDecimalContext
 }
 
 const isSafeText = (value: unknown, limit: number): value is string =>
@@ -28,7 +52,7 @@ export const isWordStyleDisplay = (value: unknown): value is WordStyleDisplay =>
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const attrs = value as Record<string, unknown>
   if (attrs.version !== 1 ||
-    Object.keys(attrs).some(key => !['version', 'bold', 'italic', 'color', 'fontFamily', 'fontSize', 'alignment'].includes(key))) return false
+    Object.keys(attrs).some(key => !['version', 'bold', 'italic', 'color', 'fontFamily', 'fontSize', 'alignment', 'bodyTabs', 'bodyTabDefaults', 'bodyTabDecimal'].includes(key))) return false
   if (attrs.bold !== undefined && typeof attrs.bold !== 'boolean') return false
   if (attrs.italic !== undefined && typeof attrs.italic !== 'boolean') return false
   if (attrs.color !== undefined && (typeof attrs.color !== 'string' || !/^[a-f0-9]{6}$/i.test(attrs.color))) return false
@@ -36,6 +60,9 @@ export const isWordStyleDisplay = (value: unknown): value is WordStyleDisplay =>
   if (attrs.fontSize !== undefined &&
     (!Number.isInteger(attrs.fontSize) || (attrs.fontSize as number) < 2 || (attrs.fontSize as number) > 2000)) return false
   if (attrs.alignment !== undefined && !['left', 'right', 'center', 'justify'].includes(String(attrs.alignment))) return false
+  if (attrs.bodyTabs !== undefined && !isWordBodyTabContext(attrs.bodyTabs)) return false
+  if (attrs.bodyTabDefaults !== undefined && !isWordBodyTabDefaultContext(attrs.bodyTabDefaults)) return false
+  if (attrs.bodyTabDecimal !== undefined && !isWordBodyTabDecimalContext(attrs.bodyTabDecimal)) return false
   return true
 }
 

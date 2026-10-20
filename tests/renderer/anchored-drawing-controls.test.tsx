@@ -64,6 +64,15 @@ const setChecked = (element: HTMLInputElement, checked: boolean) => act(() => {
 })
 
 describe('AnchoredDrawingControls', () => {
+  it('keeps captured polygon provenance until an explicit safe-wrap downgrade', () => {
+    const onApply = render({ capturedPolygonWrap: 'tight' })
+    click(container.querySelector('button')!)
+    expect(onApply.mock.calls[0][0].wrap).toBeUndefined()
+    const keep = container.querySelector('input[aria-label="Keep captured polygon wrapping"]') as HTMLInputElement
+    click(keep)
+    click(container.querySelector('button')!)
+    expect(onApply.mock.calls[1][0].wrap).toBe('square')
+  })
   it('offers only polygon-free wrap modes', () => {
     render()
     const select = container.querySelector('select[aria-label="Wrap mode"]') as HTMLSelectElement

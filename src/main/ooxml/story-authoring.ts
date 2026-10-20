@@ -46,7 +46,7 @@ const PARAGRAPH_PROPERTY_ORDER: Record<string, number> = {
 }
 /** Run properties this renderer emits, in CT_RPr schema order. */
 const RUN_PROPERTY_ORDER: Record<string, number> = {
-  'w:rFonts': 2, 'w:b': 3, 'w:i': 5, 'w:strike': 8, 'w:color': 17, 'w:sz': 23,
+  'w:rStyle': 1, 'w:rFonts': 2, 'w:b': 3, 'w:i': 5, 'w:strike': 8, 'w:color': 17, 'w:sz': 23,
   'w:highlight': 25, 'w:u': 26, 'w:shd': 28, 'w:lang': 35
 }
 
@@ -56,7 +56,7 @@ const PARAGRAPH_ATTRIBUTES = ['blockId', 'wordBlock', 'textAlign', 'wordParagrap
 // bindings. Non-null values still refuse until those story contracts exist.
 const NULL_PARAGRAPH_DEFAULTS = [
   'styleId', 'wordStyleId', 'wordNumbering', 'wordNumberingLabel', 'wordStyleDisplay', 'wordSectionId',
-  'wordImageRuns', 'wordAnchorStandalone'
+  'wordImageRuns', 'wordAnchorStandalone', 'wordObjectStructural'
 ]
 const ALIGNMENTS: Record<string, string> = { left: 'left', right: 'right', center: 'center', justify: 'both' }
 
@@ -82,8 +82,31 @@ function orderProperties(fragments: Array<{ tag: string; xml: string }>, order: 
   return [...fragments].sort((a, b) => order[a.tag] - order[b.tag]).map(fragment => fragment.xml).join('')
 }
 
-function renderRun(marks: RunMark[], value: string, wordNamespace: string): string {
+/** Options the source-bound rich story renderer passes for run-level style binding. */
+export interface WordStoryRunOptions {
+  /** Source-bound character style (`w:rStyle`) resolved by the caller against the package catalog. */
+  characterStyle?: string
+}
+
+function renderRun(marks: RunMark[], value: string, wordNamespace: string, options?: WordStoryRunOptions): string {
   const fragments: Array<{ tag: string; xml: string }> = []
+  const declared = marks.find(mark => mark?.type === 'textStyle' &&
+    (mark.attrs as Record<string, unknown> | undefined)?.characterStyleId !== undefined)
+    ?.attrs?.characterStyleId
+  if (declared !== undefined && typeof declared !== 'string') throw new Error('Invalid Word story character style reference')
+  if (declared !== undefined && options?.characterStyle === undefined) {
+    throw new Error('Word story character styles require the source-bound story renderer')
+  }
+  if (declared !== undefined && declared !== options?.characterStyle) {
+    throw new Error('Word story character style does not match its authored mark')
+  }
+  if (options?.characterStyle !== undefined) {
+    const styleId = options.characterStyle
+    if (!styleId || styleId.length > 128 || /[<>&"'\u0000-\u001F\u007F]/.test(styleId)) {
+      throw new Error('Invalid Word story character style reference')
+    }
+    fragments.push({ tag: 'w:rStyle', xml: `<w:rStyle w:val="${escapeXml(styleId)}"/>` })
+  }
   const seen = new Set<string>()
   for (const mark of marks) {
     if (!mark || typeof mark !== 'object' || typeof mark.type !== 'string') {
@@ -112,8 +135,15 @@ function renderRun(marks: RunMark[], value: string, wordNamespace: string): stri
   assertXmlText(value)
   const properties = orderProperties(fragments, RUN_PROPERTY_ORDER)
   const rPr = properties ? `<w:rPr>${properties}</w:rPr>` : ''
-  const space = /^ | $/.test(value) || value === '' ? ' xml:space="preserve"' : ''
-  return `<w:r>${rPr}<w:t${space}>${escapeXml(value)}</w:t></w:r>`
+  // A modeled tab character is serialized as Word's own `<w:tab/>` element (a
+  // literal tab inside `w:t` is not what Word writes), so the source-bound
+  // import can pin the tab position back to the model text.
+  const parts = value.split('\t')
+  const payload = parts.length === 1
+    ? `<w:t${/^ | $/.test(value) || value === '' ? ' xml:space="preserve"' : ''}>${escapeXml(value)}</w:t>`
+    : parts.map((part, index) => `${index ? '<w:tab/>' : ''}${part === ''
+      ? '' : `<w:t${/^ | $/.test(part) ? ' xml:space="preserve"' : ''}>${escapeXml(part)}</w:t>`}`).join('')
+  return `<w:r>${rPr}${payload}</w:r>`
 }
 
 function renderField(node: WordStoryFieldNode): string {

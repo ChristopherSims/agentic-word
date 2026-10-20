@@ -14,7 +14,7 @@
  * imported here.
  */
 import { isWordPageLayout, type WordPageLayout } from '../../shared/word-formatting'
-import { formatWordPageNumber } from '../../shared/ooxml-page-number'
+import { formatWordPageNumber, isWordPageNumberLabel, type WordPageNumberFormat } from '../../shared/ooxml-page-number'
 
 export type OoxmlStoryVariant = 'default' | 'first' | 'even'
 export type OoxmlStoryKind = 'header' | 'footer'
@@ -52,7 +52,7 @@ export interface OoxmlLayoutColumns {
 }
 
 /** Word `w:pgNumType w:fmt` display formats for page numbers. */
-export type OoxmlPageNumberFormat = 'decimal' | 'decimalZero' | 'upperRoman' | 'lowerRoman' | 'upperLetter' | 'lowerLetter'
+export type OoxmlPageNumberFormat = WordPageNumberFormat
 
 /** One document section as a layout input. HTML must already be sanitized. */
 export interface OoxmlLayoutSection {
@@ -237,11 +237,8 @@ export function columnWidthsPx(columns: OoxmlColumnGeometryPx): number[] {
     columns.widths ? columns.widths[index] : columns.columnWidth)
 }
 
-const OOXML_PAGE_NUMBER_FORMATS: readonly OoxmlPageNumberFormat[] =
-  ['decimal', 'decimalZero', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter']
-
 export function isOoxmlPageNumberFormat(value: unknown): value is OoxmlPageNumberFormat {
-  return typeof value === 'string' && (OOXML_PAGE_NUMBER_FORMATS as readonly string[]).includes(value)
+  return isWordPageNumberLabel(value)
 }
 
 const ROMAN_TABLE: Array<[number, string]> = [
@@ -260,6 +257,9 @@ export function formatOoxmlPageNumber(value: number, format?: OoxmlPageNumberFor
   const kind = format ?? 'decimal'
   if (kind === 'decimal') return String(value)
   if (kind === 'decimalZero') return String(value).padStart(2, '0')
+  if (kind === 'hex' || kind === 'decimalFullWidth' || kind === 'decimalEnclosedCircle') {
+    return formatWordPageNumber(value, kind)
+  }
   if (value < 1) throw new Error(`Page number format '${kind}' cannot display ${value}`)
   if (kind === 'upperRoman' || kind === 'lowerRoman') {
     if (value > 3999) throw new Error(`Page number format '${kind}' cannot display ${value}`)

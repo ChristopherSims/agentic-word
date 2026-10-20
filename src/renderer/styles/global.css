@@ -385,6 +385,132 @@ html, body, #root {
   flex: 1 1 auto;
 }
 
+/* One editable ProseMirror document, with display-only page fragmentation. */
+.editor-document-wrapper {
+  flex: 0 0 auto;
+  width: max-content;
+  align-self: flex-start;
+  margin: 24px auto;
+}
+.editor-content { overflow-x: auto; }
+.tiptap.lexicon-paginated-editor {
+  box-sizing: border-box;
+  width: var(--editor-page-width, 816px);
+  max-width: none;
+  padding: var(--editor-page-top, 40px) var(--editor-page-right, 40px)
+    var(--editor-page-bottom, 40px) var(--editor-page-left, 40px);
+  background: repeating-linear-gradient(to bottom,
+    var(--ui-document) 0,
+    var(--ui-document) calc(var(--editor-page-height, 1056px) - 1px),
+    var(--ui-border-subtle) var(--editor-page-height, 1056px),
+    var(--doc-desk, var(--ui-canvas)) var(--editor-page-height, 1056px),
+    var(--doc-desk, var(--ui-canvas)) calc(var(--editor-page-height, 1056px) + var(--editor-page-gap, 24px)));
+  box-shadow: none;
+}
+/* Explicit Word body tab stops: display-only measured gap. The measured
+   pagination pass stamps the exact inline width as a decoration; before
+   measurement the atom stays zero-width rather than guessing an advance
+   (never CSS tab-size, never spaces). */
+.tiptap.lexicon-paginated-editor span[data-word-tab="true"] {
+  display: inline-block;
+  white-space: pre;
+  overflow: hidden;
+  width: 0;
+}
+/* Explicit body tab leaders (display-only, editor AND preview): the
+   measured pass stamps the exact gap width, the bounded leader run text and
+   the probed baseline offset as decoration attributes; this pseudo-element
+   paints the glyphs (dot / hyphen / underscore / middle dot) clipped to the
+   exact measured gap, shifted DOWN by the measured baseline-to-line-box-bottom
+   offset so the glyph baseline lands exactly on the neighboring text baseline
+   (the fixed-width overflow:hidden tab span's bottom edge IS its external
+   baseline). Its clip box (padding box) also grows DOWNWARD by the measured
+   below-baseline ink allowance from --word-body-tab-leader-ink (set inline by
+   the measured pass, 0px otherwise): `_` ink sits BELOW the baseline, so
+   without that allowance the stroke would be shaved off. The horizontal clip
+   stays exact (left/right padding stay 0), and the span grows its own clip
+   box the same way with padding-bottom plus a compensating negative
+   margin-bottom, which leaves the span's margin box (its line-box
+   contribution and bottom-margin-edge baseline) untouched. The canonical
+   document, history and getHTML output never carry the glyphs. (Print/PDF
+   derived HTML instead stamps an equivalent fully inline-styled clipped run
+   element, so it needs no stylesheet.) */
+span[data-word-tab="true"][data-word-body-tab-leader="dot"],
+span[data-word-tab="true"][data-word-body-tab-leader="hyphen"],
+span[data-word-tab="true"][data-word-body-tab-leader="underscore"],
+span[data-word-tab="true"][data-word-body-tab-leader="middleDot"] {
+  position: relative;
+}
+span[data-word-tab="true"][data-word-body-tab-leader="dot"]::after,
+span[data-word-tab="true"][data-word-body-tab-leader="hyphen"]::after,
+span[data-word-tab="true"][data-word-body-tab-leader="underscore"]::after,
+span[data-word-tab="true"][data-word-body-tab-leader="middleDot"]::after {
+  content: attr(data-word-body-tab-leader-text);
+  position: absolute;
+  left: 0;
+  top: var(--word-body-tab-leader-baseline, 0px);
+  right: 0;
+  overflow: hidden;
+  white-space: pre;
+  padding-bottom: var(--word-body-tab-leader-ink, 0px);
+  pointer-events: none;
+}
+.lexicon-editor-page-gap {
+  padding: 0;
+  margin: 0;
+  pointer-events: none;
+  user-select: none;
+}
+span.lexicon-editor-page-gap {
+  display: block;
+  position: relative;
+  width: 100%;
+}
+/* Heterogeneous source-bound sections: page bands are painted per spacer,
+   because one uniform sheet gradient cannot represent two page heights. */
+.tiptap.lexicon-paginated-editor[data-editor-page-heterogeneous="true"] {
+  background: var(--ui-document);
+}
+.lexicon-editor-page-gap-band {
+  position: absolute;
+  display: block;
+  left: calc(-1 * var(--editor-page-left, 40px));
+  right: calc(-1 * var(--editor-page-right, 40px));
+  background: var(--doc-desk, var(--ui-canvas));
+  border-top: 1px solid var(--ui-border-subtle);
+  pointer-events: none;
+}
+/* A page break inside a table is a full-width, borderless row, so no cell or
+   text can cross the painted page gap. */
+.tiptap.lexicon-paginated-editor tr.lexicon-editor-page-gap,
+.tiptap.lexicon-paginated-editor tr.lexicon-editor-page-gap > td {
+  background: transparent;
+  border: 0;
+}
+.tiptap.lexicon-paginated-editor tr.lexicon-editor-page-gap > td {
+  position: relative;
+  padding: 0;
+  line-height: 0;
+  font-size: 0;
+}
+.tiptap.lexicon-paginated-editor td,
+.tiptap.lexicon-paginated-editor th {
+  vertical-align: top;
+}
+/* Objects taller than one body area stay intact; masking the band behind them
+   keeps the sheet continuous instead of painting a gap across their content. */
+.tiptap.lexicon-paginated-editor .lexicon-editor-oversized-block {
+  background: var(--ui-document);
+}
+.tiptap.lexicon-paginated-editor [data-page-break] {
+  height: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  font-size: 0;
+  line-height: 0;
+}
+
 .editor-footer {
   display: flex;
   align-items: center;
@@ -397,12 +523,74 @@ html, body, #root {
   font-size: 12px;
   color: var(--ui-text-muted);
   flex-shrink: 0;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.editor-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+}
+
+.editor-footer-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 240px;
+}
+
+.editor-footer-version {
+  color: var(--ui-text-muted);
+  font-size: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.editor-footer-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+  flex: 0 10 auto;
+  overflow: hidden;
+}
+
+.editor-footer-status {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.editor-footer-sep {
+  color: var(--ui-border-control);
+  flex-shrink: 0;
+}
+
+.editor-footer-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 0 10 auto;
+}
+
+.editor-footer-branch {
+  color: var(--accent);
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 /* Footer action chips (Storyboard / Memory) — quiet by default. */
 .editor-footer .footer-chip {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
   height: 22px;
   padding: 0 10px;
   border: 1px solid var(--ui-border-subtle);
@@ -871,6 +1059,23 @@ html, body, #root {
   gap: 8px;
   color: var(--ui-text-muted);
   font-size: 12px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.editor-footer-counts {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.editor-footer-limit {
+  color: var(--ui-warning);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
 }
 
 /* Streaming cursor animation */
@@ -1617,4 +1822,294 @@ input[type=number] {
 @keyframes spin {
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
+}
+
+/* ─── Native Word comment review UI ───
+   Highlights are derived ProseMirror decorations (no model marks); the rail
+   and bubble live outside the editable/paginated surface, so page metrics
+   and print/PDF output are untouched. */
+.native-comment-highlight {
+  background-color: rgba(255, 213, 79, 0.35);
+  border-bottom: 2px solid rgba(255, 179, 0, 0.8);
+  cursor: pointer;
+  border-radius: 2px;
+  transition: background-color 0.12s ease;
+}
+.native-comment-highlight:hover,
+.native-comment-highlight:focus-visible {
+  background-color: rgba(255, 213, 79, 0.6);
+  outline: none;
+}
+.native-comment-highlight.is-active {
+  background-color: rgba(255, 179, 0, 0.55);
+  border-bottom-color: var(--ui-warning, #f59e0b);
+}
+.native-comment-highlight.is-resolved {
+  background-color: rgba(160, 160, 160, 0.18);
+  border-bottom-color: rgba(160, 160, 160, 0.5);
+}
+.native-comment-highlight.is-point {
+  position: absolute;
+  display: inline-block;
+  width: 4px;
+  min-width: 4px;
+  height: 1em;
+  vertical-align: text-bottom;
+  border-bottom: none;
+  border-radius: 2px;
+  margin: 0;
+  transform: translateX(-50%);
+}
+
+/* Preserved source blocks: the host keeps its read-only look; the exact
+   highlighted label spans reuse .native-comment-highlight above. */
+[data-word-preserved].native-comment-host {
+  cursor: default;
+}
+[data-word-preserved] .native-comment-highlight {
+  cursor: pointer;
+}
+
+/* Right-hand comment column: a sibling of the scroll surface, never inside
+   the document, so page width/pagination/print stay unchanged. */
+.editor-body {
+  flex: 1;
+  display: flex;
+  flex-direction: row;
+  min-height: 0;
+  min-width: 0;
+}
+.editor-scroll {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  position: relative;
+}
+.native-comment-rail {
+  flex: 0 0 280px;
+  width: 280px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+  background: var(--bg-secondary, var(--ui-surface, transparent));
+}
+.native-comment-rail.is-collapsed {
+  flex: 0 0 32px;
+  width: 32px;
+  align-items: center;
+}
+.native-comment-rail-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+  font-size: 12px;
+}
+.native-comment-rail-title {
+  color: var(--text-secondary, var(--ui-text-secondary, inherit));
+  font-weight: 600;
+}
+.native-comment-rail-toggle {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0 4px;
+}
+.native-comment-rail-filter {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: var(--text-secondary, var(--ui-text-secondary, inherit));
+  border-bottom: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+}
+.native-comment-rail-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.native-comment-rail-empty {
+  font-size: 12px;
+  color: var(--text-secondary, var(--ui-text-secondary, inherit));
+  text-align: center;
+  padding: 16px 8px;
+}
+.native-comment-thread {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.native-comment-card {
+  border: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 12px;
+  background: var(--bg-surface, var(--ui-document, transparent));
+  cursor: pointer;
+}
+.native-comment-card.is-reply {
+  margin-left: 14px;
+}
+.native-comment-card.is-hovered {
+  border-color: rgba(255, 179, 0, 0.7);
+}
+.native-comment-card.is-active {
+  border-color: var(--ui-warning, #f59e0b);
+  box-shadow: 0 0 0 1px var(--ui-warning, #f59e0b);
+}
+.native-comment-card.is-resolved {
+  opacity: 0.72;
+}
+.native-comment-card:focus-visible {
+  outline: 2px solid var(--ui-warning, #f59e0b);
+  outline-offset: 1px;
+}
+.native-comment-card-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  flex-wrap: wrap;
+}
+.native-comment-card-author {
+  font-weight: 600;
+}
+.native-comment-card-date {
+  color: var(--text-secondary, var(--ui-text-secondary, inherit));
+  font-size: 11px;
+}
+.native-comment-card-status {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(120, 200, 120, 0.2);
+  color: var(--ui-success, #4caf50);
+}
+.native-comment-card-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.native-comment-card-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--text-secondary, var(--ui-text-secondary, inherit));
+  font-style: italic;
+}
+.native-comment-card-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.native-comment-card-actions button,
+.native-comment-reply-actions button,
+.native-comment-bubble-actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.native-comment-card-actions button:hover:not(:disabled),
+.native-comment-bubble-actions button:hover:not(:disabled) {
+  background: rgba(255, 179, 0, 0.15);
+}
+.native-comment-card-actions button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.native-comment-reply-box {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.native-comment-reply-box textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font: inherit;
+  resize: vertical;
+  border: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+  border-radius: 4px;
+  background: var(--bg-surface, var(--ui-document, transparent));
+  color: inherit;
+  padding: 4px 6px;
+}
+.native-comment-reply-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* Hover/focus bubble: fixed overlay, never part of document flow. */
+.native-comment-bubble {
+  z-index: 60;
+  width: 260px;
+  max-width: 80vw;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--ui-border-subtle, var(--border, #3a3a3a));
+  background: var(--bg-surface, var(--ui-document, #222));
+  color: var(--text-primary, inherit);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  font-size: 12px;
+}
+.native-comment-bubble-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.native-comment-bubble-author {
+  font-weight: 600;
+}
+.native-comment-bubble-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 120px;
+  overflow: hidden;
+}
+.native-comment-bubble-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+/* Only an explicitly opened narrow-screen drawer overlays the editor. */
+@media (max-width: 900px) {
+  .native-comment-rail:not(.is-collapsed) {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    z-index: 40;
+    box-shadow: -4px 0 16px rgba(0, 0, 0, 0.3);
+  }
+}
+
+@media print {
+  .native-comment-rail,
+  .native-comment-bubble,
+  .native-comment-highlight.is-point {
+    display: none !important;
+  }
+  .native-comment-highlight {
+    background: transparent !important;
+    border-color: transparent !important;
+    outline: none !important;
+  }
 }

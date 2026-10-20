@@ -63,6 +63,30 @@ const comparable = (node: ModelNode): unknown => {
 const cellText = (cell: ModelNode): string =>
   (cell.content || []).map(block => (block.content || []).map(inline => inline.text || '').join('')).join('|')
 
+describe('authored nested table combinations', () => {
+  it('inserts a bounded table in a captured cell, with explicit closing paragraph and source property preservation', () => {
+    const { xml, block } = parseBlock('<w:tbl><w:tblPr><w:custom w:val="KEEP"/></w:tblPr><w:tblGrid><w:gridCol w:w="3000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>Before</w:t></w:r></w:p></w:tc></w:tr></w:tbl>')
+    const before = importComplexTable(block, 0, testAdapters)!
+    const after = structuredClone(before)
+    const cell = after.content![0].content![0]
+    const nested: ModelNode = { type: 'table', attrs: { blockId: 'new-table' }, content: [
+      { type: 'tableRow', attrs: { blockId: 'new-row' }, content: [{ type: 'tableCell', attrs: { blockId: 'new-cell', colspan: 1, rowspan: 1 }, content: [
+        { type: 'paragraph', attrs: { blockId: 'new-p' }, content: [{ type: 'text', text: 'Nested' }] }
+      ] }] }
+    ] }
+    cell.content!.push(nested, { type: 'paragraph', attrs: { blockId: 'close-p' } })
+    const ctx = { xml, wordNamespace: W }
+    expect(() => compileComplexTable(after, before, block, ctx, testAdapters)).toThrow(/structural adapter/)
+    const result = compileComplexTable(after, before, block, ctx, testAdapters, { structuralNestedTables: true })
+    expect(result).toContain('<w:custom w:val="KEEP"/>')
+    const reopened = importComplexTable(parseBlock(result).block, 0, testAdapters)!
+    expect(reopened.content![0].content![0].content!.map(node => node.type)).toEqual(['paragraph', 'table', 'paragraph'])
+    expect(result).toContain('Nested')
+    cell.content!.pop()
+    expect(() => compileComplexTable(after, before, block, ctx, testAdapters, { structuralNestedTables: true })).toThrow(/closing cell paragraph/)
+  })
+})
+
 describe('complex table import', () => {
   it('imports horizontal merges, grid widths and repeat headers', () => {
     const tbl = '<w:tbl><w:tblPr><w:tblW w:w="4320" w:type="dxa"/><w:tblLayout w:type="fixed"/></w:tblPr>' +

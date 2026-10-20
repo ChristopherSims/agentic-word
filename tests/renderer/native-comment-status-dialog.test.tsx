@@ -85,12 +85,11 @@ const chooseOption = async (comboboxIndex: number, label: string) => {
 }
 
 describe('NativeWordCatalogDialog modern-comment status control', () => {
-  it('offers resolve/reopen only for captured thread comments and prepares the typed operation', async () => {
+  it('offers captured roots and classic comments through the typed status operation', async () => {
     setup()
     let closed = 0
     await act(async () => { root.render(<NativeWordCatalogDialog open onClose={() => { closed++ }} />) })
-    await chooseOption(0, 'Resolve/reopen modern comment')
-    // Only the thread-captured comment is targetable; the classic one is not.
+    await chooseOption(0, 'Resolve/reopen comment')
     await act(async () => {
       const select = document.querySelectorAll('[role="combobox"]')[1] as HTMLElement
       select.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
@@ -98,7 +97,7 @@ describe('NativeWordCatalogDialog modern-comment status control', () => {
     const labels = Array.from(document.querySelectorAll('[role="option"]'))
       .map(option => option.textContent)
     expect(labels).toContain('comment-1 (open)')
-    expect(labels.some(label => label?.startsWith('comment-2'))).toBe(false)
+    expect(labels).toContain('comment-2 (open)')
     await act(async () => {
       const option = Array.from(document.querySelectorAll('[role="option"]'))
         .find(candidate => candidate.textContent === 'comment-1 (open)') as HTMLElement
@@ -116,7 +115,7 @@ describe('NativeWordCatalogDialog modern-comment status control', () => {
     })
   })
 
-  it('explains when no captured modern-comment threads exist', async () => {
+  it('prepares a classic comment resolution for main-owned thread bootstrap', async () => {
     prepare = vi.fn(async () => ({ status: 'prepared', documentId: 'doc-1', domain: 'annotation' }))
     ;(window as unknown as { wordapp: unknown }).wordapp = {
       ooxmlMutation: { prepare, cancel: vi.fn(async () => ({ cancelled: true })), apply: vi.fn() }
@@ -136,7 +135,13 @@ describe('NativeWordCatalogDialog modern-comment status control', () => {
     document.body.appendChild(container)
     root = createRoot(container)
     await act(async () => { root.render(<NativeWordCatalogDialog open onClose={() => undefined} />) })
-    await chooseOption(0, 'Resolve/reopen modern comment')
-    expect(document.body.textContent).toContain('No captured modern-comment threads')
+    await chooseOption(0, 'Resolve/reopen comment')
+    await chooseOption(1, 'comment-9 (open)')
+    const button = Array.from(document.querySelectorAll('button'))
+      .find(candidate => candidate.textContent === 'Review native operation')!
+    await act(async () => button.dispatchEvent(new MouseEvent('click', { bubbles: true })))
+    expect(prepare.mock.calls[0][0].operation).toEqual({
+      op: 'comment-status', id: 'comment-9', status: 'resolved'
+    })
   })
 })

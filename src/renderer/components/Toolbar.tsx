@@ -1,4 +1,4 @@
-import React, { type FC } from 'react'
+import React, { type FC, useState } from 'react'
 import { type Editor, useEditorState } from '@tiptap/react'
 import { Box, IconButton, Tooltip, Divider, Select, MenuItem, ToggleButton, ToggleButtonGroup, Chip, FormControl } from '@mui/material'
 import NoteAddIcon from '@mui/icons-material/NoteAdd'
@@ -35,12 +35,18 @@ import GroupIcon from '@mui/icons-material/Group'
 import CommentIcon from '@mui/icons-material/Comment'
 import TrackChangesIcon from '@mui/icons-material/TrackChanges'
 import PageBreakIcon from '@mui/icons-material/InsertPageBreak'
+import KeyboardTabIcon from '@mui/icons-material/KeyboardTab'
 import TocIcon from '@mui/icons-material/Toc'
 import PrintIcon from '@mui/icons-material/Print'
 import DifferenceIcon from '@mui/icons-material/Difference'
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome'
+import FunctionsIcon from '@mui/icons-material/Functions'
 import { useAppStore } from '../store/app-store'
 import { useShallow } from 'zustand/react/shallow'
+import { NativeAnchoredDrawingDialog } from './NativeAnchoredDrawingDialog'
+import { NativeWordObjectDialog } from './NativeWordObjectDialog'
+import { canAuthorInlinePageBreak } from '../utils/inline-page-break-authoring'
+import { canAuthorNativeBodyTab, hasBoundNativeBodyTabDecimal, hasBoundNativeBodyTabDefaults } from '../utils/native-body-tab-authoring'
 
 interface ToolbarProps {
   editor: Editor | null
@@ -61,6 +67,8 @@ const TTip = ({ title, children }: { title: string; children: React.ReactElement
 // do not change per keystroke, so parent-driven re-renders must bail out here.
 // Its own useEditorState subscription keeps displayed formatting fresh.
 const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
+  const [drawingOpen, setDrawingOpen] = useState(false)
+  const [objectDialogOpen, setObjectDialogOpen] = useState(false)
   const { toggleChatSidebar, setVcsPanelOpen, setVcsPanelView,
     pendingCount, setFindBarOpen, findBarOpen } = useAppStore(useShallow(state => ({
       toggleChatSidebar: state.toggleChatSidebar, setVcsPanelOpen: state.setVcsPanelOpen,
@@ -82,12 +90,27 @@ const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
         .map(name => current?.isActive(name) ?? false),
       headings: [1, 2, 3].map(level => current?.isActive('heading', { level }) ?? false),
       alignments: ['left', 'center', 'right', 'justify'].map(textAlign => current?.isActive({ textAlign }) ?? false),
-      canUndo: current?.can().undo() ?? false, canRedo: current?.can().redo() ?? false
+      canUndo: current?.can().undo() ?? false, canRedo: current?.can().redo() ?? false,
+      canInlinePageBreak: !!current && canAuthorInlinePageBreak(current.state.selection) &&
+        (current.can().insertInlinePageBreak?.() ?? false),
+      canBodyTab: !!current && canAuthorNativeBodyTab(current.state.selection) &&
+        (current.can().insertWordTab?.() ?? false),
+      bodyTabDefaultsBound: !!current && hasBoundNativeBodyTabDefaults(current.state.selection),
+      bodyTabDecimalBound: !!current && hasBoundNativeBodyTabDecimal(current.state.selection)
     })
   })
   const { currentFontFamily, currentFontSize, currentColor, currentHighlight, headingFmt } = toolbarState ?? {
     currentFontFamily: '', currentFontSize: '', currentColor: '#000000', currentHighlight: '#ffff00', headingFmt: ''
   }
+  // The explicit-stop label is inaccurate once a bound default-tab or decimal
+  // context is available (the tab may advance to Word's implicit grid, or align
+  // on the host decimal separator). The aria-label is stable for the legacy
+  // context and switches only when a context is BOUND (binding only, never
+  // eligibility: a disabled control still shows the accurate label). A bound
+  // decimal context can include an earlier left/right/center target, so don't
+  // claim that the next target itself is necessarily decimal.
+  const bodyTabLabel = toolbarState?.bodyTabDecimalBound || toolbarState?.bodyTabDefaultsBound
+    ? 'Insert tab at next Word stop' : 'Insert tab at explicit stop'
 
   if (!editor) return <Box sx={{ height: 42, borderBottom: 1, borderColor: 'divider', bgcolor: 'background.paper' }} />
 
@@ -106,10 +129,14 @@ const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
       flexShrink: 0, 
       overflow: 'hidden'
     }}>
+      {drawingOpen && <NativeAnchoredDrawingDialog editor={editor} onClose={() => setDrawingOpen(false)} />}
+      {objectDialogOpen && <NativeWordObjectDialog open onClose={() => setObjectDialogOpen(false)} />}
       {/* File */}
       <TTip title="New Document"><IconButton size="small" onClick={onNew}><NoteAddIcon sx={{ fontSize: 18 }} /></IconButton></TTip>
       <TTip title="Open Document"><IconButton size="small" onClick={onOpen}><FolderOpenIcon sx={{ fontSize: 18 }} /></IconButton></TTip>
       <TTip title="Save (Ctrl+S)"><IconButton size="small" onClick={onSave}><SaveIcon sx={{ fontSize: 18 }} /></IconButton></TTip>
+      <TTip title="Floating drawing"><IconButton aria-label="Floating drawing" size="small" onClick={() => setDrawingOpen(true)}><ImageIcon sx={{ fontSize: 18 }} /></IconButton></TTip>
+      <TTip title="Captured Word objects"><IconButton aria-label="Captured Word objects" size="small" onClick={() => setObjectDialogOpen(true)}><FunctionsIcon sx={{ fontSize: 18 }} /></IconButton></TTip>
 
       <Divider orientation="vertical" flexItem sx={{ mx: 0.5, opacity: 0.5, height: '60%' }} />
 
@@ -225,6 +252,28 @@ const ToolbarImpl: FC<ToolbarProps> = ({ editor, onOpen, onNew, onSave }) => {
 
       {/* v0.3.3 features */}
       <TTip title="Page Break (Ctrl+Enter)"><IconButton size="small" onClick={() => editor?.commands.insertPageBreak()}><PageBreakIcon sx={{ fontSize: 17 }} /></IconButton></TTip>
+      <TTip title="Page break within paragraph">
+        <span>
+          <IconButton size="small" aria-label="Insert page break within paragraph"
+            disabled={!toolbarState?.canInlinePageBreak}
+            onClick={() => {
+              if (canAuthorInlinePageBreak(editor.state.selection)) editor.chain().focus().insertInlinePageBreak().run()
+            }}>
+            <PageBreakIcon sx={{ fontSize: 17 }} />
+            <Box component="span" sx={{ fontSize: 9, lineHeight: 1, ml: 0.25 }}>¶</Box>
+          </IconButton>
+        </span>
+      </TTip>
+      <TTip title={`${bodyTabLabel} (Tab key unchanged)`}>
+        <span>
+          <IconButton size="small" aria-label={bodyTabLabel} disabled={!toolbarState?.canBodyTab}
+            onClick={() => {
+              if (canAuthorNativeBodyTab(editor.state.selection)) editor.chain().focus().insertWordTab().run()
+            }}>
+            <KeyboardTabIcon sx={{ fontSize: 17 }} />
+          </IconButton>
+        </span>
+      </TTip>
       <TTip title="Track Changes"><IconButton size="small" color={useAppStore.getState().trackChangesOn ? 'success' : 'default'} onClick={() => useAppStore.getState().setTrackChangesOn(!useAppStore.getState().trackChangesOn)}><TrackChangesIcon sx={{ fontSize: 17 }} /></IconButton></TTip>
       <TTip title="Comment (Ctrl+Shift+M)"><IconButton size="small" onClick={() => {
         const sel = window.getSelection()?.toString() || ''

@@ -1,4 +1,5 @@
 import { isWordPageLayout, type WordPageLayout } from './word-formatting'
+import { WORD_PAGE_NUMBER_FORMATS } from './ooxml-page-number'
 
 /**
  * Versioned canonical contract for multi-section Word documents.
@@ -44,8 +45,7 @@ export interface WordColumns {
  * Bounded native page-number formats (`w:fmt` domain this editor manages).
  * Unsupported source formats are preserved raw and fail closed on edit.
  */
-export const WORD_SECTION_PAGE_NUMBER_FORMATS =
-  ['decimal', 'decimalZero', 'upperRoman', 'lowerRoman', 'upperLetter', 'lowerLetter'] as const
+export const WORD_SECTION_PAGE_NUMBER_FORMATS = WORD_PAGE_NUMBER_FORMATS
 export type WordPageNumberFormat = typeof WORD_SECTION_PAGE_NUMBER_FORMATS[number]
 /**
  * `w:start` domain: OOXML ST_DecimalNumber is nonnegative; Word's UI maximum

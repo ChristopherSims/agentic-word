@@ -82,7 +82,8 @@ const RICH_PARAGRAPH_ATTRIBUTES = [
   'blockId', 'wordBlock', 'textAlign', 'wordParagraphFormat', 'pageBreakBefore', 'keepWithNext',
   'styleId', 'wordNumbering',
   // Inert shared-schema defaults: null only (style display/section anchors stay body-owned).
-  'wordStyleId', 'wordNumberingLabel', 'wordStyleDisplay', 'wordSectionId', 'wordImageRuns', 'wordAnchorStandalone'
+  'wordStyleId', 'wordNumberingLabel', 'wordStyleDisplay', 'wordSectionId', 'wordImageRuns', 'wordAnchorStandalone',
+  'wordObjectStructural'
 ]
 
 interface RichParagraphOptions {
@@ -116,6 +117,7 @@ function isRichParagraph(block: unknown, options: RichParagraphOptions): boolean
     const attrs = paragraph.attrs as Record<string, unknown>
     for (const [key, value] of Object.entries(attrs)) {
       if (!RICH_PARAGRAPH_ATTRIBUTES.includes(key)) return false
+      if (key === 'wordObjectStructural' && value !== null) return false
       if (key === 'styleId' && value !== null && !isWordStoryStyleId(value)) return false
       if (key === 'wordNumbering' && value !== null && !isWordStoryListBinding(value)) return false
     }

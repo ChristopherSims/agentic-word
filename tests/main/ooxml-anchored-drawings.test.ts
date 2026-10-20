@@ -217,6 +217,28 @@ describe('inserted anchored drawing edits across saves', () => {
     return { f, node, derived, ...out }
   }
 
+  it('updates explicit references and persists their placement across subsequent saves', () => {
+    const { f, node, derived, documentXml, block } = published()
+    const edited = clone(node)
+    edited.content![0].attrs!.positionH = { align: 'center', relativeFrom: 'margin' }
+    edited.content![0].attrs!.positionV = { offsetEmu: 19050, relativeFrom: 'page' }
+    const result = compileInsertedAnchoredDrawingEdit(documentXml, edited, node, block, f.ctx, derived)
+    expect(result.derived.placement.positionH.relativeFrom).toBe('margin')
+    expect(result.derived.placement.positionV.relativeFrom).toBe('page')
+    expect(result.xml).toBe(documentXml.replace(
+      '<wp:positionH relativeFrom="page"><wp:align>center', '<wp:positionH relativeFrom="margin"><wp:align>center')
+      .replace('<wp:positionV relativeFrom="paragraph">', '<wp:positionV relativeFrom="page">'))
+    const root = parseXml(result.xml).children.find(item => name(item) === 'w:document')!
+    const body = children(root).find(item => name(item) === 'w:body')!
+    const nextBlock = children(body).filter(item => name(item) === 'w:p').at(-1)!
+    const next = clone(edited)
+    next.content![0].attrs!.alt = 'After reference change'
+    const again = compileInsertedAnchoredDrawingEdit(result.xml, next, edited, nextBlock, f.ctx, result.derived)
+    expect(again.derived.placement.positionH.relativeFrom).toBe('margin')
+    expect(again.xml).toContain('<wp:positionV relativeFrom="page">')
+    expect(node.content![0].attrs!.positionH).toEqual({ align: 'center' })
+  })
+
   it('locates the published block by docPr identity and re-binds unchanged nodes', () => {
     const { f, node, derived, documentXml, blocks, block } = published()
     expect(findAnchoredDrawingBlock(documentXml, blocks, derived)).toBe(blocks.length - 1)
@@ -682,8 +704,70 @@ describe('source-bound standalone anchored polygon/effect edits', () => {
   })
 })
 
-describe('mixed-paragraph anchored runs stay structural-refused', () => {
-  it('refuses polygon/effect edits on anchored runs inside mixed paragraphs', () => {
+describe('bounded anchored reference edits', () => {
+  it('validates reference axes without admitting unknown names or reference-only position shapes', () => {
+    expect(isWordAnchorEdit({ version: 1, positionH: { align: 'left', relativeFrom: 'margin' } })).toBe(true)
+    expect(isWordAnchorEdit({ version: 1, positionV: { offsetEmu: 0, relativeFrom: 'line' } })).toBe(true)
+    for (const positionH of [
+      { align: 'left', relativeFrom: 'line' }, { align: 'left', relativeFrom: '' },
+      { align: 'left', relativeFrom: 1 }, { relativeFrom: 'page' }
+    ]) expect(isWordAnchorEdit({ version: 1, positionH })).toBe(false)
+    expect(isWordAnchorEdit({ version: 1, positionV: { align: 'top', relativeFrom: 'column' } })).toBe(false)
+  })
+
+  it.each(['"', "'"])('preserves source attributes and %s quote style when changing only a reference', quote => {
+    const body = EXISTING_ANCHOR.replace('relativeFrom="page"',
+      `xmlns:x="urn:extension" x:keep="unchanged > relativeFrom='page'" relativeFrom=${quote}page${quote}`)
+    const f = fixture(body)
+    const previous = importAnchoredImageBlock(f.blocks[0], 0, f.ctx)!
+    const edited = clone(previous), before = JSON.stringify(previous)
+    edited.content![0].attrs!.positionH = { offsetEmu: 9525, relativeFrom: 'column' }
+    const result = compileAnchoredImageEdit(f.documentXml, edited, previous, f.blocks[0], f.ctx)
+    expect(result.xml).toBe(f.documentXml.replace(` relativeFrom=${quote}page${quote}>`, ` relativeFrom=${quote}column${quote}>`))
+    expect(JSON.stringify(previous)).toBe(before)
+    expect(f.parts.find(part => part.name === 'word/media/image1.png')!.data).toEqual(PNG)
+  })
+
+  it('keeps adjacent text and a second drawing byte-exact in a mixed paragraph', () => {
+    const run = EXISTING_ANCHOR.slice(5, -6)
+    const f = fixture(`<w:p><w:r><w:t>Before</w:t></w:r>${run}` +
+      '<w:r><w:t>After</w:t></w:r>' + run.replace('id="7"', 'id="9"') + '</w:p>')
+    const previous = importMixedImageParagraph(f.blocks[0], 0, f.ctx)!
+    const edited = clone(previous)
+    edited.content!.find(child => child.type === 'anchoredImage')!.attrs!.positionH =
+      { offsetEmu: 9525, relativeFrom: 'margin' }
+    const result = compileMixedImageParagraphEdits(f.documentXml, edited, previous, f.blocks[0], f.ctx)
+    expect(result.xml).toBe(f.documentXml.replace('relativeFrom="page"', 'relativeFrom="margin"'))
+    const root = parseXml(result.xml).children.find(item => name(item) === 'w:document')!
+    const body = children(root).find(item => name(item) === 'w:body')!
+    const block = children(body).find(item => name(item) === 'w:p')!
+    const again = clone(edited)
+    again.content!.find(child => child.type === 'anchoredImage')!.attrs!.positionH =
+      { offsetEmu: 9525, relativeFrom: 'column' }
+    const second = compileMixedImageParagraphEdits(result.xml, again, edited, block, f.ctx, { derived: result.derived })
+    expect(second.xml).toBe(f.documentXml.replace('relativeFrom="page"', 'relativeFrom="column"'))
+  })
+
+  it('refuses simple positioning and duplicate position elements without changing source parts', () => {
+    for (const body of [
+      EXISTING_ANCHOR.replace('behindDoc="0"', 'behindDoc="0" simplePos="1"'),
+      EXISTING_ANCHOR.replace('relativeFrom="page"', 'relativeFrom="page" relativeFrom="margin"'),
+      EXISTING_ANCHOR.replace('<wp:extent', '<wp:positionH relativeFrom="margin"><wp:align>left</wp:align></wp:positionH><wp:extent')
+    ]) {
+      const f = fixture(body)
+      const previous = importAnchoredImageBlock(f.blocks[0], 0, f.ctx)!
+      const edited = clone(previous)
+      edited.content![0].attrs!.positionH = { offsetEmu: 9525, relativeFrom: 'margin' }
+      const before = f.parts.map(part => Buffer.from(part.data))
+      expect(() => compileAnchoredImageEdit(f.documentXml, edited, previous, f.blocks[0], f.ctx))
+        .toThrow(/simple-position|ambiguous/)
+      f.parts.forEach((part, index) => expect(part.data).toEqual(before[index]))
+    }
+  })
+})
+
+describe('mixed-paragraph anchored runs support polygon and effect authoring', () => {
+  it('compiles polygon and effect edits on anchored runs inside mixed paragraphs across chained compiles', () => {
     const body = `<w:p><w:r><w:t xml:space="preserve">x</w:t></w:r>` +
       tightAnchorParagraph().slice(5, -6) + '</w:p>'
     const f = fixture(body)
@@ -694,11 +778,35 @@ describe('mixed-paragraph anchored runs stay structural-refused', () => {
     const edited = clone(node)
     const anchored = edited.content!.find(child => child.type === 'anchoredImage')!
     ;(anchored.attrs as any).wordEffects = { version: 1, glow: { color: { hex: 'FF0000' }, radiusEmu: 9525 } }
-    expect(() => compileMixedImageParagraphEdits(f.documentXml, edited, previous, blocks[0], f.ctx))
-      .toThrow(/standalone/)
-    // Effect extents still work in mixed paragraphs (unchanged surface).
-    const ok = clone(node)
-    ;(ok.content!.find(child => child.type === 'anchoredImage')!.attrs as any).alt = 'Fine'
-    expect(() => compileMixedImageParagraphEdits(f.documentXml, ok, previous, blocks[0], f.ctx)).not.toThrow()
+    ;(anchored.attrs as any).wordWrapPolygon = {
+      version: 1,
+      wrap: 'through',
+      wrapText: 'left',
+      polygon: { width: 1905000, height: 952500, points: [{ x: 0, y: 0 }, { x: 1905000, y: 0 }, { x: 1905000, y: 952500 }, { x: 0, y: 952500 }, { x: 0, y: 0 }] }
+    }
+    const result = compileMixedImageParagraphEdits(f.documentXml, edited, previous, blocks[0], f.ctx)
+    expect(result.xml).toContain('<wp:wrapThrough wrapText="left">')
+    expect(result.xml).toContain('<a:glow rad="9525"><a:srgbClr val="FF0000"/></a:glow>')
+
+    // Chained edit on the derived paragraph binding: convert wrap to square and add outerShadow
+    const root2 = parseXml(result.xml).children.find(n => name(n) === 'w:document')!
+    const body2 = children(root2).find(n => name(n) === 'w:body')!
+    const block2 = children(body2).find(n => n.type === 'tag' && name(n) === 'w:p')!
+    const prev2 = clone(edited)
+    ;(prev2.attrs as any).wordImageRuns = result.binding
+    const edited2 = clone(prev2)
+    const anchored2 = edited2.content!.find(child => child.type === 'anchoredImage')!
+    ;(anchored2.attrs as any).wrap = 'square'
+    ;(anchored2.attrs as any).wrapText = 'right'
+    ;(anchored2.attrs as any).wordWrapPolygon = null
+    ;(anchored2.attrs as any).wordEffects = {
+      version: 1,
+      outerShadow: { color: { hex: '000000', alpha: 50000 }, blurRadiusEmu: 25400, distanceEmu: 12700, direction: 5400000 }
+    }
+    const result2 = compileMixedImageParagraphEdits(result.xml, edited2, prev2, block2, f.ctx, { derived: result.derived })
+    expect(result2.xml).toContain('<wp:wrapSquare wrapText="right"')
+    expect(result2.xml).not.toContain('<wp:wrapThrough')
+    expect(result2.xml).toContain('<a:outerShdw')
+    expect(result2.xml).not.toContain('<a:glow')
   })
 })

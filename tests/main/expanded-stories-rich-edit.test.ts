@@ -186,3 +186,161 @@ describe('captured rich story apply', () => {
     expect(parts.find(part => part.name === 'word/header1.xml')!.data.toString('utf8')).toBe(CAPTURED_HEADER)
   })
 })
+
+/** Captured story whose single table carries a non-authored `w:tblLook`. */
+const TABLE_HEADER = `<w:hdr xmlns:w="${W}">` +
+  '<w:p><w:r><w:t>Captured</w:t></w:r></w:p>' +
+  '<w:tbl><w:tblPr><w:tblStyle w:val="TableGrid"/>' +
+  '<w:tblLook w:firstRow="0" w:lastRow="1" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/></w:tblPr>' +
+  '<w:tblGrid><w:gridCol/><w:gridCol/></w:tblGrid>' +
+  '<w:tr><w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>B</w:t></w:r></w:p></w:tc></w:tr>' +
+  '<w:tr><w:tc><w:p><w:r><w:t>C</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>D</w:t></w:r></w:p></w:tc></w:tr>' +
+  '</w:tbl></w:hdr>'
+
+function tableFixture(header = TABLE_HEADER): OoxmlZipPart[] {
+  return [
+    { name: 'word/document.xml', data: Buffer.from(`<w:document xmlns:w="${W}" xmlns:r="${R}">` +
+      '<w:body><w:p><w:r><w:t>Body</w:t></w:r></w:p>' +
+      '<w:sectPr><w:headerReference w:type="default" r:id="h1"/></w:sectPr></w:body></w:document>') },
+    { name: 'word/_rels/document.xml.rels', data: Buffer.from(`<Relationships xmlns="${RELS}">` +
+      `<Relationship Id="rIdS" Type="${R}/styles" Target="styles.xml"/>` +
+      `<Relationship Id="h1" Type="${R}/header" Target="header1.xml"/>` +
+      '</Relationships>') },
+    { name: '[Content_Types].xml', data: Buffer.from(`<Types xmlns="${CT}">` +
+      '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>' +
+      '<Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>' +
+      '</Types>') },
+    { name: 'word/styles.xml', data: Buffer.from(`<w:styles xmlns:w="${W}">` +
+      '<w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/></w:style>' +
+      '<w:style w:type="character" w:styleId="Emphasis"><w:name w:val="Emphasis"/><w:rPr><w:i/></w:rPr></w:style>' +
+      '<w:style w:type="table" w:styleId="TableGrid"><w:name w:val="Table Grid"/></w:style>' +
+      '</w:styles>') },
+    { name: 'word/header1.xml', data: Buffer.from(header) }
+  ]
+}
+
+const tableStory = (): WordStory => ({
+  kind: 'header', variant: 'default', relationshipId: 'h1', partName: 'word/header1.xml',
+  checksum: sha(TABLE_HEADER), model: null
+})
+
+/** Edited model mirroring the captured table, with optional extra paragraph bindings. */
+function tableModel(paragraph: Record<string, unknown> = {}): Record<string, unknown> {
+  const cells = ['A', 'B', 'C', 'D']
+  return { type: 'doc', content: [
+    { type: 'paragraph', attrs: { blockId: 'p-1', ...paragraph }, content: [{ type: 'text', text: 'Captured' }] },
+    { type: WORD_STORY_TABLE_NODE, attrs: { blockId: 't-1', styleId: 'TableGrid' }, content: [0, 1].map(row => ({
+      type: WORD_STORY_TABLE_ROW_NODE, content: [0, 1].map(column => ({
+        type: WORD_STORY_TABLE_CELL_NODE,
+        content: [{ type: 'paragraph', content: [{ type: 'text', text: cells[row * 2 + column] }] }]
+      }))
+    })) }
+  ] }
+}
+
+describe('captured rich story table look and style preservation', () => {
+  it('preserves the captured table look instead of substituting the authored look', () => {
+    const parts = tableFixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const applied = applyRichWordStoryEdit(parts, tableStory(), tableModel(), ctx)
+    const xml = applied.bytes.toString('utf8')
+    expect(xml).toContain('<w:tblLook w:firstRow="0" w:lastRow="1" w:firstColumn="0" w:lastColumn="0" w:noHBand="1" w:noVBand="1"/>')
+    expect(applied.proof.tableLooks).toEqual([
+      { firstRow: false, lastRow: true, firstColumn: false, lastColumn: false, noHBand: true, noVBand: true }
+    ])
+    // The captured graph and every other part stay intact.
+    expect(parts.find(part => part.name === 'word/document.xml')!.data.toString('utf8')).toContain('Body')
+  })
+
+  it('keeps an absent captured table look absent', () => {
+    const header = TABLE_HEADER.replace(/<w:tblLook[^/]*\/>/, '')
+    const parts = tableFixture(header)
+    const ctx = wordStoryRichContext(parts, W)
+    const story = { ...tableStory(), checksum: sha(header) }
+    const applied = applyRichWordStoryEdit(parts, story, tableModel(), ctx)
+    expect(applied.bytes.toString('utf8')).not.toContain('<w:tblLook')
+    expect(applied.proof.tableLooks).toEqual([null])
+  })
+
+  it('refuses to reattribute a table look when a grown table set changed the captured prefix geometry', () => {
+    const parts = tableFixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const model = tableModel()
+    const rows = (model.content as Array<Record<string, unknown>>)
+    const smallTable = { type: WORD_STORY_TABLE_NODE, attrs: { blockId: 't-2', styleId: 'TableGrid' }, content: [
+      { type: WORD_STORY_TABLE_ROW_NODE, content: [
+        { type: WORD_STORY_TABLE_CELL_NODE, content: [{ type: 'paragraph', content: [{ type: 'text', text: 'X' }] }] }
+      ] }
+    ] }
+    const first = (rows[1] as { content: unknown[] })
+    first.content = first.content.slice(0, 1)
+    ;(first.content[0] as { content: unknown[] }).content = (first.content[0] as { content: unknown[] }).content.slice(0, 1)
+    rows.push(smallTable)
+    expect(() => applyRichWordStoryEdit(parts, tableStory(), model, ctx))
+      .toThrow(/reattribute the table look/)
+  })
+
+  it('authors character-style runs and tab stops into a captured story part', () => {
+    const parts = tableFixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const model = tableModel({
+      wordParagraphFormat: { version: 1, tabs: [{ position: 720, alignment: 'left' }] }
+    })
+    const paragraph = (model.content as Array<Record<string, unknown>>)[0] as { content: Array<Record<string, unknown>> }
+    paragraph.content = [{ type: 'text', text: 'Captured',
+      marks: [{ type: 'textStyle', attrs: { characterStyleId: 'Emphasis' } }] }]
+    const applied = applyRichWordStoryEdit(parts, tableStory(), model, ctx)
+    const xml = applied.bytes.toString('utf8')
+    expect(xml).toContain('<w:rStyle w:val="Emphasis"/>')
+    expect(xml).toContain('<w:tabs><w:tab w:pos="720" w:val="left"/></w:tabs>')
+    expect(applied.proof.characterStyles).toEqual(['Emphasis'])
+    expect(applied.proof.tabs[0]).toEqual([{ position: 720, alignment: 'left' }])
+    const preparation = prepareRichWordStoryEdit(parts, { ...tableStory(), checksum: applied.checksum },
+      wordStoryRichContext(parts, W))
+    expect(preparation.model.content).toHaveLength(2)
+    // Unknown character styles refuse instead of serializing a dangling reference.
+    const unknown = tableModel()
+    const unknownParagraph = (unknown.content as Array<Record<string, unknown>>)[0] as { content: Array<Record<string, unknown>> }
+    unknownParagraph.content = [{ type: 'text', text: 'Captured',
+      marks: [{ type: 'textStyle', attrs: { characterStyleId: 'Missing' } }] }]
+    expect(() => applyRichWordStoryEdit(parts, { ...tableStory(), checksum: applied.checksum }, unknown, ctx))
+      .toThrow(/Unknown Word story style/)
+  })
+
+  it('round-trips REF case/number switches, TOC omit/style/bookmark switches, and multi-line TOC field caches', () => {
+    const parts = tableFixture()
+    const ctx = wordStoryRichContext(parts, W)
+    const model = tableModel()
+    const paragraph = (model.content as Array<Record<string, unknown>>)[0] as { content: Array<Record<string, unknown>> }
+    paragraph.content = [
+      { type: 'wordField', attrs: { kind: 'ref', bookmark: 'Chap1', hyperlink: true,
+        caseFormat: 'Upper', form: 'complex', cached: 'CHAPTER ONE' } },
+      { type: 'text', text: ' ' },
+      { type: 'wordField', attrs: { kind: 'toc', levels: { from: 1, to: 3 }, hyperlink: true,
+        omitLevels: { from: 2, to: 2 }, styleMappings: [{ style: 'AppendixHeading', level: 1 }],
+        scopeBookmark: 'PartA', form: 'complex', cached: '1. Intro\t1\n1.1 Scope\n2. Appendix\t5' } }
+    ]
+    const applied = applyRichWordStoryEdit(parts, tableStory(), model, ctx)
+    const xml = applied.bytes.toString('utf8')
+    expect(xml).toContain(' REF Chap1 \\h \\* Upper ')
+    expect(xml).toContain(' TOC \\o &quot;1-3&quot; \\h \\n 2-2 \\t &quot;AppendixHeading,1&quot; \\b PartA \\z \\u ')
+    expect(xml).toContain('<w:tab/>')
+    expect(xml).toContain('<w:br/>')
+    const reopened = prepareRichWordStoryEdit(parts, { ...tableStory(), checksum: applied.checksum },
+      wordStoryRichContext(parts, W))
+    const reopenedParagraph = (reopened.model.content as Array<Record<string, unknown>>)[0] as {
+      content: Array<Record<string, unknown>>
+    }
+    expect(reopenedParagraph.content[0]).toMatchObject({
+      type: 'wordField',
+      attrs: { kind: 'ref', bookmark: 'Chap1', hyperlink: true,
+        caseFormat: 'Upper', cached: 'CHAPTER ONE' }
+    })
+    expect(reopenedParagraph.content[2]).toMatchObject({
+      type: 'wordField',
+      attrs: { kind: 'toc', levels: { from: 1, to: 3 }, hyperlink: true,
+        omitLevels: { from: 2, to: 2 }, styleMappings: [{ style: 'AppendixHeading', level: 1 }],
+        scopeBookmark: 'PartA', cached: '1. Intro\t1\n1.1 Scope\n2. Appendix\t5' }
+    })
+  })
+})

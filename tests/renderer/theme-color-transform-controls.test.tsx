@@ -13,6 +13,7 @@ import { act } from 'react'
 import { NativeWordStyleDialog } from '../../src/renderer/components/NativeWordStyleDialog'
 import { useAppStore } from '../../src/renderer/store/app-store'
 import type { WordStyleSummary } from '../../src/shared/ooxml-style-metadata'
+import { WORD_THEME_COLOR_TRANSFORMS } from '../../src/shared/ooxml-style-authoring'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -108,6 +109,54 @@ const chooseSelect = async (placeholder: string, optionText: string) => {
 const toasts = () => useAppStore.getState().toasts
 
 describe('NativeWordStyleDialog color transform controls', () => {
+  it.each(['lumOff', 'satOff'])('queues signed %s offsets and refuses values below the bound', async kind => {
+    setup({ wordStyles: stylesFixture() })
+    await act(async () => { root.render(<NativeWordStyleDialog open onClose={() => undefined} />) })
+    await chooseSelect('tint', kind)
+    await setInput(byLabel('Value (%)'), '-100.001')
+    await clickButton('Stage transform')
+    expect(toasts().some(toast => toast.message.includes('between -100 and 100'))).toBe(true)
+    await setInput(byLabel('Value (%)'), '-25.125')
+    await clickButton('Stage transform')
+    await clickButton('Queue transforms')
+    await clickButton('Review expanded authoring')
+    expect(prepare.mock.calls[0][0].ops).toEqual([
+      { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind, value: -25125 }] }
+    ])
+  })
+
+  it('retains all eight staged transforms in order instead of truncating earlier entries', async () => {
+    setup({ wordStyles: stylesFixture() })
+    await act(async () => { root.render(<NativeWordStyleDialog open onClose={() => undefined} />) })
+    let previous = 'tint'
+    for (const kind of WORD_THEME_COLOR_TRANSFORMS) {
+      if (kind !== previous) await chooseSelect(previous, kind)
+      previous = kind
+      await setInput(byLabel('Value (%)'), '50')
+      await clickButton('Stage transform')
+    }
+    await clickButton('Queue transforms')
+    await clickButton('Review expanded authoring')
+    expect(prepare.mock.calls[0][0].ops).toEqual([
+      { op: 'setThemeColorTransforms', slot: 'accent1',
+        transforms: WORD_THEME_COLOR_TRANSFORMS.map(kind => ({ kind, value: 50000 })) }
+    ])
+  })
+
+  it.each(['sat', 'satMod', 'satOff'])('queues the %s saturation control through reviewed authoring', async kind => {
+    setup({ wordStyles: stylesFixture() })
+    await act(async () => { root.render(<NativeWordStyleDialog open onClose={() => undefined} />) })
+    // Stage each new kind through the same percent-valued control.
+    await chooseSelect('tint', kind)
+    await setInput(byLabel('Value (%)'), '50')
+    await clickButton('Stage transform')
+    await clickButton('Queue transforms')
+    await clickButton('Review expanded authoring')
+    expect(prepare.mock.calls[0][0].ops).toEqual([
+      { op: 'setThemeColorTransforms', slot: 'accent1', transforms: [{ kind, value: 50000 }] }
+    ])
+  })
+
   it('stages percent values as ST_Percentage thousandths and submits the replacement list', async () => {
     setup({ wordStyles: stylesFixture() })
     let closed = 0

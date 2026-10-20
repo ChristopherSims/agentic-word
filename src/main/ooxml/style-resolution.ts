@@ -2,13 +2,16 @@ import { attribute, children, name, parseXml, type XmlNode } from './xml'
 import { readStyleCatalog, type OoxmlStyleCatalog, type OoxmlStyleDefinition } from './styles'
 import { readTheme, resolveThemeColor, resolveThemeFont, type OoxmlTheme } from './theme'
 import type { OoxmlZipPart } from '../ooxml-zip'
+import { isComplexScript, isEastAsianScript } from './script-font-selection'
 
 /**
  * Style inheritance and effective-property resolution.
  *
- * Precedence (lowest to highest): document defaults → basedOn chain (root to
- * leaf) → the style itself → direct formatting. Theme references are resolved
- * against the relationship-bound captured theme. Nothing here mutates parts.
+ * Precedence (lowest to highest), matching ECMA-376 §17.7.2: document defaults
+ * → table style → table style conditional region → paragraph style basedOn
+ * chain (root to leaf) → character style basedOn chain → direct formatting.
+ * Theme references are resolved against the relationship-bound captured theme.
+ * Nothing here mutates parts.
  */
 
 /** basedOn chain for a style, root first (lowest precedence). Cycles refuse. */
@@ -34,6 +37,46 @@ export function resolveStyleId(catalog: OoxmlStyleCatalog, styleId: string | nul
   if (styleId == null) return catalog.defaultParagraphStyleId
   if (!catalog.styles.some(style => style.styleId === styleId)) throw new Error(`Word style is not defined: ${styleId}`)
   return styleId
+}
+
+/**
+ * Character-style inheritance chain (root first). The referenced style must
+ * exist and be a character style: a paragraph/table/numbering style reference
+ * in `w:rStyle` refuses instead of silently reusing paragraph semantics.
+ */
+export function characterStyleChain(catalog: OoxmlStyleCatalog, styleId: string): OoxmlStyleDefinition[] {
+  const definition = catalog.styles.find(style => style.styleId === styleId)
+  if (!definition) throw new Error(`Word style is not defined: ${styleId}`)
+  if (definition.type !== 'character') throw new Error(`Word style is not a character style: ${styleId}`)
+  return styleChain(catalog, styleId)
+}
+
+/**
+ * Bounded `w:rStyle` reference from a captured `<w:rPr>` fragment. Duplicate
+ * references, unmodeled attributes, child content and unbounded values refuse
+ * rather than being ignored — a dropped character style silently changes the
+ * resolved typography.
+ */
+export function directCharacterStyleId(fragment: string, catalog: OoxmlStyleCatalog): string | undefined {
+  const references = propertyElements(fragment, catalog).filter(element => name(element) === 'w:rStyle')
+  if (references.length > 1) throw new Error('Duplicate Word character style reference')
+  if (!references.length) return undefined
+  const reference = references[0]
+  if (children(reference).some(child => !(child.type === 'text' && !child.data.trim()))) {
+    throw new Error('Unsupported Word character style reference content')
+  }
+  if ('attribs' in reference) {
+    for (const key of Object.keys(reference.attribs)) {
+      if (key.startsWith('xmlns')) continue
+      const pieces = key.split(':')
+      if (pieces.length !== 2 || pieces[1] !== 'val') throw new Error('Unsupported Word character style reference attribute')
+    }
+  }
+  const value = attribute(reference, 'val')
+  if (!value || value.length > 128 || /[\u0000-\u001F\u007F]/.test(value)) {
+    throw new Error('Invalid Word character style reference')
+  }
+  return value
 }
 
 /**
@@ -71,6 +114,7 @@ export interface ResolvedRunProperties {
   fontSize?: number
   highlight?: string
   vertAlign?: string
+  eastAsianLanguage?: string
 }
 
 const FLAGS: Array<[keyof ResolvedRunProperties, string]> = [
@@ -102,6 +146,15 @@ export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
   directRunProperties?: string
   catalog?: OoxmlStyleCatalog
   theme?: OoxmlTheme | null
+  /** Main-owned table/numbering properties between defaults and paragraph styles. */
+  inheritedRunProperties?: string[]
+  /** Main-owned table conditional-region properties (after the table style, before paragraph styles). */
+  conditionalRunProperties?: string[]
+  /** Source-bound character style for this exact run: its chain sits between paragraph styles and direct formatting. */
+  characterStyleId?: string | null
+  /** Main-owned Unicode script for this exact display text segment. */
+  script?: string
+  ascii?: boolean
 }): ResolvedRunProperties {
   const catalog = options.catalog || readStyleCatalog(parts)
   if (!catalog) {
@@ -110,13 +163,24 @@ export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
   }
   const theme = options.theme !== undefined ? options.theme : readTheme(parts)
   const fragments = [...effectivePropertyFragments(catalog, options.styleId, 'rPr')]
+  const inherited = [...(options.inheritedRunProperties ?? []), ...(options.conditionalRunProperties ?? [])]
+  if (inherited.length) fragments.splice(catalog.docDefaults.runProperties ? 1 : 0, 0, ...inherited)
+  if (options.characterStyleId) {
+    for (const style of characterStyleChain(catalog, options.characterStyleId)) {
+      if (style.runProperties) fragments.push(style.runProperties)
+    }
+  }
   if (options.directRunProperties) fragments.push(options.directRunProperties)
   const resolved: ResolvedRunProperties = {}
+  const complex = !!options.script && isComplexScript(options.script)
+  if (complex) { resolved.bold = false; resolved.italic = false }
+  const hasComplexSize = complex && fragments.some(fragment => propertyElements(fragment, catalog).some(node => name(node) === 'w:szCs'))
   for (const fragment of fragments) {
     for (const element of propertyElements(fragment, catalog)) {
       const tag = name(element)
       const flag = FLAGS.find(([, flagTag]) => flagTag === tag)
       if (flag) {
+        if (complex && ['bold', 'italic'].includes(flag[0])) continue
         resolved[flag[0]] = !offValue(attribute(element, 'val')) as never
         continue
       }
@@ -141,20 +205,44 @@ export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
           break
         }
         case 'w:rFonts': {
-          const themeFont = attribute(element, 'asciiTheme') || attribute(element, 'hAnsiTheme')
-          const value = attribute(element, 'ascii') || attribute(element, 'hAnsi')
+          const slot = options.script && isEastAsianScript(options.script) ? 'eastAsia' :
+            complex ? 'cs' : options.ascii === false || options.script && options.script !== 'Latn' ? 'hAnsi' : 'ascii'
+          const directTheme = attribute(element, `${slot}Theme`) || (slot === 'cs' ? attribute(element, 'cstheme') : undefined)
+          const directValue = attribute(element, slot)
+          if (options.script && !directTheme && !directValue) break
+          const themeFont = directTheme || (!directValue ? attribute(element, 'hAnsiTheme') || attribute(element, 'asciiTheme') : undefined)
+          const value = directValue || attribute(element, 'hAnsi') || attribute(element, 'ascii')
           if (themeFont) {
             if (!theme) throw new Error('Word theme font reference without a captured theme')
-            const typeface = resolveThemeFont(theme, themeFont)
+            const typeface = resolveThemeFont(theme, themeFont, options.script)
             if (typeface) resolved.fontFamily = typeface
           } else if (value) resolved.fontFamily = value
           break
         }
         case 'w:sz': {
+          if (hasComplexSize) break
           const value = attribute(element, 'val')
           if (value && /^\d+$/.test(value) && Number(value) > 0) resolved.fontSize = Number(value)
           break
         }
+        case 'w:szCs': {
+          const value = attribute(element, 'val')
+          if (options.script && isComplexScript(options.script) && value && /^\d+$/.test(value) && Number(value) > 0) resolved.fontSize = Number(value)
+          break
+        }
+        case 'w:bCs':
+        case 'w:iCs':
+          if (options.script && isComplexScript(options.script)) resolved[tag === 'w:bCs' ? 'bold' : 'italic'] = !offValue(attribute(element, 'val'))
+          break
+        case 'w:lang': {
+          const language = attribute(element, 'eastAsia')
+          if (language) resolved.eastAsianLanguage = language
+          break
+        }
+        case 'w:cs':
+        case 'w:rtl':
+          if (options.script && !complex && !offValue(attribute(element, 'val'))) throw new Error('Forced complex-script text requires a captured complex script')
+          break
         case 'w:highlight': {
           const value = attribute(element, 'val')
           if (value === 'none') delete resolved.highlight

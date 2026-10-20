@@ -34,6 +34,8 @@ const api = {
     coverage: (runId: string) => invokeDocument('backend-action-coverage', runId)
   },
   ooxmlMutation: {
+    numberingLayout: (identity: string) => invokeDocument('ooxml-numbering-layout', identity) as Promise<import('../shared/word-numbering-layout').WordNumberingLayoutProjection>,
+    storyPreview: (identity: string) => invokeDocument('ooxml-story-preview', identity) as Promise<import('../shared/word-story-rich-preview').WordStoryPreviewResult>,
     storyCatalogs: () => invokeDocument('ooxml-story-catalogs') as Promise<import('../shared/word-story-rich-request').WordRichStoryCatalogs>,
     prepare: (request: import('../shared/ooxml-mutation').OoxmlMutationDomainRequest) =>
       invokeDocument('ooxml-mutation-prepare', request) as Promise<import('../shared/ooxml-mutation').OoxmlMutationPrepareResult>,

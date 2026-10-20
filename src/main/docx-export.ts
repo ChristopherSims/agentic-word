@@ -1,3 +1,17 @@
+/**
+ * Legacy bounded HTML → DOCX export.
+ *
+ * This converter exists only for the HTML-only compatibility path: a brand-new
+ * `.docx` destination authored from an HTML snapshot that has no canonical
+ * model and no captured Word package (see `DocumentStore.exportLegacyHtmlOnlyDocx`).
+ *
+ * It is NOT part of the native Word pipeline. Captured DOCX content is compiled
+ * by `src/main/ooxml/canonical-export.ts` and never round-trips through HTML,
+ * and this exporter never merges into — or replaces — a captured package. It
+ * supports only the documented HTML subset and refuses unsupported data rather
+ * than silently discarding it.
+ */
+
 import { parseDocument } from 'htmlparser2'
 import {
   AlignmentType, Document, ExternalHyperlink, FootnoteReferenceRun, HeadingLevel,
@@ -10,7 +24,7 @@ type HtmlNode = ReturnType<typeof parseDocument>['children'][number]
 type Block = Paragraph | Table
 type Inline = TextRun | ExternalHyperlink | ImageRun | FootnoteReferenceRun
 
-/** Supported HTML subset. Unsupported data is refused, never silently discarded. */
+/** Legacy compatibility export of the supported HTML subset. Unsupported data is refused, never silently discarded. */
 export async function exportDocx(html: string): Promise<Buffer> {
   const footnotes: Record<number, { children: Paragraph[] }> = {}
   const noteIds = new Map<string, number>()

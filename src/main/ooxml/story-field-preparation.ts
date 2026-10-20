@@ -44,6 +44,7 @@ import { createHash } from 'crypto'
 import { readZipParts, writeZipParts, type OoxmlZipPart } from '../ooxml-zip'
 import { importWordFidelity } from '../word-fidelity'
 import { canonicalModelJSON } from '../canonical-model'
+import { sourceTocEntries, sourceTocHeadings, type WordTocHeadingSelection } from './heading-correspondence'
 import { attribute, children, find, name, parseXml, text, type XmlNode } from './xml'
 import { applyStoryFieldOperation, checkStoryBlockIds, type StoryFieldOperationReceipt } from './story-field-edit'
 import { fieldInstructionHead, importWordStoryFields } from './fields'
@@ -51,19 +52,21 @@ import { isWordFields, type WordField, type WordFields } from '../../shared/ooxm
 import { type WordStories, type WordStory } from '../../shared/word-stories'
 import { isWordRichStories } from '../../shared/word-story-rich'
 import {
-  isWordStoryFieldOperation, isWordStoryFieldRequest, storyFieldCacheRequiresTrustedLayout,
+  isWordStoryFieldOperation, isWordStoryFieldRequest, isWordStoryTocStyleMappings, isWordStoryTocStyleName,
+  storyFieldCacheRequiresTrustedLayout, WORD_STORY_FIELD_CASE_FORMATS,
+  WORD_STORY_FIELD_NUMBER_FORMAT_MAP,
   WORD_STORY_FIELD_OPERATION_FORMAT, WORD_STORY_FIELD_OPERATION_VERSION,
-  type WordStoryFieldOperation, type WordStoryFieldScope
+  type WordStoryFieldCaseFormat, type WordStoryFieldOperation, type WordStoryFieldScope
 } from '../../shared/word-story-fields'
 import {
   isWordMeasuredLayout, WORD_MEASURED_LAYOUT_MAX_TOC_PAGES, type WordMeasuredLayout
 } from '../../shared/word-measured-layout'
+import { formatWordPageNumber, type WordPageNumberFormat } from '../../shared/ooxml-page-number'
+import { effectiveStorySlots, isWordSections } from '../../shared/ooxml-sections'
 
 const sha256 = (bytes: Buffer | string): string => createHash('sha256').update(bytes).digest('hex')
 const HASH_RE = /^[a-f0-9]{64}$/
 const IDENTITY_RE = /^[a-zA-Z0-9_-]{1,128}$/
-const LEVELS_INSTRUCTION_RE = /\\o\s+"(\d)-(\d)"/
-const REF_TARGET_RE = /^REF\s+([A-Za-z_][A-Za-z0-9_]{0,39})(?:\s|$)/
 
 /** Maximum number of package parts scanned for a bookmark target. */
 const MAX_SCANNED_PARTS = 128
@@ -322,8 +325,27 @@ export function prepareWordStoryFieldChange(input: WordStoryFieldPreparationInpu
 
   const candidateBytes = writeZipParts(candidateParts)
   const candidateModel = importWordFidelity(candidateBytes)
+  const expectedStories = structuredClone((baselineModel.attrs as Record<string, unknown> | undefined)?.wordStories) as WordStories | undefined
+  if (operation.op === 'story-field-cache' || operation.op === 'story-field-cache-manual') {
+    const expected = expectedStories?.stories.find(entry => entry.partName === operation.scope.partName)
+    const fieldIndex = trustedCatalog.fields.findIndex(field => field.id === operation.id)
+    let ordinal = 0
+    const update = (node: Record<string, any>): void => {
+      if (node.type === 'wordField') {
+        if (ordinal === fieldIndex) node.attrs = { ...node.attrs, cached: operation.cached }
+        ordinal++
+      }
+      for (const child of node.content ?? []) update(child)
+    }
+    if (expected?.model) update(expected.model)
+  } else if (operation.op === 'story-field-author') {
+    const expected = expectedStories?.stories.find(entry => entry.partName === operation.scope.partName)
+    const paragraph = (expected?.model?.content as Array<Record<string, any>> | undefined)?.[blockIds.indexOf(operation.blockId)]
+    if (paragraph) paragraph.content = [...(paragraph.content ?? []), { type: 'wordField',
+      attrs: { ...operation.params, cached: operation.cached ?? '', ...(operation.form === 'simple' ? { form: 'simple' } : {}) } }]
+  }
   const stories = mergeStoryBindings(
-    (baselineModel.attrs as Record<string, unknown> | undefined)?.wordStories as WordStories | undefined,
+    expectedStories,
     (candidateModel.attrs as Record<string, unknown> | undefined)?.wordStories as WordStories | undefined)
   const content = alignContent(baselineModel, candidateModel)
   const attrs = buildAttrs(baselineModel, candidateModel, stories)
@@ -455,20 +477,67 @@ function deriveCacheProof(context: DerivationContext): WordStoryFieldCacheProof 
   }
 }
 
-/** REF/NOTEREF: the cached value must equal the captured bookmark target text. */
+/**
+ * Word's `\*` case formats, applied to plain text. Deterministic: `Upper`/
+ * `Lower` map every letter (`toUpperCase`/`toLowerCase`), `FirstCap`
+ * capitalizes the first ASCII letter, `Caps` capitalizes the first ASCII
+ * letter of every whitespace-separated word; all other characters pass
+ * through unchanged, so the transform never invents or drops text.
+ */
+export function applyWordFieldCaseFormat(text: string, format: WordStoryFieldCaseFormat): string {
+  switch (format) {
+    case 'Upper': return text.toUpperCase()
+    case 'Lower': return text.toLowerCase()
+    case 'FirstCap': return text.replace(/[A-Za-z]/, letter => letter.toUpperCase())
+    case 'Caps': return text.replace(/(^|\s)([A-Za-z])/g, (_match, prefix: string, letter: string) => prefix + letter.toUpperCase())
+  }
+}
+
+/**
+ * The single effective `\*` display switch of a REF instruction: a case
+ * format, a number format, a no-op (MERGEFORMAT/CHARFORMAT) or none. Two
+ * effective switches are ambiguous and refuse; unmodeled tokens refuse.
+ */
+export function parseRefDisplaySwitch(instruction: string):
+  { caseFormat: WordStoryFieldCaseFormat } | { numberFormat: WordPageNumberFormat } | null {
+  const { switches } = parseReferenceInstruction(instruction)
+  const effective = switches.filter(token => !FIELD_FORMAT_NO_OPS.includes(token))
+  if (effective.length > 1) throw new Error('Ambiguous Word field display-format switch')
+  if (!effective.length) return null
+  const token = effective[0]
+  if ((WORD_STORY_FIELD_CASE_FORMATS as readonly string[]).includes(token)) {
+    return { caseFormat: token as WordStoryFieldCaseFormat }
+  }
+  const format = FIELD_FORMAT_SWITCHES[token]
+  if (!format) throw new Error(`Unsupported Word field display-format switch: ${token}`)
+  return { numberFormat: format }
+}
+
+/** REF/NOTEREF: the cached value must equal the captured bookmark target text (with its `\*` display switch applied). */
 function referenceProof(field: WordField, cached: string, context: DerivationContext): WordStoryFieldCacheProof {
   if (field.kind !== 'ref') throw new Error('Word story field reference derivation requires a REF field')
   if (fieldInstructionHead(field.instruction) !== 'REF') {
     throw new Error('Word story field NOTEREF caches are not derivable from the captured package')
   }
-  const match = REF_TARGET_RE.exec(field.instruction.trim())
-  if (!match) throw new Error('Word story field REF instruction carries no bookmark target')
-  const target = match[1]
+  const { target } = parseReferenceInstruction(field.instruction)
+  const display = parseRefDisplaySwitch(field.instruction)
   const derived = deriveBookmarkText(context.sourceParts, target)
-  if (derived !== cached) {
+  let expected = derived
+  if (display && 'caseFormat' in display) {
+    expected = applyWordFieldCaseFormat(derived, display.caseFormat)
+  } else if (display && 'numberFormat' in display) {
+    // A number format is provable only against a bounded integer target text;
+    // anything else refuses rather than being trusted as the formatted string.
+    if (!/^[0-9]{1,6}$/.test(derived)) {
+      throw new Error('Word story field REF number format requires a numeric bookmark target')
+    }
+    expected = formatWordPageNumber(Number(derived), display.numberFormat)
+  }
+  if (expected !== cached) {
     throw new Error('Word story field reference cache does not match the captured bookmark text')
   }
-  return { level: 'derived', derivation: 'reference', evidence: `bookmark:${target}`, pageNumbersUnverified: false }
+  const star = display ? ` \\* ${'caseFormat' in display ? display.caseFormat : display.numberFormat}` : ''
+  return { level: 'derived', derivation: 'reference', evidence: `bookmark:${target}${star}`, pageNumbersUnverified: false }
 }
 
 /** Verify the measured-layout payload is bound to this exact document state. */
@@ -489,21 +558,40 @@ function verifyMeasuredLayoutBinding(measured: WordMeasuredLayout, context: Deri
  */
 function recalculationProof(field: WordField, cached: string, context: DerivationContext): WordStoryFieldCacheProof {
   if (field.kind !== 'toc') throw new Error('Word story field recalculation derivation requires a TOC field')
-  const levels = parseTocLevels(field.instruction)
-  const labels = deriveTocLabels(context.sourceParts, levels)
-  if (!labels.length) throw new Error('Word story field TOC cache has no captured headings to derive from')
-  const { pageNumbersUnverified } = verifyTocProjection(cached, labels)
+  const toc = parseTocInstruction(field.instruction)
+  const entries = deriveTocEntries(context.sourceParts, tocHeadingSelection(toc))
+  if (!entries.length) throw new Error('Word story field TOC cache has no captured headings to derive from')
+  const labels = entries.map(entry => entry.label)
+  const measured = context.input.measuredLayout
+  const projection: WordTocProjectionOptions = {
+    separator: toc.separator, pageNumbers: toc.pageNumbers, omitLevels: toc.omitLevels ?? null
+  }
+  if (!toc.pageNumbers) {
+    // `\n` omits the page column entirely, so the cache is a pure structural
+    // projection: the heading labels and nothing else. A supplied measurement
+    // is still bound to this exact document state, but it cannot add a column.
+    if (measured) verifyMeasuredLayoutBinding(measured, context)
+    const { pageNumbersUnverified } = verifyTocStructuredProjection(cached, entries, projection)
+    return { level: 'derived', derivation: 'recalculation',
+      evidence: `headings:${labels.length} page-numbers:omitted`, pageNumbersUnverified }
+  }
+  if (measured && cached !== labels.join('')) {
+    verifyMeasuredLayoutBinding(measured, context)
+    verifyTocStructuredPageNumbers(cached, entries, measured.tocPages, projection)
+    return { level: 'derived', derivation: 'recalculation',
+      evidence: `headings:${labels.length} toc-pages:${measured.tocPages.length}`, pageNumbersUnverified: false }
+  }
+  const { pageNumbersUnverified } = verifyTocStructuredProjection(cached, entries, projection)
   if (!pageNumbersUnverified) {
     return { level: 'derived', derivation: 'recalculation', evidence: `headings:${labels.length}`,
       pageNumbersUnverified: false }
   }
-  const measured = context.input.measuredLayout
   if (!measured) {
     return { level: 'derived', derivation: 'recalculation', evidence: `headings:${labels.length}`,
       pageNumbersUnverified: true }
   }
   verifyMeasuredLayoutBinding(measured, context)
-  verifyTocPageNumbers(cached, labels, measured.tocPages)
+  verifyTocStructuredPageNumbers(cached, entries, measured.tocPages, projection)
   return { level: 'derived', derivation: 'recalculation',
     evidence: `headings:${labels.length} toc-pages:${measured.tocPages.length}`, pageNumbersUnverified: false }
 }
@@ -521,12 +609,14 @@ function layoutProof(field: WordField, cached: string, context: DerivationContex
   const geometryDigest = wordStoryFieldGeometryDigest(context.input.sourceBytes)
   let expected: string | null = null
   let revision: string | null = null
+  let raw: number | null = null
   if (measured) {
     verifyMeasuredLayoutBinding(measured, context)
     const entry = measured.fields.find(item => item.fieldId === field.id)
     if (!entry) throw new Error('Word measured layout payload has no measurement for this field')
     expected = entry.cached
     revision = measured.revision
+    raw = entry.page ?? null
   }
   if (layout) {
     if (layout.revision !== context.currentRevision) {
@@ -545,6 +635,28 @@ function layoutProof(field: WordField, cached: string, context: DerivationContex
     revision = layout.revision
   }
   if (expected === null || revision === null) throw new Error('Word layout measurement is unavailable')
+  // A field's own `\*` number-format switch overrides the section display
+  // format. It is provable only against the raw measured number, so a payload
+  // that omits it (or that already carries a chapter-composite prefix) refuses
+  // rather than being trusted as the formatted string.
+  const fieldFormat = parseFieldNumberFormat(field.instruction)
+  if (fieldFormat !== null) {
+    // A chapter-composite page prefix is not re-derivable from the raw number,
+    // so a format switch on such a section refuses instead of publishing a
+    // label that silently drops the captured chapter.
+    const sections = (context.input.baselineModel.attrs as Record<string, any> | undefined)?.wordSections
+    const scope = context.operation.scope
+    if (field.kind === 'page' && isWordSections(sections) &&
+      sections.sections.some((section, index) => section.pageNumberingChapter &&
+        effectiveStorySlots(sections, index).some(slot =>
+          slot.kind === scope.kind && slot.variant === scope.variant && slot.target === scope.partName))) {
+      throw new Error('Word field number-format switches are not modeled on chapter-composite pages')
+    }
+    if (raw === null) throw new Error('Word measured layout payload has no raw number for a format-switched field')
+    if (formatWordPageNumber(raw, fieldFormat) !== expected) {
+      throw new Error('Word measured field value does not match the field number-format switch')
+    }
+  }
   if (expected !== cached) {
     throw new Error('Word story field cache does not match the trusted layout measurement')
   }
@@ -566,7 +678,8 @@ export function deriveBookmarkText(parts: readonly OoxmlZipPart[], target: strin
   if (typeof target !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(target)) {
     throw new Error('Invalid Word bookmark target')
   }
-  const scannable = parts.filter(part => SCANNABLE_PART.test(part.name)).slice(0, MAX_SCANNED_PARTS)
+  const scannable = parts.filter(part => SCANNABLE_PART.test(part.name))
+  if (scannable.length > MAX_SCANNED_PARTS) throw new Error('Word bookmark part scan budget exceeded')
   const found: string[] = []
   for (const part of scannable) {
     const xml = part.data.toString('utf8')
@@ -624,13 +737,217 @@ function extractBookmarkText(xml: string, id: string | undefined): string {
 
 // ─── TOC derivation ───
 
+/** Bounded, non-executable TOC instruction projection. */
+export interface WordTocInstruction {
+  /** First heading level included (1-9). */
+  from: number
+  /** Last heading level included (from-9). */
+  to: number
+  /** `\n`: Word omits the page-number column from the cached result. */
+  pageNumbers: boolean
+  /** `\n a-b`: page numbers are omitted only for entries inside this level window. */
+  omitLevels?: { from: number; to: number }
+  /** Entry/page separator; Word's default is a tab (`\p "sep"` overrides). */
+  separator: string
+  /** `\t "Style,level,…"`: custom style→level mappings, collected in addition to the window. */
+  styleMappings?: Array<{ style: string; level: number }>
+  /** `\b Name`: entry collection is restricted to the bookmark's captured body span. */
+  scopeBookmark?: string
+  preserveTabs?: true
+  preserveLineBreaks?: true
+}
+
+/**
+ * Bounded TOC switch parser. Supported switches: `\o "a-b"` (heading-level
+ * window), `\h` (hyperlinked entries — the cached region is structured, so a
+ * bounded refresh still refuses it), `\z`/`\u` (Word display flags that do not
+ * change the cached text), `\n` (omit page numbers; optionally ranged,
+ * `\n a-b`, omitting only that level window's page columns), `\p "sep"`
+ * (bounded entry/page separator), `\t "Style,level,…"` (custom style→level
+ * mappings), `\b Name` (bookmark-scoped entry collection), `\w`/`\x`
+ * (preserve entry tabs/line breaks) and one text-neutral formatting modifier
+ * (`\* MERGEFORMAT`/`CHARFORMAT`). Every other
+ * switch — `\l`, `\d`, `\s`, `\f`, `\a`, `\c`, `\e`, numeric pictures — is
+ * unmodeled and refuses; the instruction is never interpreted beyond these
+ * structural projections.
+ */
+export function parseTocInstruction(instruction: string): WordTocInstruction {
+  if (typeof instruction !== 'string') throw new Error('Unmodeled Word TOC heading-selection instruction')
+  const head = /^\s*TOC\b([\s\S]*)$/i.exec(instruction)
+  if (!head) throw new Error('Unmodeled Word TOC heading-selection instruction')
+  let rest = head[1]
+  let from = 1, to = 9, pageNumbers = true, separator = '\t'
+  let omitLevels: { from: number; to: number } | undefined
+  let styleMappings: Array<{ style: string; level: number }> | undefined
+  let scopeBookmark: string | undefined
+  let preserveTabs: true | undefined, preserveLineBreaks: true | undefined
+  let sawLevels = false, sawSeparator = false, sawOmission = false, sawMappings = false, sawScope = false, sawFormat = false
+  while (rest.trim().length) {
+    rest = rest.replace(/^\s+/, '')
+    const switchMatch = /^\\([a-zA-Z*])/.exec(rest)
+    if (!switchMatch) throw new Error('Unmodeled Word TOC heading-selection instruction')
+    const token = switchMatch[1]
+    rest = rest.slice(switchMatch[0].length)
+    const argument = /^\s*"([^"]*)"/.exec(rest)
+    if (token === 'o') {
+      if (sawLevels || !argument || !/^[1-9]-[1-9]$/.test(argument[1])) {
+        throw new Error('Unmodeled Word TOC heading-selection instruction')
+      }
+      from = Number(argument[1][0]); to = Number(argument[1][2]); sawLevels = true
+      if (from > to) throw new Error('Word TOC instruction carries an invalid level window')
+      rest = rest.slice(argument[0].length)
+    } else if (token === 'p') {
+      // Word's separator is a bounded literal; controls, quotes and an empty
+      // separator are refused rather than projected as an invented glyph.
+      if (sawSeparator || !argument || !argument[1].length || argument[1].length > 8 ||
+        /[\u0000-\u001F\u007F"]/.test(argument[1])) {
+        throw new Error('Unmodeled Word TOC entry separator switch')
+      }
+      separator = argument[1]; sawSeparator = true
+      rest = rest.slice(argument[0].length)
+    } else if (token === 'n') {
+      if (sawOmission) throw new Error('Unmodeled Word TOC heading-selection instruction')
+      sawOmission = true
+      if (argument) {
+        // Quoted range form `\n "a-b"`.
+        if (!/^[1-9]-[1-9]$/.test(argument[1])) throw new Error('Unmodeled Word TOC page omission window')
+        omitLevels = { from: Number(argument[1][0]), to: Number(argument[1][2]) }
+        rest = rest.slice(argument[0].length)
+      } else {
+        // Word writes the range unquoted: `\n a-b`. No argument omits the
+        // page column entirely.
+        const range = /^\s*([1-9])-([1-9])(?![0-9-])/.exec(rest)
+        if (range) {
+          omitLevels = { from: Number(range[1]), to: Number(range[2]) }
+          rest = rest.slice(range[0].length)
+        } else {
+          pageNumbers = false
+        }
+      }
+      if (omitLevels && (omitLevels.from > omitLevels.to || (pageNumbers === false))) {
+        throw new Error('Word TOC instruction carries an invalid page omission window')
+      }
+    } else if (token === 't') {
+      if (sawMappings || !argument || !argument[1].length) {
+        throw new Error('Unmodeled Word TOC style mapping switch')
+      }
+      const pieces = argument[1].split(',')
+      if (pieces.length % 2 || pieces.length / 2 > 32) throw new Error('Unmodeled Word TOC style mapping switch')
+      styleMappings = []
+      for (let index = 0; index < pieces.length; index += 2) {
+        const level = pieces[index + 1]
+        if (!isWordStoryTocStyleName(pieces[index]) || !/^[1-9]$/.test(level)) {
+          throw new Error('Unmodeled Word TOC style mapping switch')
+        }
+        styleMappings.push({ style: pieces[index], level: Number(level) })
+      }
+      if (!isWordStoryTocStyleMappings(styleMappings)) throw new Error('Unmodeled Word TOC style mapping switch')
+      sawMappings = true
+      rest = rest.slice(argument[0].length)
+    } else if (token === 'b') {
+      if (sawScope) throw new Error('Unmodeled Word TOC scope switch')
+      sawScope = true
+      const quoted = argument && /^[A-Za-z_][A-Za-z0-9_]{0,39}$/.test(argument[1]) ? argument : null
+      const bare = quoted ? null : /^\s*([A-Za-z_][A-Za-z0-9_]{0,39})(?![A-Za-z0-9_])/.exec(rest)
+      if (!quoted && !bare) throw new Error('Unmodeled Word TOC scope switch')
+      scopeBookmark = quoted ? quoted[1] : bare![1]
+      rest = rest.slice((quoted ?? bare!)![0].length)
+    } else if (token === '*') {
+      const format = /^\s*(MERGEFORMAT|CHARFORMAT)(?=\s|$)/.exec(rest)
+      if (sawFormat || !format) throw new Error('Unsupported Word TOC formatting switch')
+      sawFormat = true
+      rest = rest.slice(format[0].length)
+    } else if (token === 'w' || token === 'x') {
+      if (argument || (token === 'w' ? preserveTabs : preserveLineBreaks)) {
+        throw new Error('Unmodeled Word TOC whitespace switch')
+      }
+      if (token === 'w') preserveTabs = true
+      else preserveLineBreaks = true
+    } else if (['h', 'z', 'u'].includes(token)) {
+      if (argument) throw new Error('Unmodeled Word TOC heading-selection instruction')
+    } else {
+      throw new Error(`Unsupported Word TOC switch: \\${token}`)
+    }
+  }
+  const result: WordTocInstruction = { from, to, pageNumbers, separator }
+  if (omitLevels) result.omitLevels = omitLevels
+  if (styleMappings) result.styleMappings = styleMappings
+  if (scopeBookmark) result.scopeBookmark = scopeBookmark
+  if (preserveTabs) result.preserveTabs = preserveTabs
+  if (preserveLineBreaks) result.preserveLineBreaks = preserveLineBreaks
+  return result
+}
+
+/** Heading-selection of a parsed TOC instruction for `sourceTocEntries`. */
+export const tocHeadingSelection = (toc: WordTocInstruction): WordTocHeadingSelection => ({
+  from: toc.from, to: toc.to,
+  ...(toc.styleMappings ? { styleMappings: toc.styleMappings } : {}),
+  ...(toc.scopeBookmark ? { scopeBookmark: toc.scopeBookmark } : {}),
+  ...(toc.preserveTabs ? { preserveTabs: toc.preserveTabs } : {}),
+  ...(toc.preserveLineBreaks ? { preserveLineBreaks: toc.preserveLineBreaks } : {})
+})
+
 export function parseTocLevels(instruction: string): { from: number; to: number } {
-  const match = LEVELS_INSTRUCTION_RE.exec(instruction)
-  if (!match) return { from: 1, to: 9 }
-  const from = Number(match[1])
-  const to = Number(match[2])
-  if (from < 1 || to > 9 || from > to) throw new Error('Word TOC instruction carries an invalid level window')
-  return { from, to }
+  const toc = parseTocInstruction(instruction)
+  return { from: toc.from, to: toc.to }
+}
+
+/** Word `\*` number-format switches this editor can re-derive exactly. */
+const FIELD_FORMAT_SWITCHES: Readonly<Record<string, WordPageNumberFormat>> = WORD_STORY_FIELD_NUMBER_FORMAT_MAP
+/** `\*` switches that never change the display text; they are not formats. */
+const FIELD_FORMAT_NO_OPS = ['MERGEFORMAT', 'CHARFORMAT']
+
+/** Parse the complete bounded tail, never just fish recognized switches out
+ * of an otherwise unmodeled instruction. Formatting modifiers do not change
+ * text, but duplicate or conflicting modifiers still refuse. */
+function displaySwitches(tail: string, allowHyperlink = false): string[] {
+  const switches: string[] = []
+  let hyperlink = false
+  while (tail.trim()) {
+    const link = /^\s*\\h(?=\s|$)/.exec(tail)
+    if (link && allowHyperlink && !hyperlink) {
+      hyperlink = true
+      tail = tail.slice(link[0].length)
+      continue
+    }
+    const match = /^\s*\\\*\s*([A-Za-z]+)(?=\s|$)/.exec(tail)
+    if (!match) throw new Error('Unsupported Word field instruction switch or argument')
+    if (switches.includes(match[1]) ||
+      (FIELD_FORMAT_NO_OPS.includes(match[1]) && switches.some(token => FIELD_FORMAT_NO_OPS.includes(token)))) {
+      throw new Error('Ambiguous Word field formatting switch')
+    }
+    switches.push(match[1])
+    tail = tail.slice(match[0].length)
+  }
+  return switches
+}
+
+function parseReferenceInstruction(instruction: string): { target: string; switches: string[] } {
+  if (typeof instruction !== 'string') throw new Error('Invalid Word field instruction')
+  const bookmark = '[A-Za-z_][A-Za-z0-9_]{0,39}'
+  const match = new RegExp(`^\\s*REF\\s+(?:"(${bookmark})"|(${bookmark}))(?=\\s|$)([\\s\\S]*)$`, 'i').exec(instruction)
+  if (!match) throw new Error('Word story field REF instruction carries no bounded bookmark target')
+  return { target: match[1] ?? match[2], switches: displaySwitches(match[3], true) }
+}
+
+/**
+ * Bounded `\*` number-format switch of a field instruction (`PAGE \* ROMAN`).
+ * Returns `null` for a field without a display-format switch (including the
+ * common `\* MERGEFORMAT`/`\* CHARFORMAT`, optionally accompanying one
+ * display format). Locale-dependent Ordinal/CardText/DollarText and unknown
+ * formats refuse: the display value is never invented.
+ */
+export function parseFieldNumberFormat(instruction: string): WordPageNumberFormat | null {
+  if (typeof instruction !== 'string') throw new Error('Invalid Word field instruction')
+  const head = /^\s*(?:PAGE|NUMPAGES)\b([\s\S]*)$/i.exec(instruction)
+  if (!head) throw new Error('Unsupported Word page-field instruction')
+  const values = displaySwitches(head[1]).filter(token => !FIELD_FORMAT_NO_OPS.includes(token))
+  if (values.length > 1) throw new Error('Ambiguous Word field number-format switch')
+  if (!values.length) return null
+  const value = values[0]
+  const format = FIELD_FORMAT_SWITCHES[value]
+  if (!format) throw new Error(`Unsupported Word field number-format switch: ${value}`)
+  return format
 }
 
 /**
@@ -640,61 +957,86 @@ export function parseTocLevels(instruction: string): { from: number; to: number 
  * carries field or drawing content is unmodeled and refuses.
  */
 export function deriveTocLabels(parts: readonly OoxmlZipPart[], levels: { from: number; to: number }): string[] {
-  const document = parts.find(part => part.name === 'word/document.xml')
-  if (!document) throw new Error('Word package part missing: word/document.xml')
-  const xml = document.data.toString('utf8')
-  const parsed = parseXml(xml)
-  const body = find(parsed.children.find(node => node.type === 'tag')!, 'w:body')[0]
-  if (!body) throw new Error('Word document body is missing')
-  const labels: string[] = []
-  for (const paragraph of find(body, 'w:p')) {
-    const properties = children(paragraph).find(node => name(node) === 'w:pPr')
-    const level = paragraphLevel(properties)
-    if (level === null || level < levels.from || level > levels.to) continue
-    if (find(paragraph, 'w:instrText').length || find(paragraph, 'w:fldSimple').length ||
-        find(paragraph, 'w:fldChar').length || find(paragraph, 'w:drawing').length) {
-      throw new Error('Word TOC heading carries unmodeled content')
-    }
-    const label = find(paragraph, 'w:t').map(text).join('')
-    if (label) labels.push(label)
-    if (labels.length > MAX_TOC_HEADINGS) throw new Error('Word TOC heading budget exceeded')
-  }
-  return labels
+  return sourceTocHeadings(parts, levels).map(heading => heading.label)
 }
 
-function paragraphLevel(properties: XmlNode | undefined): number | null {
-  if (!properties) return null
-  const style = children(properties).find(node => name(node) === 'w:pStyle')
-  const styleId = style ? attribute(style, 'val') : undefined
-  if (styleId) {
-    const match = /^(?:Heading|heading)\s?([1-9])$/.exec(styleId)
-    if (match) return Number(match[1])
-  }
-  const outline = children(properties).find(node => name(node) === 'w:outlineLvl')
-  const value = outline ? attribute(outline, 'val') : undefined
-  if (value !== undefined && /^[0-8]$/.test(value)) return Number(value) + 1
-  return null
+/** One TOC cache entry: the captured heading label and its effective level. */
+export interface WordTocEntry {
+  label: string
+  level: number
+}
+
+/**
+ * Entries of a structured TOC (`\o` window plus `\t` style mappings,
+ * optionally `\b` bookmark-scoped), in document order, with each entry's
+ * effective level so a ranged `\n a-b` omission is verifiable per entry.
+ */
+export function deriveTocEntries(parts: readonly OoxmlZipPart[], selection: WordTocHeadingSelection): WordTocEntry[] {
+  return sourceTocEntries(parts, selection).map(heading => ({ label: heading.label, level: heading.level }))
+}
+
+/** Structural projection options of a TOC cache (from `parseTocInstruction`). */
+export interface WordTocProjectionOptions {
+  /** Entry/page separator; Word's default is a tab. */
+  separator?: string
+  /** false when the instruction's `\n` switch omits page numbers entirely. */
+  pageNumbers?: boolean
+  /** Level window whose entries omit the page column (`\n a-b`). */
+  omitLevels?: { from: number; to: number } | null
 }
 
 /**
  * Verify that `cached` projects exactly the heading labels in order: each
- * label must appear, optionally followed by a tab and digits (the page-number
- * column, which is NOT verified here and is reported as such). Anything left
- * over — extra text, a reordered or missing label — refuses.
+ * label must appear, optionally followed by the entry/page separator and
+ * digits (the page-number column, which is NOT verified here and is reported
+ * as such). Anything left over — extra text, a reordered or missing label —
+ * refuses. With `pageNumbers: false` (`\n`) a page column is itself unmodeled
+ * and refuses.
  */
-export function verifyTocProjection(cached: string, labels: readonly string[]):
-  { pageNumbersUnverified: boolean } {
+export function verifyTocProjection(cached: string, labels: readonly string[],
+  options?: WordTocProjectionOptions): { pageNumbersUnverified: boolean } {
+  return verifyTocStructuredProjection(cached, labels.map(label => ({ label, level: null })), options)
+}
+
+/** True when the entry's cache line carries a page column under `options`. */
+const tocEntryNeedsPageColumn = (entry: WordTocStructuredEntry, options?: WordTocProjectionOptions): boolean => {
+  if (options?.pageNumbers === false) return false
+  const omit = options?.omitLevels
+  return !(omit && entry.level !== null && entry.level >= omit.from && entry.level <= omit.to)
+}
+
+/** A TOC entry whose level is known (structured derivation) or unknown (null: legacy label-only callers). */
+export interface WordTocStructuredEntry { label: string; level: number | null }
+
+/**
+ * Structured form of `verifyTocProjection`: each entry carries its effective
+ * level, so a ranged `\n a-b` omission is verified per entry — an omitted
+ * entry must NOT carry a separator+page column and every other entry's
+ * optional column is reported as unverified digits. Entries may be separated
+ * by a single newline (a multi-line `w:br`-mirrored cache), which is consumed
+ * between entries; anything else left over refuses.
+ */
+export function verifyTocStructuredProjection(cached: string, entries: readonly WordTocStructuredEntry[],
+  options?: WordTocProjectionOptions): { pageNumbersUnverified: boolean } {
   if (cached.length > MAX_DERIVED_CACHE) throw new Error('Word TOC cache exceeds the derivation budget')
+  const separator = options?.separator ?? '\t'
   let cursor = 0
   let pageNumbersUnverified = false
-  for (const label of labels) {
-    if (!label) continue
-    if (!cached.startsWith(label, cursor)) {
+  let ordinal = 0
+  for (const entry of entries) {
+    if (!entry.label) continue
+    ordinal++
+    // A multi-line cache separates entries with one modeled newline (`w:br`).
+    if (ordinal > 1 && cached[cursor] === '\n') cursor++
+    if (!cached.startsWith(entry.label, cursor)) {
       throw new Error('Word TOC cache does not match the captured heading labels')
     }
-    cursor += label.length
-    if (cached[cursor] === '\t') {
-      let index = cursor + 1
+    cursor += entry.label.length
+    if (cached.startsWith(separator, cursor)) {
+      if (!tocEntryNeedsPageColumn(entry, options)) {
+        throw new Error('Word TOC cache carries page numbers but the instruction omits them')
+      }
+      let index = cursor + separator.length
       let digits = 0
       while (index < cached.length && cached[index] >= '0' && cached[index] <= '9') { index++; digits++ }
       if (digits) { pageNumbersUnverified = true; cursor = index }
@@ -709,48 +1051,87 @@ export function verifyTocProjection(cached: string, labels: readonly string[]):
 /**
  * Independent verification of a TOC cache's page-number column against the
  * measured layout payload: `pages` must resolve every heading ordinal
- * 1..labels.length exactly once, and each label's tab-separated page column
- * must equal the measured page (decimal projection). A payload that covers a
- * different heading set, a missing column, or any mismatch refuses — the
+ * 1..labels.length exactly once, and each label's separator-delimited page
+ * column must equal the measured page (formatted projection). A payload that
+ * covers a different heading set, a missing column, or any mismatch refuses —
+ * the proof never degrades silently back to "unverified" once a measurement
+ * was supplied. A page-number-less TOC (`\n`) has no column to verify, so the
+ * structural projection alone decides and the payload is not required.
+ */
+export function verifyTocPageNumbers(
+  cached: string, labels: readonly string[], pages: readonly { heading: number; page: number; displayNumber?: string; level?: number }[],
+  options?: WordTocProjectionOptions
+): void {
+  verifyTocStructuredPageNumbers(cached, labels.map(label => ({ label, level: null })), pages, options)
+}
+
+/**
+ * Structured form of `verifyTocPageNumbers`. The measured payload must cover
+ * exactly the captured entries (heading ordinals 1..n, once each); when a
+ * payload entry carries a `level` it must equal the derived entry level, so a
+ * payload measured against a different selection refuses. Only entries whose
+ * level is outside a ranged `\n a-b` omission must carry a separator+page
+ * column matching the measured display label; omitted entries must not carry
+ * one. Entries may be separated by one newline (a multi-line cache). The
  * proof never degrades silently back to "unverified" once a measurement was
  * supplied.
  */
-export function verifyTocPageNumbers(
-  cached: string, labels: readonly string[], pages: readonly { heading: number; page: number }[]
+export function verifyTocStructuredPageNumbers(
+  cached: string, entries: readonly WordTocStructuredEntry[],
+  pages: readonly { heading: number; page: number; displayNumber?: string; level?: number }[],
+  options?: WordTocProjectionOptions
 ): void {
+  const separator = options?.separator ?? '\t'
+  if (options?.pageNumbers === false) {
+    verifyTocStructuredProjection(cached, entries, options)
+    return
+  }
   if (!Array.isArray(pages) || pages.length > WORD_MEASURED_LAYOUT_MAX_TOC_PAGES) {
     throw new Error('Invalid Word measured TOC pages')
   }
-  const measured = new Map<number, number>()
+  const labeled = entries.filter(entry => entry.label)
+  const measured = new Map<number, string>()
   for (const entry of pages) {
-    if (!entry || !Number.isInteger(entry.heading) || entry.heading < 1 || entry.heading > labels.length ||
+    if (!entry || !Number.isInteger(entry.heading) || entry.heading < 1 || entry.heading > labeled.length ||
         !Number.isInteger(entry.page) || entry.page < 0 || entry.page > 1_000_000 || measured.has(entry.heading)) {
       throw new Error('Invalid Word measured TOC pages')
     }
-    measured.set(entry.heading, entry.page)
+    const derivedLevel = labeled[entry.heading - 1].level
+    if (entry.level !== undefined && derivedLevel !== null && entry.level !== derivedLevel) {
+      throw new Error('Word measured TOC page level does not match the captured heading selection')
+    }
+    const display = entry.displayNumber ?? String(entry.page)
+    if (!display.length || display.length > 72 || /[\u0000-\u001F\u007F]/.test(display)) throw new Error('Invalid Word measured TOC display label')
+    measured.set(entry.heading, display)
   }
-  if (measured.size !== labels.filter(label => label).length) {
+  if (measured.size !== labeled.length) {
     throw new Error('Word measured TOC pages do not cover the captured headings')
   }
   let cursor = 0
   let ordinal = 0
-  for (const label of labels) {
-    if (!label) continue
+  for (const entry of entries) {
+    if (!entry.label) continue
     ordinal++
-    if (!cached.startsWith(label, cursor)) {
+    // A multi-line cache separates entries with one modeled newline (`w:br`).
+    if (ordinal > 1 && cached[cursor] === '\n') cursor++
+    if (!cached.startsWith(entry.label, cursor)) {
       throw new Error('Word TOC cache does not match the captured heading labels')
     }
-    cursor += label.length
-    if (cached[cursor] !== '\t') {
+    cursor += entry.label.length
+    if (!tocEntryNeedsPageColumn(entry, options)) {
+      if (cached.startsWith(separator, cursor)) {
+        throw new Error('Word TOC cache carries page numbers but the instruction omits them')
+      }
+      continue
+    }
+    if (!cached.startsWith(separator, cursor)) {
       throw new Error('Word TOC cache page column does not match the measured layout')
     }
-    let index = cursor + 1
-    while (index < cached.length && cached[index] >= '0' && cached[index] <= '9') index++
-    const digits = cached.slice(cursor + 1, index)
-    if (!digits.length || Number(digits) !== measured.get(ordinal)) {
+    const display = measured.get(ordinal)!
+    if (!cached.startsWith(display, cursor + separator.length)) {
       throw new Error('Word TOC cache page number does not match the measured layout')
     }
-    cursor = index
+    cursor += separator.length + display.length
   }
   if (cursor !== cached.length) {
     throw new Error('Word TOC cache does not match the captured heading labels')
@@ -839,7 +1220,7 @@ function buildAttrs(
       [key, key === 'blockId' && typeof entry === 'string' ? idMap.get(entry) ?? entry : rebind(entry)]))
   }
   const candidateAttrs = rebind(candidateModel.attrs ?? {}) as Record<string, unknown>
-  for (const key of ['wordPageLayout', 'wordSections', 'wordStyles', 'wordNotes'] as const) {
+  for (const key of ['wordPageLayout', 'wordSections', 'wordStyles', 'wordBodyTabDefaults', 'wordBodyTabDecimalProfile', 'wordNotes'] as const) {
     if (stableStringify(baselineAttrs[key] ?? null) !== stableStringify(candidateAttrs[key] ?? null)) {
       throw new Error(`Word story field preparation changed root metadata: ${key}`)
     }
@@ -887,7 +1268,7 @@ function mergeStoryBindings(baseline: WordStories | undefined, candidate: WordSt
       return { ...fresh }
     }
     if (fresh.model === null) return { ...fresh }
-    if (stableStringify(stripNodeIds(story.model)) !== stableStringify(stripNodeIds(fresh.model))) {
+    if (stableStringify(stripNodeIds(canonicalModelJSON(story.model))) !== stableStringify(stripNodeIds(canonicalModelJSON(fresh.model)))) {
       throw new Error('Word story model changed during story field preparation')
     }
     const beforeParagraphs = (story.model.content ?? []) as Array<Record<string, unknown>>

@@ -1,6 +1,6 @@
 import {
   AlignmentType, Document, ExternalHyperlink, FootnoteReferenceRun, HeadingLevel, HeightRule, ImageRun,
-  LevelFormat, LineRuleType, Packer, PageBreak, Paragraph, Table, TableCell, TableRow, TextRun, Header, Footer,
+  LevelFormat, LineRuleType, Packer, PageBreak, Paragraph, Tab, Table, TableCell, TableRow, TextRun, Header, Footer,
   TextWrappingType, TableLayoutType, VerticalAlignTable, VerticalMergeType, WidthType,
   HorizontalPositionRelativeFrom, VerticalPositionRelativeFrom,
   HorizontalPositionAlign, VerticalPositionAlign
@@ -15,6 +15,7 @@ import { normalizedLanguage } from './run-language'
 import { isWordHighlightToken } from '../../shared/ooxml-run-highlight'
 import { supportedNamedStyles } from '../../shared/canonical-schema'
 import { isWordParagraphFormat, isWordPageLayout, DEFAULT_WORD_PAGE_LAYOUT } from '../../shared/word-formatting'
+import { effectiveWordBodyTabFormat, isWordBodyTabDefinition } from '../../shared/word-body-tab-context'
 import { isWordTableLayout, isWordRowProperties, isWordCellProperties } from '../../shared/ooxml-complex-content'
 import type { WordStory } from '../../shared/word-stories'
 import { applyCanonicalSections } from './section-authoring'
@@ -44,6 +45,18 @@ const CELL_VERTICAL_ALIGNMENTS: Record<string, (typeof VerticalAlignTable)[keyof
 const HEIGHT_RULES: Record<string, (typeof HeightRule)[keyof typeof HeightRule]> = {
   auto: HeightRule.AUTO, atLeast: HeightRule.ATLEAST, exact: HeightRule.EXACT
 }
+/**
+ * docx has no styled page-break run: graft the PageBreak payload (its w:br
+ * component) onto a TextRun carrying the model's marks, so run properties and
+ * the page break share one w:r exactly as Word represents it. Marks that the
+ * option mapping rejects still fail before this point.
+ */
+const markedPageBreakRun = (options: IRunOptions): TextRun => {
+  const run = new TextRun(options)
+  const payload = (new PageBreak() as unknown as { root: unknown[] }).root
+  ;(run as unknown as { root: unknown[] }).root.push(payload[payload.length - 1])
+  return run
+}
 const hexColor = (value: string): string => {
   if (/^#[a-f0-9]{6}$/i.test(value)) return value.slice(1)
   if (/^#[a-f0-9]{3}$/i.test(value)) return value.slice(1).split('').map(char => char + char).join('')
@@ -59,6 +72,14 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
   const root = canonicalModelJSON(model) as unknown as ModelNode
   if (root.attrs?.wordStories?.stories.some((story: WordStory) => story.partName)) throw new Error('Captured Word stories require their original package')
   if (root.attrs?.wordStyles) throw new Error('Captured Word style metadata requires the original package')
+  // Captured default-interval proofs are source-bound derived metadata: a
+  // standalone authoring export never invents a settings interval, so a model
+  // carrying one must go back through its original package.
+  if (root.attrs?.wordBodyTabDefaults) throw new Error('Captured Word body tab defaults require the original package')
+  // The verified host decimal profile is derived metadata too: a standalone
+  // authoring export has no captured source proof for a decimal target, so a
+  // model carrying one must go back through its original package.
+  if (root.attrs?.wordBodyTabDecimalProfile) throw new Error('Captured Word body tab decimal profile requires the original package')
   if (root.attrs?.wordAnnotations || root.attrs?.wordFields || root.attrs?.wordNotes) {
     throw new Error('Word annotation, field and note catalogs require their original package and publication adapters')
   }
@@ -145,6 +166,9 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
             }
             if (block.type !== 'paragraph') throw new Error('Unsupported OOXML block inside a new note body')
             refuseSourceBound(block.attrs, ['wordImageRuns', 'wordAnchorStandalone'])
+            if ((block.content || []).some(child => child.type === 'wordTab')) {
+              throw new Error('OOXML tabs inside new note bodies require the original package')
+            }
             children.push(new Paragraph({ children: inline(block.content || []) }))
           }
           if (children.length && children[0] instanceof Table) {
@@ -152,16 +176,27 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
           }
           footnotes[number] = { children: children.length ? children : [new Paragraph('')] }
         } else {
+          if (note && (note.content || []).some(child => child.type === 'wordTab')) {
+            throw new Error('OOXML tabs inside new note bodies require the original package')
+          }
           footnotes[number] = { children: [new Paragraph({ children: note ? inline(note.content || []) : [new TextRun(String(node.attrs?.content || ''))] })] }
         }
       }
       return [new FootnoteReferenceRun(number)]
     }
     if (node.type === 'inlineImage' || node.type === 'anchoredImage') return [authoredImage(node)]
-    if (!['text', 'hardBreak'].includes(node.type)) throw new Error(`Unsupported OOXML inline node: ${node.type}`)
+    // Source-bound objects and immutable source slots (equations, charts,
+    // SmartArt, embedded OLE, captured pictures, fields, tracked changes and
+    // markers) can only be published back into their captured package:
+    // authoring them into a NEW document has no verified bytes, part or
+    // relationship to bind to.
+    if (node.type === 'wordObject') {
+      throw new Error('Source-bound Word objects require their original package')
+    }
+    if (!['text', 'hardBreak', 'inlinePageBreak', 'wordTab'].includes(node.type)) throw new Error(`Unsupported OOXML inline node: ${node.type}`)
     assertXmlText(node.text || '')
     const options: { -readonly [Key in keyof IRunOptions]: IRunOptions[Key] } = node.type === 'hardBreak'
-      ? { break: 1 } : { text: node.text || '' }
+      ? { break: 1 } : node.type === 'inlinePageBreak' ? {} : node.type === 'wordTab' ? { children: [new Tab()] } : { text: node.text || '' }
     let href: string | undefined
     for (const mark of node.marks || []) {
       const attrs = mark.attrs || {}
@@ -199,10 +234,10 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
         default: throw new Error(`Unsupported OOXML mark: ${mark.type}`)
       }
     }
-    const run = new TextRun(options)
+    const run = node.type === 'inlinePageBreak' ? markedPageBreakRun(options) : new TextRun(options)
     return href ? [new ExternalHyperlink({ link: href, children: [run] })] : [run]
   })
-  const blocks = (nodes: ModelNode[], list?: { reference: string; level: number }): Block[] =>
+  const blocks = (nodes: ModelNode[], list?: { reference: string; level: number }, inTable = false): Block[] =>
     nodes.flatMap((node): Block[] => {
       const attrs = node.attrs || {}
       if (node.type === 'assetManifest' || node.type === 'footnoteContent' || node.type === 'wordNoteBody') return []
@@ -257,7 +292,7 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
                 if (cellProperties != null && (!isWordCellProperties(cellProperties) || !nativeComplexContent)) {
                   throw new Error('OOXML table cell properties require the native complex-content adapter')
                 }
-                const children = blocks(cell.content || [])
+                const children = blocks(cell.content || [], undefined, true)
                 return new TableCell({
                   columnSpan: Number(cell.attrs?.colspan || 1),
                   ...(Number(cell.attrs?.rowspan || 1) > 1 ? { verticalMerge: VerticalMergeType.RESTART } : {}),
@@ -288,6 +323,49 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
       const children = node.type === 'codeBlock' ? (node.content || []).map(child => ({ ...child,
         marks: [...(child.marks || []), { type: 'code' }] })) : node.content || []
       const format = isWordParagraphFormat(attrs.wordParagraphFormat) ? attrs.wordParagraphFormat : undefined
+      // Modeled tab characters are authored only where a reopen proves the
+      // same effective explicit stops, each LEFT, RIGHT or CENTER in any
+      // mixture of kinds: an ordinary, unstyled paragraph
+      // with direct stops, leaders limited to none/dot/hyphen/underscore/middleDot,
+      // no bidi, no nonzero indents, no list or table context and no
+      // inline-page-break mix.
+      // Anything else would reopen as a preserved block, so it refuses here
+      // instead.
+      //
+      // This standalone authoring path stays explicit-stop-only: it never
+      // derives an interval from untrusted display metadata and never flattens
+      // virtual stops. This standalone path has no captured package/settings
+      // proof and retains its legacy explicit-stop-only guard. Captured
+      // packages model the default grid (including the absent-setting 720
+      // fallback) through the source compiler and bound `wordBodyTabDefaults`.
+      if (format?.tabs?.some(tab => tab.alignment === 'bar')) {
+        throw new Error('OOXML bar tab stops require their original package')
+      }
+      if (children.some(child => child.type === 'wordTab')) {
+        if (node.type !== 'paragraph' || list || inTable) {
+          throw new Error('OOXML word tabs are supported in ordinary body paragraphs only')
+        }
+        if (children.some(child => child.type === 'inlinePageBreak')) {
+          throw new Error('OOXML word tabs cannot mix with inline page breaks')
+        }
+        if (attrs.styleId != null) throw new Error('OOXML word tabs with named styles require a style adapter')
+        if (!format?.tabs?.length ||
+          format.tabs.some(tab => !isWordBodyTabDefinition(tab)) ||
+          // The shared definition validator admits `decimal` so the renderer can
+          // read captured decimal targets, but this standalone writer has no
+          // captured source proof (and no verified host profile) for one, so a
+          // decimal alignment stays outside this path instead of being written
+          // unproven.
+          format.tabs.some(tab => tab.alignment === 'decimal') ||
+          format.tabs.length > 64 || !effectiveWordBodyTabFormat(format, null)?.tabs?.length ||
+          new Set(format.tabs.map(tab => tab.position)).size !== format.tabs.length) {
+          throw new Error('OOXML word tabs require explicit unique left, right or center tab stops with at most dot, hyphen, underscore or middleDot leaders')
+        }
+        if (format.bidi === true || [format.left, format.right, format.firstLine, format.hanging]
+          .some(value => value !== undefined && value !== 0)) {
+          throw new Error('OOXML word tabs with bidi or nonzero indents are not supported')
+        }
+      }
       return [new Paragraph({ children: inline(children), numbering: list,
         style: attrs.styleId ? `lexicon-${attrs.styleId}` : undefined,
         alignment: attrs.textAlign ? alignments[attrs.textAlign] : undefined,

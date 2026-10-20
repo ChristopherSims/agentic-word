@@ -18,6 +18,15 @@ import { createHash } from 'crypto'
 import { posix } from 'path'
 import type { OoxmlZipPart } from '../ooxml-zip'
 import { attribute, children, escapeXml, name, namespace, parseXml, raw, text, WORD_NAMESPACES, type XmlNode } from './xml'
+import { importWordCommentBody, preserveWordCommentBodyAttributes, renderWordCommentBody, sameWordCommentBody } from './comment-body'
+import {
+  hasNestedWordRunRevisions, resolveWordNestedInsertionRevision,
+  wordNestedInsertionHistoryRevisions, wordNestedInsertionPlan
+} from './revision-history'
+import {
+  flattenWordCommentBody, isPlainLosslessWordCommentBody, isWordCommentBody,
+  type WordCommentBody
+} from '../../shared/ooxml-comment-body'
 import {
   isWordAnnotations, isWordAnnotationAuthor, isWordAnnotationDate, isWordCommentText, hasNoControls,
   isWordCommentParaId,
@@ -35,6 +44,7 @@ const hasUnsafeTargetChars = (value: string): boolean => {
 
 interface DocumentBlocks {
   blocks: XmlNode[]
+  sectionRoots: XmlNode[]
   /** Element name prefix bound to the Word namespace, e.g. `w` (or `''`). */
   prefix: string
   wordNamespace: string
@@ -52,7 +62,7 @@ function documentBlocks(documentXml: string): DocumentBlocks {
   const prefix = rootName.includes(':') ? rootName.split(':')[0] : ''
   const wordNamespace = namespace(documents[0], prefix)
   if (!wordNamespace || !WORD_NAMESPACES.has(wordNamespace)) throw new Error('Unsupported Word document namespace')
-  return { blocks, prefix, wordNamespace }
+  return { blocks, sectionRoots: children(bodies[0]).filter(node => name(node) === 'w:sectPr'), prefix, wordNamespace }
 }
 
 function checkBlockIds(blocks: XmlNode[], blockIds: string[]): void {
@@ -330,7 +340,8 @@ function commentPart(commentsXml: string): CommentPart {
 /** Namespace of `commentsExtended.xml` (`w15`). */
 const COMMENTS_EXTENDED_NS = new Set(['http://schemas.microsoft.com/office/word/2012/wordml'])
 /** Namespace of the paragraph-identity attributes (`w14:paraId`). */
-const PARA_ID_NS = new Set(['http://schemas.microsoft.com/office/word/2010/wordml'])
+const PARA_ID_NS_URI = 'http://schemas.microsoft.com/office/word/2010/wordml'
+const PARA_ID_NS = new Set([PARA_ID_NS_URI])
 
 /** Attribute lookup in an explicit extension namespace (prefix-agnostic). */
 function extensionAttribute(node: XmlNode, localName: string, namespaces: ReadonlySet<string>): string | undefined {
@@ -418,7 +429,32 @@ export function importWordCommentThreads(
     const thread = threads.get(paraId)
     if (thread) result.set(sourceId, thread)
   }
+  for (const [sourceId, thread] of Array.from(result)) {
+    let cursor: WordCommentThread | undefined = thread
+    const seen = new Set<string>()
+    while (cursor) {
+      if (seen.has(cursor.paraId) || seen.size > 1000 ||
+          (cursor.paraIdParent !== null && (!paraOwners.has(cursor.paraIdParent) || !threads.has(cursor.paraIdParent)))) {
+        result.delete(sourceId)
+        break
+      }
+      seen.add(cursor.paraId)
+      cursor = cursor.paraIdParent === null ? undefined : threads.get(cursor.paraIdParent)
+    }
+  }
   return result
+}
+
+/** Remove one proven leaf thread entry without normalizing the remaining XML. */
+export function removeWordCommentThreadEntry(xml: string, paraId: string): string {
+  const threads = parseCommentsExtended(xml)
+  if (!threads?.has(paraId) || Array.from(threads.values()).some(thread => thread.paraIdParent === paraId)) {
+    throw new Error('Comment thread deletion requires a proven leaf')
+  }
+  const root = parseXml(xml).children.find(node => node.type === 'tag')!
+  const matches = children(root).filter(node => extensionAttribute(node, 'paraId', COMMENTS_EXTENDED_NS) === paraId)
+  if (matches.length !== 1 || matches[0].startIndex == null || matches[0].endIndex == null) throw new Error('Ambiguous comment thread deletion')
+  return xml.slice(0, matches[0].startIndex!) + xml.slice(matches[0].endIndex! + 1)
 }
 
 /**
@@ -478,8 +514,92 @@ export function setWordCommentThreadDone(commentsExtendedXml: string, paraId: st
     commentsExtendedXml.slice(entry.endIndex! + 1)
 }
 
-/** Plain-editable comment body: paragraphs of runs holding only `w:rPr`/`w:t`. */
-function plainCommentBody(comment: XmlNode): { editable: boolean; text: string } {
+/**
+ * Byte-precise relocation of one reply's captured parent linkage
+ * (`w15:paraIdParent`) inside an existing `commentsExtended` part.
+ *
+ * Everything must line up exactly: the entry for `paraId` exists exactly once
+ * and is a reply (it carries `paraIdParent`), the new parent entry exists
+ * exactly once, and the new parent's own ancestor chain is completely
+ * captured, stays within the chain-depth budget and reaches a root without
+ * passing through the reply or any reply hanging from it (no cycle). A
+ * non-leaf reply moves its whole subtree: only the moved root's
+ * `paraIdParent` attribute is rewritten, its descendants keep pointing at it,
+ * so no unrelated entry is touched. Only the exact attribute span of that one
+ * entry's opening tag is rewritten; every other entry, reply, attribute and
+ * byte survives verbatim. A no-op relocation (the same parent) returns the
+ * input unchanged; anything unprovable refuses rather than guessing.
+ */
+export function reanchorWordCommentReply(
+  commentsExtendedXml: string, paraId: string, paraIdParent: string
+): string {
+  if (!isWordCommentParaId(paraId) || !isWordCommentParaId(paraIdParent)) {
+    throw new Error('Invalid Word comment thread identity')
+  }
+  if (paraId.toUpperCase() === paraIdParent.toUpperCase()) {
+    throw new Error('A Word comment reply cannot be its own parent')
+  }
+  const threads = parseCommentsExtended(commentsExtendedXml)
+  if (threads === null) throw new Error('Invalid Word commentsExtended part')
+  const current = threads.get(paraId)
+  if (!current) throw new Error('Word comment thread entry not found')
+  if (current.paraIdParent === null) throw new Error('Only a Word comment reply can be reanchored')
+  if (!threads.has(paraIdParent)) throw new Error('Word comment thread parent entry not found')
+  // The moved reply's subtree must be fully captured and acyclic, and the new
+  // parent must not hang inside the moved subtree.
+  const subtree = new Set<string>([paraId])
+  let frontier = [paraId]
+  while (frontier.length) {
+    const next = frontier.pop()!
+    for (const thread of Array.from(threads.values())) {
+      if (thread.paraIdParent !== next) continue
+      if (subtree.has(thread.paraId)) throw new Error('Word comment reply thread cycle in the source part')
+      subtree.add(thread.paraId)
+      frontier.push(thread.paraId)
+      if (subtree.size > 1000) throw new Error('Word comment thread chain budget exceeded')
+    }
+  }
+  if (subtree.has(paraIdParent)) throw new Error('Word comment reply reanchoring would create a thread cycle')
+  // The new parent chain must be fully captured, reach a root, and never pass
+  // through the reply itself.
+  const seen = new Set<string>(subtree)
+  let cursor: string | null = paraIdParent
+  while (cursor !== null) {
+    if (seen.has(cursor)) throw new Error('Word comment reply reanchoring would create a thread cycle')
+    const ancestor = threads.get(cursor)
+    if (!ancestor) throw new Error('Word comment reply parent chain is not captured')
+    seen.add(cursor)
+    if (seen.size > 1000) throw new Error('Word comment thread chain budget exceeded')
+    cursor = ancestor.paraIdParent
+  }
+  if (current.paraIdParent === paraIdParent) return commentsExtendedXml
+  const root = parseXml(commentsExtendedXml).children.find(node => node.type === 'tag')!
+  const matches = children(root).filter(node =>
+    extensionElement(node, 'commentEx', COMMENTS_EXTENDED_NS) &&
+    extensionAttribute(node, 'paraId', COMMENTS_EXTENDED_NS) === paraId)
+  if (matches.length !== 1) throw new Error('Ambiguous Word comment thread entry')
+  const entry = matches[0]
+  if (entry.startIndex == null || entry.endIndex == null) throw new Error('Word comment thread entry range unavailable')
+  const entryRaw = raw(commentsExtendedXml, entry)
+  const openEnd = entryRaw.indexOf('>')
+  if (openEnd === -1) throw new Error('Word comment thread entry range unavailable')
+  const parentKey = 'attribs' in entry
+    ? Object.keys(entry.attribs).find(key => {
+        const pieces = key.split(':')
+        return pieces.length === 2 && pieces[1] === 'paraIdParent' &&
+          COMMENTS_EXTENDED_NS.has(namespace(entry, pieces[0]) || '')
+      })
+    : undefined
+  if (parentKey === undefined) throw new Error('Word comment thread entry carries no parent attribute')
+  const pattern = new RegExp(`(\\s${parentKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}=")[^"]*"`)
+  const openTag = entryRaw.slice(0, openEnd)
+  if (!pattern.test(openTag)) throw new Error('Word comment thread attribute range unavailable')
+  const nextOpen = openTag.replace(pattern, `$1${paraIdParent}"`)
+  return commentsExtendedXml.slice(0, entry.startIndex!) + nextOpen + entryRaw.slice(openEnd) +
+    commentsExtendedXml.slice(entry.endIndex! + 1)
+}
+
+/** Plain-editable comment body: paragraphs of runs holding only `w:rPr`/`w:t`. */function plainCommentBody(comment: XmlNode): { editable: boolean; text: string } {
   const paragraphs = children(comment).filter(node => name(node) === 'w:p')
   if (!paragraphs.length) return { editable: false, text: '' }
   for (const node of children(comment)) {
@@ -572,6 +692,10 @@ export function importWordComments(
       const sourceId = attribute(node, 'id')!
       defined.add(sourceId)
       const body = plainCommentBody(node)
+      // The rich capture is strictly bounded: anything outside the modeled
+      // subset stays preserved read-only with its body fingerprint intact.
+      const rich = importWordCommentBody(node, commentsXml, part.root)
+      const text = rich ? flattenWordCommentBody(rich) : (body.editable ? body.text : '')
       const author = attribute(node, 'author') ?? null
       const date = attribute(node, 'date') ?? null
       const initials = attribute(node, 'initials') ?? null
@@ -580,14 +704,18 @@ export function importWordComments(
         throw new Error('Invalid Word comment initials metadata')
       }
       if (date !== null && !isWordAnnotationDate(date)) throw new Error('Invalid Word comment date metadata')
-      if (body.editable && !isWordCommentText(body.text)) throw new Error('Invalid Word comment body text')
+      if (body.editable && !isWordCommentText(text)) throw new Error('Invalid Word comment body text')
+      if (rich !== null && !isWordCommentText(text)) throw new Error('Invalid Word comment body text')
       const thread = threads.get(sourceId) ?? null
       comments.push({
         id: `comment-${sourceId}`,
         sourceId,
         author, initials, date,
         status: thread?.done ? 'resolved' : 'open',
-        text: body.editable ? body.text : '',
+        text,
+        // Canonical rich body: present exactly when the definition body is
+        // fully captured, so formatting-only edits change the model hash.
+        body: rich,
         editableBody: body.editable,
         bodyChecksum: body.editable ? null : `sha256:${digest(raw(commentsXml, node))}`,
         anchors: anchors.get(sourceId) || [],
@@ -607,24 +735,473 @@ const UNSUPPORTED_REVISION_TAGS = new Set([
   'w:rPrChange', 'w:pPrChange', 'w:tblPrChange', 'w:tcPrChange', 'w:trPrChange', 'w:sectPrChange',
   'w:numberingChange', 'w:cellIns', 'w:cellDel', 'w:cellMerge', 'w:customXmlInsRangeStart', 'w:customXmlDelRangeStart'
 ])
+const REVISION_CONSTRUCTS: Record<string, { kind: WordRevision['kind']; parent?: string }> = {
+  'w:rPrChange': { kind: 'run-format', parent: 'w:rPr' },
+  'w:pPrChange': { kind: 'paragraph-format', parent: 'w:pPr' },
+  'w:tblPrChange': { kind: 'table-format', parent: 'w:tblPr' },
+  'w:trPrChange': { kind: 'row-format', parent: 'w:trPr' },
+  'w:tcPrChange': { kind: 'cell-format', parent: 'w:tcPr' },
+  'w:sectPrChange': { kind: 'section-format', parent: 'w:sectPr' },
+  'w:numberingChange': { kind: 'numbering' },
+  'w:moveFrom': { kind: 'move-from' },
+  'w:moveTo': { kind: 'move-to' },
+  'w:cellIns': { kind: 'cell-insert' },
+  'w:cellDel': { kind: 'cell-delete' },
+  'w:cellMerge': { kind: 'cell-merge' }
+}
+/** Property snapshots whose previous state is captured verbatim and restorable. */
+const SNAPSHOT_PROPERTY_KINDS = [
+  'run-format', 'paragraph-format', 'table-format', 'row-format', 'cell-format', 'section-format'
+]
+const isRevisionRecord = (node: XmlNode): boolean =>
+  REVISION_CONSTRUCTS[name(node)] !== undefined || name(node) === 'w:ins' || name(node) === 'w:del'
+/** An empty tracked-change marker: no content beyond whitespace. */
+const isEmptyMarker = (node: XmlNode): boolean =>
+  children(node).every(child => child.type === 'text' && !child.data.trim())
+function propertyRevisionSnapshot(node: XmlNode, parent: string): XmlNode | null {
+  if (!node.parent || name(node.parent as XmlNode) !== parent) return null
+  for (let ancestor = node.parent as XmlNode | null; ancestor; ancestor = ancestor.parent as XmlNode | null) {
+    if (REVISION_CONSTRUCTS[name(ancestor)] || ['w:ins', 'w:del'].includes(name(ancestor))) return null
+  }
+  if (children(node.parent as XmlNode).filter(child => REVISION_CONSTRUCTS[name(child)]).length !== 1) return null
+  if (descendants(node.parent as XmlNode).some(child => child !== node &&
+      (REVISION_CONSTRUCTS[name(child)] || ['w:ins', 'w:del'].includes(name(child))))) return null
+  if (parent === 'w:pPr' && children(node.parent as XmlNode).some(child => ['w:sectPr', 'w:rPr'].includes(name(child)))) return null
+  const content = children(node).filter(child => !(child.type === 'text' && !child.data.trim()))
+  if (content.length !== 1 || name(content[0]) !== parent) return null
+  if (parent === 'w:pPr' && children(content[0]).some(child => ['w:sectPr', 'w:rPr'].includes(name(child)))) return null
+  if (descendants(content[0]).some(child => UNSUPPORTED_REVISION_TAGS.has(name(child)) || ['w:ins', 'w:del'].includes(name(child)))) return null
+  return content[0]
+}
+// ─── Structural insertion/deletion revisions (rows, cells, paragraph marks) ───
+
+export type WordStructuralRevisionKind =
+  'row-insert' | 'row-delete' | 'cell-insert' | 'cell-delete' |
+  'paragraph-mark-insert' | 'paragraph-mark-delete'
+
+/**
+ * A proven structural insertion/deletion record: the exact tracked-change
+ * marker, the exact source-owned object it describes (`w:tr`, `w:tc` or the
+ * paragraph whose mark it changes) and the direction the marker records.
+ * Resolution keeps the object (dropping only the marker) for one action and
+ * drops the object for the other; anything unproven never becomes one of
+ * these.
+ */
+interface StructuralRevision {
+  kind: WordStructuralRevisionKind
+  node: XmlNode
+  owner: XmlNode
+}
+
+/**
+ * Prove the exact source-owned object a structural insertion/deletion marker
+ * describes. Everything must line up exactly:
+ * - the marker is an empty `w:ins`/`w:del` sitting directly in the owner's
+ *   property container (`w:trPr` of a `w:tr` in a `w:tbl`, `w:rPr` of the
+ *   `w:pPr` of a `w:p` in the body or a table cell) or an empty
+ *   `w:cellIns`/`w:cellDel` in the `w:tcPr` of a `w:tc` in a `w:tr`;
+ * - the property container holds exactly this one revision record and the
+ *   owner subtree holds no other revision record.
+ * Competing, nested or oddly placed markers stay unproven (read-only) rather
+ * than being attributed to a guessed object.
+ *
+ * With `forKeepOnly` the owner-subtree cleanliness check is skipped: dropping
+ * only the marker (accepting an insertion, rejecting a deletion) never removes
+ * content owned by other pending revisions, so that direction stays provable
+ * even when the owner carries them. Removal of the owner object always
+ * requires the full proof.
+ */
+function structuralRevision(node: XmlNode, forKeepOnly = false): StructuralRevision | null {
+  const tag = name(node)
+  if (!['w:ins', 'w:del', 'w:cellIns', 'w:cellDel'].includes(tag) || !isEmptyMarker(node)) return null
+  const parent = (node as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!parent) return null
+  const parentTag = name(parent)
+  const grand = (parent as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!grand) return null
+  const greatGrand = (grand as { parent?: XmlNode }).parent as XmlNode | undefined
+  let owner: XmlNode
+  let kind: WordStructuralRevisionKind
+  if (tag === 'w:cellIns' || tag === 'w:cellDel') {
+    if (parentTag !== 'w:tcPr' || name(grand) !== 'w:tc' || !greatGrand || name(greatGrand) !== 'w:tr' ||
+        name((greatGrand as { parent?: XmlNode }).parent as XmlNode) !== 'w:tbl') return null
+    owner = grand
+    kind = tag === 'w:cellIns' ? 'cell-insert' : 'cell-delete'
+  } else if (parentTag === 'w:trPr') {
+    if (name(grand) !== 'w:tr' || !greatGrand || name(greatGrand) !== 'w:tbl') return null
+    owner = grand
+    kind = tag === 'w:ins' ? 'row-insert' : 'row-delete'
+  } else if (parentTag === 'w:rPr' && name(grand) === 'w:pPr') {
+    if (name((grand as { parent?: XmlNode }).parent as XmlNode) !== 'w:p') return null
+    const paragraph = (grand as { parent?: XmlNode }).parent as XmlNode
+    const container = (paragraph as { parent?: XmlNode }).parent as XmlNode | undefined
+    if (!container || !['w:body', 'w:tc'].includes(name(container))) return null
+    owner = paragraph
+    kind = tag === 'w:ins' ? 'paragraph-mark-insert' : 'paragraph-mark-delete'
+  } else {
+    return null
+  }
+  if (!forKeepOnly) {
+    const records = descendants(parent).filter(isRevisionRecord)
+    if (records.length !== 1 || records[0] !== node) return null
+    if (descendants(owner).some(child => child !== node && isRevisionRecord(child))) return null
+  }
+  return { kind, node, owner }
+}
+
+/** The action that keeps a structural object and drops only its marker. */
+const structuralKeepAction = (kind: WordStructuralRevisionKind): 'accept' | 'reject' =>
+  kind.endsWith('insert') ? 'accept' : 'reject'
+
+/** Stable structural serialization of a node subtree (identity-free), skipping `skip`. */
+function nodeKey(node: XmlNode, skip?: XmlNode): string {
+  if (node === skip) return ''
+  if (node.type !== 'tag') {
+    return JSON.stringify(node.type === 'text' ? { text: (node as { data?: string }).data ?? '' } : { type: node.type })
+  }
+  const attribs = 'attribs' in node
+    ? Object.entries(node.attribs).sort(([a], [b]) => (a < b ? -1 : 1))
+    : []
+  return JSON.stringify({
+    name: (node as { name?: string }).name ?? '',
+    attribs,
+    children: children(node).map(child => nodeKey(child, skip))
+  })
+}
+
+/**
+ * Prove the merge target of a tracked paragraph-mark resolution: the
+ * following sibling paragraph whose inline content joins the owner's content
+ * when the mark change is accepted (deletion) or rejected (insertion).
+ *
+ * Everything must line up exactly, mirroring what Word itself writes when a
+ * paragraph is split or joined:
+ * - the following element sibling of the owner paragraph is itself a `w:p`
+ *   in the same `w:body`/`w:tc` container (a table, section break or document
+ *   end instead of a paragraph makes the merge ambiguous);
+ * - neither paragraph carries any other revision record or unsupported
+ *   tracked-change construct (a competing structural change refuses);
+ * - neither paragraph ends a section (`w:sectPr` in its properties);
+ * - the surviving paragraph properties are provably identical: both
+ *   paragraphs carry no `w:pPr`, or the owner's `w:pPr` with the marker
+ *   element removed is structurally identical to the following paragraph's
+ *   `w:pPr` — so the merge preserves every run, bookmark, comment marker and
+ *   the surviving paragraph properties without inventing anything.
+ */
+function paragraphMarkMerge(record: StructuralRevision): { following: XmlNode } | null {
+  const owner = record.owner
+  const container = (owner as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!container || !['w:body', 'w:tc'].includes(name(container))) return null
+  const tags = children(container).filter(child => child.type === 'tag')
+  const index = tags.indexOf(owner)
+  if (index === -1 || index + 1 >= tags.length) return null
+  const following = tags[index + 1]
+  if (name(following) !== 'w:p') return null
+  const unclean = (scope: XmlNode, except?: XmlNode): boolean =>
+    descendants(scope).some(child => child !== except &&
+      (isRevisionRecord(child) || UNSUPPORTED_REVISION_TAGS.has(name(child))))
+  if (unclean(owner, record.node) || unclean(following)) return null
+  const pPrOf = (paragraph: XmlNode): XmlNode | undefined =>
+    children(paragraph).find(child => child.type === 'tag' && name(child) === 'w:pPr')
+  const ownerPPr = pPrOf(owner)
+  const nextPPr = pPrOf(following)
+  for (const pPr of [ownerPPr, nextPPr]) {
+    if (pPr && descendants(pPr).some(child => child !== record.node && name(child) === 'w:sectPr')) return null
+  }
+  // Surviving properties must be provably identical. A `w:pPr` that is empty
+  // once the marker (and its now-empty paragraph-mark `w:rPr` shell) is
+  // removed carries no properties at all, exactly like an absent `w:pPr`.
+  const pPrKey = (pPr: XmlNode | undefined, skip?: XmlNode): string => {
+    if (!pPr) return ''
+    const kept = children(pPr).filter(child => {
+      if (child === skip) return false
+      if (child.type === 'text') return child.data.trim().length > 0
+      if (name(child) === 'w:rPr') {
+        return children(child).some(grand => grand !== skip &&
+          !(grand.type === 'text' && !grand.data.trim()))
+      }
+      return true
+    })
+    return kept.map(child => nodeKey(child, skip)).join('\\u0000')
+  }
+  if (pPrKey(ownerPPr, record.node) !== pPrKey(nextPPr)) return null
+  return { following }
+}
+
+/**
+ * Prove a compound numbering history: a `w:numberingChange` marker inside the
+ * `w:numPr` of a paragraph whose `w:pPr` also carries exactly one
+ * `w:pPrChange` snapshot of the entire previous `w:pPr` (prior `w:numPr` /
+ * `w:pStyle` included). With the full previous properties captured verbatim,
+ * reject restores the exact prior paragraph properties and accept drops both
+ * records; the marker's `@w:original` display label is never consulted.
+ * Everything else — a bare marker, competing records, section properties, an
+ * unclean snapshot, or a snapshot whose non-numbering core differs from the
+ * current properties — stays unproven.
+ */
+function numberingCompoundRevision(node: XmlNode): { node: XmlNode; paragraph: XmlNode; change: XmlNode; snapshot: XmlNode } | null {
+  if (name(node) !== 'w:numberingChange' || !isEmptyMarker(node)) return null
+  const numPr = (node as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!numPr || name(numPr) !== 'w:numPr') return null
+  const pPr = (numPr as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!pPr || name(pPr) !== 'w:pPr') return null
+  const paragraph = (pPr as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!paragraph || name(paragraph) !== 'w:p') return null
+  const container = (paragraph as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!container || !['w:body', 'w:tc'].includes(name(container))) return null
+  if (descendants(numPr).filter(isRevisionRecord).length !== 1) return null
+  const changes = children(pPr).filter(child => child.type === 'tag' && name(child) === 'w:pPrChange')
+  if (changes.length !== 1) return null
+  const change = changes[0]
+  const records = descendants(paragraph).filter(isRevisionRecord)
+  if (records.length !== 2 || !records.includes(node) || !records.includes(change)) return null
+  if (descendants(paragraph).some(child =>
+      UNSUPPORTED_REVISION_TAGS.has(name(child)) && child !== node && child !== change)) return null
+  if (descendants(pPr).some(child => child !== node && name(child) === 'w:sectPr')) return null
+  const content = children(change).filter(child => !(child.type === 'text' && !child.data.trim()))
+  if (content.length !== 1 || name(content[0]) !== 'w:pPr') return null
+  const snapshot = content[0]
+  if (descendants(snapshot).some(child => isRevisionRecord(child) || UNSUPPORTED_REVISION_TAGS.has(name(child)))) return null
+  if (descendants(snapshot).some(child => name(child) === 'w:sectPr')) return null
+  // Outside the numbering slots and the change record itself, the current and
+  // the previous properties must be identical — then the snapshot is exactly
+  // the prior state and restoring it loses nothing else.
+  const core = (pPrNode: XmlNode, extra: string[]): string =>
+    children(pPrNode)
+      .filter(child => child.type === 'tag' && !['w:numPr', 'w:pStyle', ...extra].includes(name(child)))
+      .map(child => nodeKey(child))
+      .join('\u0000')
+  if (core(pPr, ['w:pPrChange']) !== core(snapshot, [])) return null
+  return { node, paragraph, change, snapshot }
+}
+
+/** The compound history backing a `w:pPrChange` snapshot record, if proven. */
+function numberingCompoundForChange(change: XmlNode): { node: XmlNode; paragraph: XmlNode; change: XmlNode; snapshot: XmlNode } | null {
+  if (name(change) !== 'w:pPrChange') return null
+  const pPr = (change as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!pPr || name(pPr) !== 'w:pPr') return null
+  const marker = descendants(pPr).find(node => name(node) === 'w:numberingChange')
+  if (!marker) return null
+  const compound = numberingCompoundRevision(marker)
+  return compound && compound.change === change ? compound : null
+}
+
+/**
+ * Prove a numbering revision record (`w:numberingChange` inside the `w:numPr`
+ * of a paragraph). The current numbering lives in the same `w:numPr`, so the
+ * record itself is exactly what accept removes; reject would have to
+ * reconstruct the previous numbering, which `w:original` cannot supply (Word
+ * stores a display label there, capped at 15 characters by the schema), so
+ * reject refuses. Competing or nested records stay unproven.
+ */
+function numberingRevision(node: XmlNode): XmlNode | null {
+  if (name(node) !== 'w:numberingChange' || !isEmptyMarker(node)) return null
+  const numPr = (node as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!numPr || name(numPr) !== 'w:numPr') return null
+  const pPr = (numPr as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!pPr || name(pPr) !== 'w:pPr') return null
+  const paragraph = (pPr as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!paragraph || name(paragraph) !== 'w:p') return null
+  const container = (paragraph as { parent?: XmlNode }).parent as XmlNode | undefined
+  if (!container || !['w:body', 'w:tc'].includes(name(container))) return null
+  const records = descendants(numPr).filter(isRevisionRecord)
+  if (records.length !== 1 || records[0] !== node) return null
+  if (descendants(paragraph).some(child => child !== node && isRevisionRecord(child))) return null
+  return paragraph
+}
+
+// ─── Proven move histories ───
+
+interface MoveHalf { node: XmlNode; sourceId: string; value: string }
+/**
+ * One proven move history: every `w:moveFrom`/`w:moveTo` half sharing the
+ * source's own `w:name` identity, in document order, with the range markers
+ * that bound the move. A multi-paragraph move carries one half per paragraph
+ * and one marker pair per direction; the halves pair by ordinal. The whole
+ * group resolves atomically or not at all.
+ */
+interface ProvenMoveGroup {
+  name: string
+  from: MoveHalf[]
+  to: MoveHalf[]
+  markers: XmlNode[]
+}
+
+/**
+ * Recognize one move half: a `w:moveFrom`/`w:moveTo` element inside a
+ * paragraph whose runs carry plain text (multiple runs and text-wrapping
+ * breaks are preserved; anything else refuses).
+ */
+function moveHalf(node: XmlNode): MoveHalf | null {
+  const tag = name(node)
+  if (!['w:moveFrom', 'w:moveTo'].includes(tag)) return null
+  if (!node.parent || name(node.parent as XmlNode) !== 'w:p') return null
+  const sourceId = attribute(node, 'id')
+  if (!sourceId || !/^\d{1,10}$/.test(sourceId)) return null
+  let value = ''
+  for (const run of children(node)) {
+    if (run.type === 'text' && !run.data.trim()) continue
+    if (name(run) !== 'w:r') return null
+    for (const child of children(run)) {
+      if (name(child) === 'w:rPr') continue
+      if (name(child) === 'w:t' && children(child).every(piece => piece.type === 'text')) value += text(child)
+      else if (name(child) === 'w:br' && [undefined, 'textWrapping'].includes(attribute(child, 'type'))) value += '\n'
+      else if (!(child.type === 'text' && !child.data.trim())) return null
+    }
+  }
+  if (!value || descendants(node).some(child => isRevisionRecord(child) || UNSUPPORTED_REVISION_TAGS.has(name(child)))) return null
+  return { node, sourceId, value }
+}
+/**
+ * Prove every move history in the scanned blocks. A history is proven only
+ * when the source supplies one unambiguous identity for it: one
+ * `w:moveFromRangeStart`/`RangeEnd` pair and one `w:moveToRangeStart`/`RangeEnd`
+ * pair, the starts sharing one `w:name`, each start matched to its end by the
+ * same `w:id`, every marker empty and unique in the document, the same number
+ * of From and To halves (>= 1) in document order between their own range
+ * markers, matching text, and identical author/date metadata on every half.
+ * Ambiguous, one-sided, duplicated or nested histories are not proven and
+ * stay read-only.
+ */
+function provenMoveGroups(blocks: XmlNode[]): ProvenMoveGroup[] {
+  const nodes = blocks.flatMap(block => descendants(block))
+  const halves = nodes.map(moveHalf).filter((half): half is MoveHalf => half !== null)
+  if (!halves.length) return []
+  const position = new Map<XmlNode, number>()
+  nodes.forEach((node, index) => position.set(node, index))
+  const order = (node: XmlNode): number => position.get(node) ?? -1
+  const markers = nodes.filter(node => /^w:move(?:From|To)Range(?:Start|End)$/.test(name(node)))
+  const endOf = (start: XmlNode): XmlNode | undefined => {
+    const endTag = name(start) === 'w:moveFromRangeStart' ? 'w:moveFromRangeEnd' : 'w:moveToRangeEnd'
+    const matches = markers.filter(node => name(node) === endTag && attribute(node, 'id') === attribute(start, 'id'))
+    return matches.length === 1 && isEmptyMarker(matches[0]) ? matches[0] : undefined
+  }
+  const groups: ProvenMoveGroup[] = []
+  const claimedNames = new Set<string>()
+  for (const start of markers) {
+    if (!/^w:move(?:From|To)RangeStart$/.test(name(start))) continue
+    const moveName = attribute(start, 'name')
+    if (!moveName || moveName.length > 120 || claimedNames.has(moveName)) continue
+    claimedNames.add(moveName)
+    const rangeId = attribute(start, 'id')
+    if (!rangeId || !/^\d{1,10}$/.test(rangeId) || !isEmptyMarker(start)) continue
+    // Both directions must exist under this name, each bounded by one end.
+    const startTag = name(start), otherTag = startTag === 'w:moveFromRangeStart' ? 'w:moveToRangeStart' : 'w:moveFromRangeStart'
+    const others = markers.filter(node => name(node) === otherTag && attribute(node, 'name') === moveName)
+    if (others.length !== 1 || !isEmptyMarker(others[0])) continue
+    const end = endOf(start), otherEnd = endOf(others[0])
+    if (!end || !otherEnd) continue
+    // Each range identity must appear exactly twice: its own start and end.
+    const otherRangeId = attribute(others[0], 'id')
+    if (!otherRangeId || !/^\d{1,10}$/.test(otherRangeId)) continue
+    if ([rangeId, otherRangeId].some(id => markers.filter(node => attribute(node, 'id') === id).length !== 2)) continue
+    const between = (half: MoveHalf, begin: XmlNode, finish: XmlNode): boolean =>
+      order(half.node) > order(begin) && order(half.node) < order(finish)
+    const fromStart = startTag === 'w:moveFromRangeStart' ? start : others[0]
+    const fromEnd = startTag === 'w:moveFromRangeStart' ? end : otherEnd
+    const toStart = startTag === 'w:moveToRangeStart' ? start : others[0]
+    const toEnd = startTag === 'w:moveToRangeStart' ? end : otherEnd
+    const from = halves.filter(half => name(half.node) === 'w:moveFrom' && between(half, fromStart, fromEnd))
+    const to = halves.filter(half => name(half.node) === 'w:moveTo' && between(half, toStart, toEnd))
+    if (!from.length || from.length !== to.length) continue
+    if (from.some((half, index) => half.value !== to[index].value)) continue
+    const ids = [...from, ...to].map(half => half.sourceId)
+    if (new Set(ids).size !== ids.length) continue
+    const metadata = [...from, ...to].map(half =>
+      `${attribute(half.node, 'author') ?? ''}\u0000${attribute(half.node, 'date') ?? ''}`)
+    if (new Set(metadata).size !== 1) continue
+    // Every half identity must be unique across the document's revision
+    // records, so one captured identity can never resolve two objects.
+    if (ids.some(id => nodes.filter(node => isRevisionRecord(node) && attribute(node, 'id') === id).length !== 1)) continue
+    if ([fromStart, fromEnd, toStart, toEnd].some(marker =>
+      markers.filter(node => name(node) === name(marker) && attribute(node, 'id') === attribute(marker, 'id')).length !== 1)) continue
+    groups.push({ name: moveName, from, to, markers: [fromStart, fromEnd, toStart, toEnd] })
+  }
+  return groups
+}
+
+/** The proven move history one captured identity belongs to, if any. */
+function provenMoveGroup(blocks: XmlNode[], sourceId: string): ProvenMoveGroup | undefined {
+  return provenMoveGroups(blocks).find(group =>
+    [...group.from, ...group.to].some(half => half.sourceId === sourceId))
+}
 
 /** Import run-level tracked insertions/deletions. Other revision constructs refuse. */
 export function importWordRevisions(documentXml: string, blockIds: string[]): WordRevision[] {
-  const { blocks } = documentBlocks(documentXml)
+  const { blocks, sectionRoots } = documentBlocks(documentXml)
   checkBlockIds(blocks, blockIds)
+  const nestedRevisions = hasNestedWordRunRevisions(blocks)
+    ? new Map(wordNestedInsertionHistoryRevisions(documentXml, blockIds).map(revision => [revision.sourceId, revision]))
+    : null
   if (blocks.some(block => ['w:ins', 'w:del'].includes(name(block)))) {
     throw new Error('Paragraph-level tracked changes are preserved read-only')
   }
   const revisions = new Map<string, WordRevision>()
-  blocks.forEach((block, blockIndex) => {
+  const scans = blocks.map((block, blockIndex) => ({ block, blockIndex }))
+  if (sectionRoots.some(section => descendants(section).some(node => REVISION_CONSTRUCTS[name(node)])) && !blocks.length) {
+    throw new Error('Section revision without a source body carrier is preserved read-only')
+  }
+  scans.push(...sectionRoots.map(block => ({ block, blockIndex: blocks.length - 1 })))
+  scans.forEach(({ block, blockIndex }) => {
     for (const node of descendants(block)) {
       if (UNSUPPORTED_REVISION_TAGS.has(name(node))) {
-        throw new Error(`Unsupported Word revision construct: ${name(node)}`)
+        const construct = REVISION_CONSTRUCTS[name(node)]
+        if (!construct) {
+          if (/^w:move(?:From|To)Range(?:Start|End)$/.test(name(node))) continue
+          throw new Error(`Unsupported Word revision construct: ${name(node)}`)
+        }
+        const sourceId = attribute(node, 'id')
+        if (!sourceId || !/^\d{1,10}$/.test(sourceId)) throw new Error('Invalid Word revision identity')
+        const author = attribute(node, 'author') ?? null, date = attribute(node, 'date') ?? null
+        if (author !== null && !isWordAnnotationAuthor(author)) throw new Error('Invalid Word revision author metadata')
+        if (date !== null && !isWordAnnotationDate(date)) throw new Error('Invalid Word revision date metadata')
+        const structural = structuralRevision(node)
+        const structuralKeep = structural ? null : structuralRevision(node, true)
+        const numbering = construct.kind === 'numbering' ? numberingRevision(node) : null
+        const numberingCompound = construct.kind === 'numbering' && !numbering ? numberingCompoundRevision(node) : null
+        const structuralKind = ['row-insert', 'row-delete', 'cell-insert', 'cell-delete'].includes(construct.kind)
+        const snapshotBacked = SNAPSHOT_PROPERTY_KINDS.includes(construct.kind) && !!construct.parent &&
+          !!propertyRevisionSnapshot(node, construct.parent)
+        const compoundChange = !snapshotBacked && construct.kind === 'paragraph-format'
+          ? numberingCompoundForChange(node) : null
+        const readOnly = construct.kind === 'numbering' ? numbering === null && numberingCompound === null
+          : structuralKind ? structural === null && structuralKeep === null
+            : !snapshotBacked && compoundChange === null
+        // Direction-restricted resolutions: a bare numbering marker can only
+        // be accepted (its `@w:original` is display text), and a structural
+        // record provable only for keeping can never drop its owner.
+        let resolvableActions: Array<'accept' | 'reject'> | undefined
+        if (!readOnly && construct.kind === 'numbering' && !numberingCompound) resolvableActions = ['accept']
+        if (!readOnly && structuralKind && !structural && structuralKeep) {
+          resolvableActions = [structuralKeepAction(construct.kind as WordStructuralRevisionKind)]
+        }
+        const start = offsetOf(block, node)
+        const anchor = { blockId: blockIds[blockIndex], start, end: start }
+        const existing = revisions.get(sourceId)
+        if (existing) {
+          if (existing.kind !== construct.kind || existing.readOnly !== readOnly ||
+              existing.author !== author || existing.date !== date) throw new Error('Conflicting Word revision kinds for one identity')
+          existing.anchors.push(anchor)
+          if (existing.anchors.length > 200) throw new Error('Word revision anchor budget exceeded')
+        } else {
+          if (revisions.size >= 5000) throw new Error('Word revision budget exceeded')
+          revisions.set(sourceId, { id: `revision-${sourceId}`, sourceId, kind: construct.kind,
+            author, date, state: 'pending', anchors: [anchor], readOnly,
+            ...(resolvableActions ? { resolvableActions } : {}) })
+        }
+        continue
       }
       const tag = name(node)
       if (tag !== 'w:ins' && tag !== 'w:del') continue
       const sourceId = attribute(node, 'id')
       if (!sourceId || !/^\d{1,10}$/.test(sourceId)) throw new Error('Invalid Word revision identity')
+      const proven = nestedRevisions?.get(sourceId)
+      if (proven) {
+        if (revisions.has(sourceId)) throw new Error('Conflicting nested Word revision identity')
+        if (revisions.size >= 5000) throw new Error('Word revision budget exceeded')
+        revisions.set(sourceId, proven)
+        continue
+      }
       let length = 0
       const textTag = tag === 'w:ins' ? 'w:t' : 'w:delText'
       for (const child of children(node)) {
@@ -649,7 +1226,13 @@ export function importWordRevisions(documentXml: string, blockIds: string[]): Wo
       const date = attribute(node, 'date') ?? null
       if (author !== null && !isWordAnnotationAuthor(author)) throw new Error('Invalid Word revision author metadata')
       if (date !== null && !isWordAnnotationDate(date)) throw new Error('Invalid Word revision date metadata')
-      const kind: WordRevision['kind'] = tag === 'w:ins' ? 'insert' : 'delete'
+      const parentTag = node.parent ? name(node.parent as XmlNode) : ''
+      const mark = parentTag === 'w:rPr' && (node.parent as XmlNode).parent && name((node.parent as XmlNode).parent as XmlNode) === 'w:pPr'
+      const structural = structuralRevision(node)
+      const structuralKeep = structural ? null : structuralRevision(node, true)
+      const kind: WordRevision['kind'] = structural?.kind ?? structuralKeep?.kind ??
+        (parentTag === 'w:trPr' ? (tag === 'w:ins' ? 'row-insert' : 'row-delete') :
+        mark ? (tag === 'w:ins' ? 'paragraph-mark-insert' : 'paragraph-mark-delete') : tag === 'w:ins' ? 'insert' : 'delete')
       const anchor: WordAnnotationAnchor = { blockId: blockIds[blockIndex], start, end: start + length }
       const existing = revisions.get(sourceId)
       if (existing) {
@@ -658,12 +1241,67 @@ export function importWordRevisions(documentXml: string, blockIds: string[]): Wo
         if (existing.anchors.length > 200) throw new Error('Word revision anchor budget exceeded')
       } else {
         if (revisions.size >= 5000) throw new Error('Word revision budget exceeded')
+        const structuralKind = ['row-insert', 'row-delete', 'paragraph-mark-insert', 'paragraph-mark-delete'].includes(kind)
+        // A marker sitting in a property container that never carries a
+        // run-level tracked change is not an owned structural record either:
+        // it is preserved read-only rather than attributed to a guessed object.
+        const oddContainer = ['w:tcPr', 'w:tblPr', 'w:sectPr', 'w:numPr', 'w:pPr'].includes(parentTag)
+        let structuralFlags: { readOnly: boolean; resolvableActions?: Array<'accept' | 'reject'> } | null = null
+        if (structuralKind) {
+          const record = structural ?? structuralKeep
+          const keepAction = structuralKeepAction(kind as WordStructuralRevisionKind)
+          // The drop direction needs the strict proof; a paragraph-mark merge
+          // additionally needs a proven merge target; a row/cell removal
+          // needs a surviving sibling.
+          let dropProvable = structural !== null
+          if (dropProvable && kind.startsWith('paragraph-mark')) {
+            dropProvable = paragraphMarkMerge(structural!) !== null
+          } else if (dropProvable && record) {
+            const container = (record.owner as { parent?: XmlNode }).parent as XmlNode | undefined
+            const siblingTag = kind.startsWith('row') ? 'w:tr' : 'w:tc'
+            if (!container || children(container).filter(child => name(child) === siblingTag).length < 2) {
+              dropProvable = false
+            }
+          }
+          const keepProvable = record !== null
+          structuralFlags = {
+            readOnly: !keepProvable && !dropProvable,
+            ...((!dropProvable && keepProvable) ? { resolvableActions: [keepAction] as Array<'accept' | 'reject'> } : {})
+          }
+        }
         revisions.set(sourceId, {
-          id: `revision-${sourceId}`, sourceId, kind, author, date, state: 'pending', anchors: [anchor]
+          id: `revision-${sourceId}`, sourceId, kind, author, date, state: 'pending', anchors: [anchor],
+          ...(structuralFlags ? structuralFlags : oddContainer ? { readOnly: true } : {})
         })
       }
     }
   })
+  // Compound numbering histories: a proven `w:numberingChange` backed by its
+  // `w:pPrChange` snapshot resolves atomically with that snapshot, exactly
+  // like the two halves of a proven move.
+  for (const block of blocks) {
+    for (const node of descendants(block)) {
+      if (name(node) !== 'w:numberingChange') continue
+      const compound = numberingCompoundRevision(node)
+      if (!compound) continue
+      const markerId = attribute(node, 'id')
+      const changeId = attribute(compound.change, 'id')
+      if (!markerId || !changeId || markerId === changeId) continue
+      const marker = revisions.get(markerId), snapshotRecord = revisions.get(changeId)
+      if (!marker || !snapshotRecord || marker.readOnly || snapshotRecord.readOnly) continue
+      marker.pairedSourceId = changeId
+      snapshotRecord.pairedSourceId = markerId
+    }
+  }
+  for (const group of provenMoveGroups(blocks)) {
+    group.from.forEach((half, index) => {
+      const from = revisions.get(half.sourceId), to = revisions.get(group.to[index].sourceId)
+      if (!from || !to || from.sourceId === null || to.sourceId === null ||
+          from.kind !== 'move-from' || to.kind !== 'move-to') return
+      from.readOnly = false; to.readOnly = false
+      from.pairedSourceId = to.sourceId; to.pairedSourceId = from.sourceId
+    })
+  }
   return Array.from(revisions.values())
 }
 
@@ -692,6 +1330,13 @@ export interface WordCommentDraft {
   initials?: string | null
   date?: string | null
   text: string
+  /**
+   * Optional captured rich body. When supplied it is rendered exactly (bounded
+   * paragraphs with inline marks/tabs/breaks and verbatim wrapper attributes)
+   * and `text` must be its plain projection, so the definition cannot disagree
+   * with the model.
+   */
+  body?: WordCommentBody | null
 }
 
 function validateDraft(draft: WordCommentDraft): void {
@@ -701,6 +1346,10 @@ function validateDraft(draft: WordCommentDraft): void {
     throw new Error('Invalid Word comment initials')
   }
   if (draft.date != null && !isWordAnnotationDate(draft.date)) throw new Error('Invalid Word comment date')
+  if (draft.body != null) {
+    if (!isWordCommentBody(draft.body)) throw new Error('Invalid Word comment body')
+    if (flattenWordCommentBody(draft.body) !== draft.text) throw new Error('Word comment body and text disagree')
+  }
 }
 
 function commentBodyXml(prefix: string, body: string, rPr = ''): string {
@@ -708,6 +1357,11 @@ function commentBodyXml(prefix: string, body: string, rPr = ''): string {
   return body.split('\n').map(line =>
     `<${p}p>${line ? `<${p}r>${rPr}<${p}t xml:space="preserve">${escapeXml(line)}</${p}t></${p}r>` : ''}</${p}p>`
   ).join('')
+}
+
+/** Definition-inner XML for a draft: the captured rich body, else the flat text. */
+function draftBodyXml(prefix: string, draft: WordCommentDraft): string {
+  return draft.body != null ? renderWordCommentBody(prefix, draft.body) : commentBodyXml(prefix, draft.text)
 }
 
 /** Replace the inner content of an element, preserving its opening tag. */
@@ -733,7 +1387,7 @@ function appendCommentElement(commentsXml: string, sourceId: string, draft: Word
   if (draft.initials) attrs += ` ${p}initials="${escapeXml(draft.initials)}"`
   return replaceElementContent(commentsXml, part.root,
     children(part.root).map(node => raw(commentsXml, node)).join('') +
-    `<${p}comment${attrs}>${commentBodyXml(part.prefix, draft.text)}</${p}comment>`)
+    `<${p}comment${attrs}>${draftBodyXml(part.prefix, draft)}</${p}comment>`)
 }
 
 /** Lowest available decimal `w:id` for a new comment, never reusing captured identities. */
@@ -858,6 +1512,144 @@ export function addWordComment(
   }, draft)
 }
 
+/** The prefix a part already binds to one of the extension namespaces, if any. */
+function declaredPrefix(root: XmlNode, namespaces: ReadonlySet<string>): string | null {
+  if (!('attribs' in root)) return null
+  for (const [key, value] of Object.entries(root.attribs)) {
+    if (!key.startsWith('xmlns:') || key.length <= 'xmlns:'.length) continue
+    if (namespaces.has(value)) return key.slice('xmlns:'.length)
+  }
+  return null
+}
+
+const PARA_ID_ATTRIBUTE = /(?:^|[\s"'<])[A-Za-z_][\w.-]*:(?:paraId|paraIdParent)\s*=\s*"([^"]*)"/g
+
+/**
+ * Lowest unused modern-comment paragraph identity (`w14:paraId`) across the
+ * supplied parts, scanning both the identity attribute and the reply parent
+ * attribute so an allocated identity can never collide with a captured one.
+ * Deterministic for identical inputs.
+ */
+export function nextCommentParaId(...parts: Array<string | null | undefined>): string {
+  const used = new Set<string>()
+  for (const xml of parts) {
+    if (!xml) continue
+    PARA_ID_ATTRIBUTE.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = PARA_ID_ATTRIBUTE.exec(xml)) !== null) {
+      if (isWordCommentParaId(match[1])) used.add(match[1].toUpperCase())
+    }
+  }
+  for (let candidate = 1; candidate <= 0xffffffff; candidate++) {
+    const value = candidate.toString(16).toUpperCase().padStart(8, '0')
+    if (!used.has(value)) return value
+  }
+  throw new Error('Word comment paragraph identity budget exceeded')
+}
+
+/**
+ * The prefix this comments part binds (or must declare) for paragraph
+ * identities: the part's own `w14` binding when present, else `w14` with a
+ * fresh declaration on the authored definition. Callers that must mirror the
+ * published paragraph wrapper in the model use this to stay byte-exact.
+ */
+export function wordCommentParaIdPrefix(commentsXml: string): string {
+  const part = commentPart(commentsXml)
+  return declaredPrefix(part.root, PARA_ID_NS) ?? 'w14'
+}
+
+/**
+ * Captured rich bodies of a comments part, keyed by captured `w:id` (`null`
+ * when the definition body is outside the modeled subset). Used to prove a
+ * published definition reimports to exactly the modeled body.
+ */
+export function importWordCommentBodies(commentsXml: string): Map<string, WordCommentBody | null> {
+  const part = commentPart(commentsXml)
+  const bodies = new Map<string, WordCommentBody | null>()
+  for (const comment of part.comments) {
+    bodies.set(attribute(comment, 'id')!, importWordCommentBody(comment, commentsXml, part.root))
+  }
+  return bodies
+}
+
+export interface WordCommentReplyTarget {
+  /** Captured `w14:paraId` of the comment (or reply) being answered. */
+  parentParaId: string
+  /** Captured `w14:paraId` allocated for the reply's first paragraph. */
+  paraId: string
+}
+/**
+ * Append a reply definition and its `commentsExtended` linkage. A reply carries
+ * no body markers: its identity is the `w14:paraId` on its first paragraph and
+ * `w15:paraIdParent` in the extension part, which must already link the exact
+ * parent paragraph exactly once. Refuses unless both sides of the linkage are
+ * provable and the allocated identities are unused; every other entry,
+ * attribute and comment in both parts survives byte-for-byte.
+ */
+export function addWordCommentReply(
+  commentsXml: string, commentsExtendedXml: string,
+  target: WordCommentReplyTarget, draft: WordCommentDraft
+): { commentsXml: string; commentsExtendedXml: string; sourceId: string } {
+  validateDraft(draft)
+  if (!isWordCommentParaId(target.parentParaId)) throw new Error('Invalid Word comment parent identity')
+  if (!isWordCommentParaId(target.paraId) || target.paraId.toUpperCase() === target.parentParaId.toUpperCase()) {
+    throw new Error('Invalid Word comment reply identity')
+  }
+  const part = commentPart(commentsXml)
+  const paraIdOf = (comment: XmlNode): string | undefined => {
+    const first = children(comment).find(node => name(node) === 'w:p')
+    return first ? extensionAttribute(first, 'paraId', PARA_ID_NS) : undefined
+  }
+  const owners = part.comments.filter(comment => paraIdOf(comment) === target.parentParaId)
+  if (owners.length !== 1) throw new Error('Word comment reply requires exactly one source-owned parent paragraph')
+  if (part.comments.some(comment => paraIdOf(comment) === target.paraId)) {
+    throw new Error('Word comment reply paragraph identity already exists')
+  }
+  const threads = parseCommentsExtended(commentsExtendedXml)
+  if (threads === null) throw new Error('Invalid Word commentsExtended part')
+  if (!threads.has(target.parentParaId)) throw new Error('Word comment reply parent thread entry not found')
+  if (threads.has(target.paraId)) throw new Error('Word comment reply thread identity already exists')
+  const extendedRoot = parseXml(commentsExtendedXml).children.find(node => node.type === 'tag')!
+  const w15 = declaredPrefix(extendedRoot, COMMENTS_EXTENDED_NS)
+  if (!w15) throw new Error('Word commentsExtended part lacks its namespace prefix')
+  const sourceId = nextCommentSourceId(commentsXml)
+  const p = part.prefix ? part.prefix + ':' : ''
+  const w14 = declaredPrefix(part.root, PARA_ID_NS)
+  const declaration = w14 ? '' : ` xmlns:w14="${escapeXml(PARA_ID_NS_URI)}"`
+  // A rich reply body may already carry the allocated identity (the catalog
+  // preparation threads it into the model so the reprojected catalog mirrors
+  // the published wrapper byte-for-byte). Emitting it twice would produce a
+  // malformed paragraph, so an existing identity is honored when it matches
+  // the allocation and refused when it disagrees.
+  const bodyIdentity = draft.body?.paragraphs[0]?.attributes
+    ?.match(/(?:^|\s)(?:[A-Za-z_][\w.-]*:)?paraId\s*=\s*"([^"]*)"/)?.[1] ?? null
+  if (bodyIdentity !== null && bodyIdentity.toUpperCase() !== target.paraId.toUpperCase()) {
+    throw new Error('Word comment reply body paragraph identity disagrees with the allocated identity')
+  }
+  // A captured rich reply body is rendered exactly, threaded through its first
+  // paragraph's allocated identity. The `w14` declaration moves to the comment
+  // element (captured root metadata) so the rendered paragraph wrapper carries
+  // only its own attributes and the model mirrors the published bytes.
+  const body = draft.body != null
+    ? renderWordCommentBody(part.prefix, draft.body,
+      bodyIdentity === null ? `${w14 ?? 'w14'}:paraId="${target.paraId}"` : null)
+    : draft.text.split('\n').map((line, index) =>
+      `<${p}p${index === 0 ? ` ${w14 ?? 'w14'}:paraId="${target.paraId}"${declaration}` : ''}>` +
+      (line ? `<${p}r><${p}t xml:space="preserve">${escapeXml(line)}</${p}t></${p}r>` : '') +
+      `</${p}p>`).join('')
+  let attrs = ` ${p}id="${sourceId}"${draft.body != null ? declaration : ''}`
+  if (draft.author) attrs += ` ${p}author="${escapeXml(draft.author)}"`
+  if (draft.date) attrs += ` ${p}date="${escapeXml(draft.date)}"`
+  if (draft.initials) attrs += ` ${p}initials="${escapeXml(draft.initials)}"`
+  const nextComments = replaceElementContent(commentsXml, part.root,
+    children(part.root).map(node => raw(commentsXml, node)).join('') +
+    `<${p}comment${attrs}>${body}</${p}comment>`)
+  const nextExtended = replaceElementContent(commentsExtendedXml, extendedRoot,
+    children(extendedRoot).map(node => raw(commentsExtendedXml, node)).join('') +
+    `<${w15}:commentEx ${w15}:paraId="${target.paraId}" ${w15}:paraIdParent="${target.parentParaId}"/>`)
+  return { commentsXml: nextComments, commentsExtendedXml: nextExtended, sourceId }
+}
+
 /**
  * Validate that an anchor list is exactly one canonical source-bound range in
  * the trusted block order and return its boundary target. Anchors must address
@@ -977,6 +1769,9 @@ export function editWordCommentText(commentsXml: string, sourceId: string, nextT
   const body = plainCommentBody(node)
   if (!body.editable) throw new Error('Word comment body is preserved read-only')
   if (body.text === nextText) return commentsXml
+  const captured = importWordCommentBody(node, commentsXml, part.root)
+  if (captured === null) throw new Error('Word comment body is preserved read-only')
+  if (!isPlainLosslessWordCommentBody(captured)) throw new Error('Word comment rich body requires the comment-body operation')
   const paragraphs = children(node).filter(child => name(child) === 'w:p')
   // Modern comments identify their thread through paragraph attributes.
   // Rebuilding these wrappers would orphan commentsExtended linkage.
@@ -1003,9 +1798,29 @@ export function editWordCommentText(commentsXml: string, sourceId: string, nextT
     commentBodyXml(part.prefix, nextText, rPrNode ? raw(commentsXml, rPrNode) : ''))
 }
 
+/**
+ * Replace a captured rich comment body with the rendered model, preserving the
+ * comment element's own attributes (root metadata) and every other comment in
+ * the part byte-for-byte. Refuses unless the body currently in the part is
+ * capturable (a preserved-only body is never flattened or overwritten); the
+ * verified package hash binds the source bytes the plan was prepared against.
+ * A model equal to the captured body is a byte-identical no-op.
+ */
+export function editWordCommentBody(commentsXml: string, sourceId: string, body: WordCommentBody): string {
+  if (!isWordCommentBody(body)) throw new Error('Invalid Word comment body')
+  const part = commentPart(commentsXml)
+  const node = part.comments.find(comment => attribute(comment, 'id') === sourceId)
+  if (!node) throw new Error('Word comment not found')
+  const current = importWordCommentBody(node, commentsXml, part.root)
+  if (current === null) throw new Error('Word comment body is preserved read-only')
+  const next = preserveWordCommentBodyAttributes(current, body)
+  if (sameWordCommentBody(current, next)) return commentsXml
+  return replaceElementContent(commentsXml, node, renderWordCommentBody(part.prefix, next))
+}
+
 /** Remove a comment's anchors, reference run and definition. Unknown constructs refuse. */
 export function removeWordComment(
-  documentXml: string, commentsXml: string, sourceId: string
+  documentXml: string, commentsXml: string, sourceId: string, commentsExtendedXml: string | null = null
 ): { documentXml: string; commentsXml: string } {
   const { blocks } = documentBlocks(documentXml)
   const removals: Array<{ start: number; end: number }> = []
@@ -1025,7 +1840,12 @@ export function removeWordComment(
       }
     }
   }
-  if (!removals.length) throw new Error('Word comment anchors not found')
+  if (!removals.length) {
+    const threads = importWordCommentThreads(commentsXml, commentsExtendedXml)
+    const thread = threads.get(sourceId)
+    if (!thread?.paraIdParent) throw new Error('Word comment anchors not found')
+    if (Array.from(threads.values()).some(entry => entry.paraIdParent === thread.paraId)) throw new Error('Comment thread deletion requires a proven leaf')
+  }
   let nextDocument = documentXml
   for (const range of removals.sort((a, b) => b.start - a.start)) {
     nextDocument = nextDocument.slice(0, range.start) + nextDocument.slice(range.end)
@@ -1254,32 +2074,228 @@ function restoredDeletionXml(xml: string, node: XmlNode): string {
 }
 
 /**
+ * Byte-precise edits for a proven compound numbering history. Accept drops
+ * the `w:numberingChange` marker and the `w:pPrChange` record, keeping the
+ * current numbering. Reject replaces the entire current `w:pPr` with the
+ * snapshot's captured previous `w:pPr` — the exact prior `w:numPr`/`w:pStyle`
+ * and every other prior property — dropping both records at once.
+ */
+function compoundNumberingEdits(
+  documentXml: string,
+  compound: { node: XmlNode; change: XmlNode; snapshot: XmlNode },
+  action: 'accept' | 'reject'
+): Array<{ start: number; end: number; value: string }> {
+  if (action === 'reject') {
+    const pPr = (compound.change as { parent?: XmlNode }).parent as XmlNode | undefined
+    if (!pPr || name(pPr) !== 'w:pPr') throw new Error('Word numbering revision snapshot has no property container')
+    return [{ start: pPr.startIndex!, end: pPr.endIndex!, value: raw(documentXml, compound.snapshot) }]
+  }
+  return [
+    { start: compound.node.startIndex!, end: compound.node.endIndex!, value: '' },
+    { start: compound.change.startIndex!, end: compound.change.endIndex!, value: '' }
+  ]
+}
+
+/**
  * Apply OOXML accept/reject semantics to every element sharing the revision's
  * captured identity. Accept: unwrap insertions, remove deletions.
  * Reject: remove insertions, restore deletion text as plain runs.
- * Unknown ids and unmodeled content refuse without modifying the document.
+ *
+ * Structural insertion/deletion resolves against the exact source-owned
+ * object (a table row, a table cell or one paragraph's mark) when that object
+ * is provable: keeping the object drops only the marker, dropping it removes
+ * the object itself. A proven move history resolves every half at once, so a
+ * multi-paragraph move can never be half-applied. A proven paragraph-mark
+ * resolution merges the two adjacent paragraphs when their surviving
+ * properties are provably identical; a bare numbering marker accepts but
+ * never reconstructs the previous numbering on reject (only a full
+ * `w:pPrChange` snapshot backs a restore); unknown ids and unmodeled content
+ * refuse without modifying the document.
  */
 export function resolveWordRevision(documentXml: string, sourceId: string, action: 'accept' | 'reject'): string {
   if (action !== 'accept' && action !== 'reject') throw new Error('Invalid Word revision action')
+  if (!/^\d{1,10}$/.test(sourceId)) throw new Error('Invalid Word revision identity')
+  const { blocks, sectionRoots } = documentBlocks(documentXml)
+  const scopes = [...blocks, ...sectionRoots]
+  const nodes = scopes.flatMap(block => descendants(block))
+  const apply = (edits: Array<{ start: number; end: number; value: string }>): string => {
+    let result = documentXml
+    for (const edit of edits.sort((a, b) => b.start - a.start)) {
+      result = result.slice(0, edit.start) + edit.value + result.slice(edit.end + 1)
+    }
+    return result
+  }
+  // 1. One proven move history: every half of the group resolves atomically.
+  const moveGroup = provenMoveGroups(scopes).find(group =>
+    [...group.from, ...group.to].some(half => half.sourceId === sourceId))
+  if (moveGroup) {
+    const edits: Array<{ start: number; end: number; value: string }> = []
+    for (const marker of moveGroup.markers) {
+      edits.push({ start: marker.startIndex!, end: marker.endIndex!, value: '' })
+    }
+    const halves = [
+      ...moveGroup.from.map(half => ({ half, keep: action === 'reject' })),
+      ...moveGroup.to.map(half => ({ half, keep: action === 'accept' }))
+    ]
+    for (const { half, keep } of halves) {
+      const xml = raw(documentXml, half.node), tag = (half.node as { name: string }).name
+      edits.push({ start: half.node.startIndex!, end: half.node.endIndex!,
+        value: keep ? xml.slice(xml.indexOf('>') + 1, -`</${tag}>`.length) : '' })
+    }
+    return apply(edits)
+  }
+  // Every nested identity owns its own decision, in either direction.
+  if (hasNestedWordRunRevisions(blocks)) {
+    const nestedInsertion = wordNestedInsertionPlan(documentXml)
+    if (nestedInsertion.rootMarkerIds.has(sourceId) || nestedInsertion.nestedMarkerIds.has(sourceId)) {
+      return resolveWordNestedInsertionRevision(documentXml, sourceId, action)
+    }
+  }
+  // 2. Structural insertion/deletion of a table row, a table cell or a mark.
+  //    Keeping the object (accept insert / reject delete) drops only the
+  //    marker and stays provable even when the owner carries other pending
+  //    revisions; dropping the object always requires the strict proof, and a
+  //    paragraph-mark merge additionally requires a proven merge target.
+  let structural = nodes.map(node => structuralRevision(node)).filter((record): record is StructuralRevision =>
+    record !== null && attribute(record.node, 'id') === sourceId)
+  let keepOnly = false
+  if (!structural.length) {
+    structural = nodes.map(node => structuralRevision(node, true)).filter((record): record is StructuralRevision =>
+      record !== null && attribute(record.node, 'id') === sourceId)
+    keepOnly = structural.length > 0
+  }
+  if (structural.length) {
+    if (new Set(structural.map(record => record.kind)).size !== 1) throw new Error('Conflicting Word revision kinds')
+    if (new Set(structural.map(record => record.owner)).size !== structural.length) {
+      throw new Error('Ambiguous Word structural revision identity')
+    }
+    const kind = structural[0].kind
+    const keep = kind.endsWith('insert') === (action === 'accept')
+    if (!keep && kind.startsWith('paragraph-mark')) {
+      if (keepOnly) {
+        throw new Error('Word paragraph-mark merge competes with other tracked changes and is preserved read-only')
+      }
+      if (structural.length !== 1) throw new Error('Ambiguous Word paragraph-mark revision identity')
+      const merge = paragraphMarkMerge(structural[0])
+      if (!merge) {
+        throw new Error('Word paragraph-mark merge requires two adjacent paragraphs with identical surviving properties and no competing revisions')
+      }
+      // Merge the following paragraph's inline content (runs, bookmarks,
+      // comment markers) into the owner, keep the owner's cleaned paragraph
+      // properties, drop the marker and the emptied sibling paragraph.
+      const owner = structural[0].owner
+      const ownerRaw = raw(documentXml, owner)
+      if (ownerRaw.endsWith('/>')) throw new Error('Word paragraph-mark merge owner has no content range')
+      const closeStart = ownerRaw.lastIndexOf('</')
+      if (closeStart === -1) throw new Error('Word paragraph-mark merge owner has no content range')
+      const inner = children(merge.following)
+        .filter(child => name(child) !== 'w:pPr')
+        .map(child => raw(documentXml, child))
+        .join('')
+      const insertAt = owner.startIndex! + closeStart
+      return apply([
+        { start: structural[0].node.startIndex!, end: structural[0].node.endIndex!, value: '' },
+        { start: insertAt, end: insertAt - 1, value: inner },
+        { start: merge.following.startIndex!, end: merge.following.endIndex!, value: '' }
+      ])
+    }
+    if (!keep && keepOnly) {
+      throw new Error('Word structural revision removal competes with other tracked changes and is preserved read-only')
+    }
+    const edits: Array<{ start: number; end: number; value: string }> = []
+    for (const record of structural) {
+      if (keep) {
+        edits.push({ start: record.node.startIndex!, end: record.node.endIndex!, value: '' })
+        continue
+      }
+      const container = (record.owner as { parent?: XmlNode }).parent as XmlNode | undefined
+      if (!container) throw new Error('Word structural revision owner has no container')
+      if (kind.startsWith('row') && children(container).filter(child => name(child) === 'w:tr').length < 2) {
+        throw new Error('Word table row removal would leave an empty table')
+      }
+      if (kind.startsWith('cell') && children(container).filter(child => name(child) === 'w:tc').length < 2) {
+        throw new Error('Word table cell removal would leave an empty row')
+      }
+      edits.push({ start: record.owner.startIndex!, end: record.owner.endIndex!, value: '' })
+    }
+    return apply(edits)
+  }
+  // 3. Numbering revisions. A bare marker (`w:numberingChange` carrying only
+  //    the `@w:original` display label) is exact for accept but cannot
+  //    reconstruct the previous `w:numId`/`w:ilvl` semantics, so reject stays
+  //    fail-closed. A marker backed by a full `w:pPrChange` snapshot restores
+  //    the exact prior paragraph properties on reject; accept drops both
+  //    records and keeps the current numbering.
+  const compoundNumbering = nodes.map(node => numberingCompoundRevision(node))
+    .filter((record): record is NonNullable<typeof record> =>
+      record !== null && attribute(record.node, 'id') === sourceId)
+  const numbering = nodes.filter(node => numberingRevision(node) !== null && attribute(node, 'id') === sourceId)
+  if (compoundNumbering.length || numbering.length) {
+    if (compoundNumbering.length && numbering.length) throw new Error('Conflicting Word revision kinds')
+    if (compoundNumbering.length) {
+      if (compoundNumbering.length !== 1) throw new Error('Ambiguous Word numbering revision identity')
+      return apply(compoundNumberingEdits(documentXml, compoundNumbering[0], action))
+    }
+    if (action === 'reject') {
+      throw new Error('Word numbering revisions keep only the previous display label (w:original); the original numbering semantics cannot be reconstructed and stay preserved read-only')
+    }
+    return apply(numbering.map(node => ({ start: node.startIndex!, end: node.endIndex!, value: '' })))
+  }
+  // 4. Bounded property snapshots (run/paragraph/table/row/cell/section).
+  const constructs = nodes.filter(node => REVISION_CONSTRUCTS[name(node)] && attribute(node, 'id') === sourceId)
+  if (constructs.length) {
+    if (nodes.some(node => ['w:ins', 'w:del'].includes(name(node)) && attribute(node, 'id') === sourceId) ||
+        new Set(constructs.map(name)).size !== 1) throw new Error('Conflicting Word revision kinds')
+    // A `w:pPrChange` backing a proven compound numbering history resolves
+    // through it (atomically with the `w:numberingChange` marker).
+    if (constructs.length === 1 && name(constructs[0]) === 'w:pPrChange') {
+      const compound = numberingCompoundForChange(constructs[0])
+      if (compound) return apply(compoundNumberingEdits(documentXml, compound, action))
+    }
+    const declaration = REVISION_CONSTRUCTS[name(constructs[0])]
+    if (!SNAPSHOT_PROPERTY_KINDS.includes(declaration.kind) || !declaration.parent) {
+      throw new Error('This recognized Word revision is preserved read-only')
+    }
+    const parents = new Set<XmlNode>()
+    const changes = constructs.map(node => {
+      const snapshot = propertyRevisionSnapshot(node, declaration.parent!)
+      const parent = node.parent as XmlNode
+      if (!snapshot || parents.has(parent)) throw new Error('Ambiguous Word property revision snapshot')
+      parents.add(parent)
+      return action === 'accept' ? { start: node.startIndex!, end: node.endIndex!, value: '' } :
+        { start: parent.startIndex!, end: parent.endIndex!, value: raw(documentXml, snapshot) }
+    })
+    return apply(changes)
+  }
+  // 5. Run-level insertions/deletions.
   const elements = revisionElements(documentXml, sourceId)
   if (!elements.length) throw new Error('Word revision not found')
+  if (elements.some(({ node }) => node.parent && ['w:trPr', 'w:rPr', 'w:pPr'].includes(name(node.parent as XmlNode)))) {
+    throw new Error('Structural insertion/deletion is preserved read-only')
+  }
   if (new Set(elements.map(entry => entry.kind)).size !== 1) throw new Error('Conflicting Word revision kinds')
   const kind = elements[0].kind
-  let next = documentXml
-  for (const { node } of elements.sort((a, b) => b.node.startIndex! - a.node.startIndex!)) {
-    const nodeRaw = raw(next, node)
+  const edits: Array<{ start: number; end: number; value: string }> = []
+  for (const { node } of elements) {
+    const nodeRaw = raw(documentXml, node)
     const nodeName = (node as { name?: string }).name
     const openEnd = nodeRaw.indexOf('>')
+    if (nodeName && openEnd === nodeRaw.length - 1 && /\/\s*>$/.test(nodeRaw) && children(node).length === 0) {
+      // Empty pending records still own explicit decisions. Either direction
+      // removes only that record, including after a nested wrapper is unwrapped.
+      edits.push({ start: node.startIndex!, end: node.endIndex!, value: '' })
+      continue
+    }
     if (!nodeName || openEnd === -1 || !nodeRaw.endsWith(`</${nodeName}>`)) throw new Error('Word revision range unavailable')
     let replacement: string
     if (kind === 'insert') {
       replacement = action === 'accept' ? nodeRaw.slice(openEnd + 1, -`</${nodeName}>`.length) : ''
     } else {
-      replacement = action === 'accept' ? '' : restoredDeletionXml(next, node)
+      replacement = action === 'accept' ? '' : restoredDeletionXml(documentXml, node)
     }
-    next = next.slice(0, node.startIndex!) + replacement + next.slice(node.endIndex! + 1)
+    edits.push({ start: node.startIndex!, end: node.endIndex!, value: replacement })
   }
-  return next
+  return apply(edits)
 }
 
 // ─── Tracked-change authoring ───
@@ -1296,11 +2312,11 @@ export interface WordRevisionDraft {
  * or top-level), so authored revisions never collide with preserved markup.
  */
 export function nextRevisionSourceId(documentXml: string): string {
-  const { blocks } = documentBlocks(documentXml)
+  const { blocks, sectionRoots } = documentBlocks(documentXml)
   const used = new Set<string>()
-  for (const block of blocks) {
+  for (const block of [...blocks, ...sectionRoots]) {
     for (const node of descendants(block)) {
-      if (!['w:ins', 'w:del'].includes(name(node))) continue
+      if (!['w:ins', 'w:del'].includes(name(node)) && !REVISION_CONSTRUCTS[name(node)]) continue
       const id = attribute(node, 'id')
       if (id && /^\d{1,10}$/.test(id)) used.add(id)
     }
@@ -1518,6 +2534,98 @@ export function resolveCommentsExtendedPartName(parts: readonly OoxmlZipPart[]):
   return normalized
 }
 
+/**
+ * The captured `w14:paraId` a classic comment can use as a reply parent, or
+ * whether one is safely allocatable. A first body paragraph carrying a valid,
+ * unambiguous paragraph identity is reused as-is; otherwise exactly one body
+ * paragraph (a single-paragraph classic comment) makes an allocation safe —
+ * any richer body refuses rather than guessing which paragraph is the
+ * comment's identity.
+ */
+export function classicCommentParaId(
+  commentsXml: string, sourceId: string
+): { paraId: string | null; allocatable: boolean } {
+  const part = commentPart(commentsXml)
+  const comment = part.comments.find(node => attribute(node, 'id') === sourceId)
+  if (!comment) throw new Error('Word comment definition not found')
+  const paraIdOf = (node: XmlNode): string | undefined => {
+    const first = children(node).find(child => name(child) === 'w:p')
+    return first ? extensionAttribute(first, 'paraId', PARA_ID_NS) : undefined
+  }
+  const paraId = paraIdOf(comment)
+  if (paraId !== undefined) {
+    if (!isWordCommentParaId(paraId)) return { paraId: null, allocatable: false }
+    if (part.comments.some(other => other !== comment && paraIdOf(other)?.toUpperCase() === paraId.toUpperCase())) {
+      return { paraId: null, allocatable: false }
+    }
+    return { paraId, allocatable: false }
+  }
+  const paragraphs = children(comment).filter(node => name(node) === 'w:p')
+  return { paraId: null, allocatable: paragraphs.length === 1 }
+}
+
+/**
+ * Migrate a single-paragraph classic comment onto a deterministically
+ * allocated `w14:paraId`, byte-precisely: only the paragraph's opening tag
+ * gains the identity attribute (plus the namespace declaration when the part
+ * does not already bind one). Idempotent for an already-migrated comment;
+ * any ambiguity or richer body refuses.
+ */
+export function bootstrapWordCommentParaId(commentsXml: string, sourceId: string, paraId: string): string {
+  if (!isWordCommentParaId(paraId)) throw new Error('Invalid Word comment paragraph identity')
+  const part = commentPart(commentsXml)
+  const comment = part.comments.find(node => attribute(node, 'id') === sourceId)
+  if (!comment) throw new Error('Word comment definition not found')
+  const paragraphs = children(comment).filter(node => name(node) === 'w:p')
+  if (paragraphs.length !== 1) {
+    throw new Error('Word comment paragraph identity migration requires a single-paragraph classic comment')
+  }
+  const paragraph = paragraphs[0]
+  const existing = extensionAttribute(paragraph, 'paraId', PARA_ID_NS)
+  if (existing !== undefined) {
+    if (existing === paraId) return commentsXml
+    throw new Error('Word comment paragraph identity is already captured')
+  }
+  const paraIdOf = (node: XmlNode): string | undefined => {
+    const first = children(node).find(child => name(child) === 'w:p')
+    return first ? extensionAttribute(first, 'paraId', PARA_ID_NS) : undefined
+  }
+  if (part.comments.some(other => paraIdOf(other)?.toUpperCase() === paraId.toUpperCase())) {
+    throw new Error('Word comment paragraph identity already exists')
+  }
+  const original = raw(commentsXml, paragraph)
+  const opening = original.match(/^<(?:[^"'<>]|"[^"]*"|'[^']*')*>/)?.[0]
+  if (!opening || opening.endsWith('/>')) throw new Error('Word comment paragraph wrapper unavailable')
+  const w14 = declaredPrefix(part.root, PARA_ID_NS)
+  const declaration = w14 ? '' : ` xmlns:w14="${escapeXml(PARA_ID_NS_URI)}"`
+  const injected = opening.slice(0, -1) + ` ${w14 ?? 'w14'}:paraId="${paraId}"${declaration}>`
+  return commentsXml.slice(0, paragraph.startIndex!) + injected +
+    original.slice(opening.length) + commentsXml.slice(paragraph.endIndex! + 1)
+}
+
+/** The minimal modern-comments extension part created for a classic thread migration. */
+export function createCommentsExtendedPart(): string {
+  return `<w15:commentsEx xmlns:w15="${escapeXml(Array.from(COMMENTS_EXTENDED_NS)[0])}"/>`
+}
+
+/**
+ * Append the root thread entry for a bootstrapped classic comment to an
+ * existing `commentsExtended` payload, byte-precisely. Idempotent when the
+ * entry already exists; an unreadable part refuses.
+ */
+export function ensureWordCommentThreadEntry(commentsExtendedXml: string, paraId: string): string {
+  if (!isWordCommentParaId(paraId)) throw new Error('Invalid Word comment paragraph identity')
+  const threads = parseCommentsExtended(commentsExtendedXml)
+  if (threads === null) throw new Error('Invalid Word commentsExtended part')
+  if (threads.has(paraId)) return commentsExtendedXml
+  const root = parseXml(commentsExtendedXml).children.find(node => node.type === 'tag')!
+  const w15 = declaredPrefix(root, COMMENTS_EXTENDED_NS)
+  if (!w15) throw new Error('Word commentsExtended part lacks its namespace prefix')
+  return replaceElementContent(commentsExtendedXml, root,
+    children(root).map(node => raw(commentsExtendedXml, node)).join('') +
+    `<${w15}:commentEx ${w15}:paraId="${paraId}"/>`)
+}
+
 /** Append child XML inside an element's raw range (verbatim opening tag retained). */
 function appendInto(xml: string, node: XmlNode, added: string): string {
   const nodeRaw = raw(xml, node)
@@ -1570,4 +2678,51 @@ export function publishCommentsPart(parts: OoxmlZipPart[], commentsXml: string, 
   types.data = Buffer.from(appendInto(typesXml, typeRoot,
     `<${typePrefix}Override PartName="/${filename}" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml"/>`))
   return filename
+}
+
+/**
+ * Publish a brand-new `commentsExtended` part with collision-checked
+ * relationship and content-type entries (classic-thread migration). Refuses
+ * when a commentsExtended relationship already exists; existing parts are
+ * never modified or removed.
+ */
+export function publishCommentsExtendedPart(parts: OoxmlZipPart[], extendedXml: string, relationshipNamespace: string): string {
+  if (resolveCommentsExtendedPartName(parts) !== null) throw new Error('Word commentsExtended part already exists')
+  const types = parts.find(part => part.name === '[Content_Types].xml')
+  if (!types) throw new Error('Word commentsExtended publication requires package content types')
+  let relations = parts.find(part => part.name === 'word/_rels/document.xml.rels')
+  if (!relations) {
+    relations = { name: 'word/_rels/document.xml.rels', data: Buffer.from(`<Relationships xmlns="${REL_NS}"/>`) }
+    parts.push(relations)
+  }
+  const relRoot = parseXml(relations.data.toString('utf8')).children.find(node => node.type === 'tag')
+  const typeRoot = parseXml(types.data.toString('utf8')).children.find(node => node.type === 'tag')
+  if (!relRoot || !typeRoot) throw new Error('Invalid Word package metadata parts')
+  const relName = (relRoot as { name: string }).name
+  const relPrefix = relName.includes(':') ? relName.split(':')[0] + ':' : ''
+  const typeName = (typeRoot as { name: string }).name
+  const typePrefix = typeName.includes(':') ? typeName.split(':')[0] + ':' : ''
+  const ids = new Set(children(relRoot).filter(node => 'attribs' in node)
+    .map(node => (node as { attribs: Record<string, string> }).attribs.Id))
+  let filename = 'word/commentsExtended.xml'
+  let id = 'lexicon-comments-extended'
+  let counter = 0
+  while (parts.some(part => part.name === filename) || ids.has(id)) {
+    if (++counter > 10000) throw new Error('Word commentsExtended identifier budget exceeded')
+    filename = `word/lexicon-commentsExtended-${counter}.xml`
+    id = `lexicon-comments-extended-${counter}`
+  }
+  parts.push({ name: filename, data: Buffer.from(extendedXml) })
+  const relXml = relations.data.toString('utf8')
+  relations.data = Buffer.from(appendInto(relXml, relRoot,
+    `<${relPrefix}Relationship Id="${id}" Type="${escapeXml(relationshipNamespace)}/commentsExtended" Target="${escapeXml(filename.slice(5))}"/>`))
+  const typesXml = types.data.toString('utf8')
+  types.data = Buffer.from(appendInto(typesXml, typeRoot,
+    `<${typePrefix}Override PartName="/${filename}" ContentType="application/vnd.ms-word.commentsExtended+xml"/>`))
+  return filename
+}
+
+/** Number of top-level body blocks (the trusted block-list length). */
+export function wordDocumentBlockCount(documentXml: string): number {
+  return documentBlocks(documentXml).blocks.length
 }

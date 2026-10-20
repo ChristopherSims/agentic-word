@@ -550,7 +550,7 @@ describe('OOXML approval-applied save and restore matrix', () => {
       fixture.expectMutated(reimported)
     })
   }
-  it('never overwrites the original package on save and refuses a foreign derived blob', async () => {
+  it('refuses unrelated Save As destinations and forged metadata without changing the original', async () => {
     const root = await mkdtemp(join(tmpdir(), 'lexicon-workflow-guard-'))
     const fixture = categoryFixtures[0]
     const sourcePath = join(root, 'source.docx')
@@ -560,10 +560,14 @@ describe('OOXML approval-applied save and restore matrix', () => {
     const opened = await store.openFile(sourcePath)
     const mutated = structuredClone(opened.model!)
     fixture.mutate(mutated)
-    // Word preservation refuses to overwrite the existing source document.
-    await expect(store.saveFile(sourcePath, canonicalModelHTML(mutated),
+    // In-place saving the verified current source is allowed; Save As must
+    // still refuse an unrelated existing destination, even with equal bytes.
+    const foreignPath = join(root, 'existing.docx')
+    await writeFile(foreignPath, sourceBytes)
+    await expect(store.saveFile(foreignPath, canonicalModelHTML(mutated),
       { documentId: 'guard-doc', model: mutated, sourceFilePath: sourcePath })).rejects.toThrow(/overwrite/i)
     expect(await readFile(sourcePath)).toEqual(sourceBytes)
+    expect(await readFile(foreignPath)).toEqual(sourceBytes)
     // A failed export leaves no partial destination file behind.
     const forged = structuredClone(opened.model!) as any
     forged.attrs = forged.attrs ?? {}

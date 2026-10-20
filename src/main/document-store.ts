@@ -2,7 +2,8 @@ import { readFile, mkdir } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join, dirname, resolve } from 'path'
 import { atomicWriteFile } from './atomic-file'
-import { exportDocx } from './docx-export'
+// Legacy HTML-only export (bounded HTML subset → DOCX). See `exportLegacyHtmlOnlyDocx`.
+import { exportDocx as exportLegacyHtmlDocx } from './docx-export'
 import { loadSidecar, saveWithSidecar, prepareSidecarPublication } from './document-sidecar'
 import { canonicalModelHTML } from './canonical-model'
 import { analyzeDocxPackage } from './ooxml-preservation'
@@ -150,18 +151,27 @@ export class DocumentStore {
       const analysis = analyzeDocxPackage(bytes)
       if (!this.wordSources.has(this.pathKey(filePath)) && this.wordSources.size >= 32) throw new Error('Word source capacity exceeded')
       const baseline = sidecar?.version === 2 && sidecar.model ? structuredClone(sidecar.model) : importWordFidelity(bytes)
-      this.retainWordSource(filePath, analysis.sha256, baseline)
+      const modelHash = hashBytes(JSON.stringify(baseline))
+      const captured = this.wordSources.get(this.pathKey(filePath))
+      let derived = captured?.hash === analysis.sha256 && hashJson(captured.baseline) === modelHash ? captured.derived : undefined
       if (this.bindings && sidecar?.documentId) {
         // Re-capture only when the package or exact model changed, so an open
         // never rewrites a record that still holds valid derived bindings.
-        const modelHash = hashBytes(JSON.stringify(baseline))
         const existing = await this.bindings.load(sidecar.documentId).catch(() => undefined)
-        if (!existing || existing.packageHash !== analysis.sha256 || existing.modelHash !== modelHash) {
-          await this.bindings.capture(sidecar.documentId, new OoxmlPackage(bytes), baseline, analysis.sha256)
+        if (existing && existing.packageHash === analysis.sha256 && existing.modelHash === modelHash) {
+          const restored = await this.bindings.resolve(sidecar.documentId, { packageHash: analysis.sha256, modelHash })
+          if (restored.derived !== undefined && !isWordDerivedPublication(restored.derived)) {
+            throw new Error('Package binding derived publication is invalid; cannot safely reopen for editing')
+          }
+          derived = restored.derived as WordDerivedPublication | undefined
+        } else {
+          await this.bindings.capture(sidecar.documentId, new OoxmlPackage(bytes), baseline, analysis.sha256,
+            derived ? { derived } : {})
         }
       }
+      this.retainWordSource(filePath, analysis.sha256, baseline, derived)
       warnings.push(...analysis.warnings)
-      warnings.push('Original Word objects are preserved. Paragraph text, run marks, paragraph ordering and explicit page breaks support native OOXML edits; unsupported objects remain read-only. Save to a new filename.')
+      warnings.push('Original Word objects are preserved. Supported native edits can be saved to this document after source verification; unsupported objects remain read-only.')
       if (analysis.features.macros) warnings.push('Macro-bearing Word packages cannot be exported.')
       if (!sidecar) {
         this.currentFilePath = filePath
@@ -218,6 +228,21 @@ export class DocumentStore {
       } catch { throw new Error('Word package and canonical metadata were published, but restart binding capture failed. Reopen the saved document before editing further.') }
     }
     return receipt
+  }
+
+  /**
+   * Legacy compatibility boundary: fresh DOCX export from HTML-only content.
+   *
+   * Reached only for a brand-new destination with no canonical model and no
+   * captured Word package (see the fail-closed captured-source checks in
+   * `saveFileNow`). It uses the bounded legacy HTML→DOCX converter kept for
+   * approved CLI/HTML workflows; captured or source-bound Word content can
+   * never reach it, and it is never merged into — or substituted for — a
+   * captured package.
+   */
+  private async exportLegacyHtmlOnlyDocx(htmlContent: string): Promise<Buffer> {
+    console.warn('[document-store] Legacy HTML-only DOCX export used: no canonical model or captured Word package is available for this destination')
+    return exportLegacyHtmlDocx(htmlContent)
   }
 
   private async saveFileNow(filePath: string, htmlContent: string, snapshot?: DocumentSnapshot, assets?: AssetReadOptions): Promise<PublicationReceipt | undefined> {
@@ -292,6 +317,13 @@ export class DocumentStore {
         this.currentFilePath = filePath
         return receipt
       }
+      // ─── Fresh DOCX export (no captured package) ─────────────────────────
+      // Every branch above belongs to the captured-source path and fails
+      // closed: a selected `.docx` source that is no longer captured, a model
+      // that still references preserved source blocks, or an existing
+      // destination all refuse. Captured or source-bound Word content can
+      // therefore never reach the HTML-only fallback below; only a brand-new
+      // destination without any captured package does.
       if (snapshot?.sourceFilePath?.toLowerCase().endsWith('.docx')) throw new Error('Original Word source is no longer captured; reopen before saving')
       const sourceBound = (node: CanonicalNode): boolean =>
         node.type === 'wordPreservedBlock' || node.attrs?.wordBlock != null ||
@@ -300,7 +332,12 @@ export class DocumentStore {
       if (existsSync(filePath)) {
         throw new Error('DOCX conversion cannot safely overwrite an existing Word document. Save to a new filename or use HTML to preserve editable content.')
       }
-      const buffer = Buffer.from(snapshot?.model ? await exportCanonicalDocx(snapshot.model, { nativeComplexContent: true }) : await exportDocx(htmlContent))
+      const buffer = Buffer.from(snapshot?.model
+        // Canonical model: compiled by the native OOXML compiler.
+        ? await exportCanonicalDocx(snapshot.model, { nativeComplexContent: true })
+        // HTML-only snapshot: explicit legacy compatibility, never a fallback
+        // for captured source content.
+        : await this.exportLegacyHtmlOnlyDocx(htmlContent))
       const publishedBaseline = importWordFidelity(buffer)
       this.assertWordCapacity(filePath, publishedBaseline)
       const receipt = await this.publishWord(filePath, buffer, htmlContent, snapshot, createHash('sha256').update(buffer).digest('hex'))

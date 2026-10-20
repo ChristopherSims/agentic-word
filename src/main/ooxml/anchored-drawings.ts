@@ -100,7 +100,7 @@ function insertedAnchoredChild(node: ModelNode, previous: ModelNode | null): Mod
   return child
 }
 
-interface AxisDraft { align?: string; offsetEmu?: number }
+interface AxisDraft { align?: string; offsetEmu?: number; relativeFrom?: string }
 
 /** Bounded placement assembled from node attrs over an optional baseline. */
 function placementFromAttrs(attrs: Record<string, unknown> | undefined,
@@ -131,8 +131,8 @@ function placementFromAttrs(attrs: Record<string, unknown> | undefined,
       } else {
         base.offsetEmu = next.offsetEmu
       }
-      // relativeFrom is fixed at insertion and preserved by later edits.
-      base.relativeFrom = fallbackAxis?.relativeFrom ?? defaultRelative
+      if (next.relativeFrom !== undefined && !relatives.includes(next.relativeFrom)) throw new Error('Unsupported Word anchor reference')
+      base.relativeFrom = next.relativeFrom ?? fallbackAxis?.relativeFrom ?? defaultRelative
     } else if (fallbackAxis) {
       Object.assign(base, fallbackAxis)
     } else {

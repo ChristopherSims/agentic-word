@@ -7,10 +7,13 @@
 // Canonical live-editor operations on the open document are served by the
 // Live mode: --mode live --connection ABSOLUTE_PATH. The desktop app must first
 // explicitly enable a private document-bound local connection.
+//
+// Standalone `--doc` loading is an in-memory compatibility surface: `.docx`
+// input is parsed by the native WordprocessingML importer (no Mammoth/HTML
+// round-trip) and unsupported packages fail closed. The boundary lives in
+// `src/main/standalone-document-import.ts`.
 
 import * as readline from 'readline'
-import { readFileSync, statSync } from 'fs'
-import { extname } from 'path'
 import { SafeRegex } from './src/shared/safe-regex'
 import { mutateMcpDocument, mcpVisibleText } from './src/shared/mcp-document'
 import { validateToolArguments } from './src/shared/tool-validation'
@@ -273,20 +276,12 @@ if (docFlag >= 0) {
   const filePath = process.argv[docFlag + 1]
   try {
     if (!filePath) throw new Error('--doc requires a file path')
-    if (statSync(filePath).size > 32 * 1024 * 1024) throw new Error('Document input exceeds the 32 MB import limit')
-    const ext = extname(filePath).toLowerCase()
-    if (ext === '.docx') {
-      const mammoth = await import('mammoth')
-      const converted = await mammoth.convertToHtml({ buffer: readFileSync(filePath) })
-      documentContent = converted.value
-    } else if (ext === '.txt' || ext === '.md') {
-      const plain = readFileSync(filePath, 'utf8').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      documentContent = `<p>${plain.replace(/\r?\n/g, '<br>')}</p>`
-      if (ext === '.md') process.stderr.write('Markdown is imported as plain text in standalone MCP mode.\n')
-    } else {
-      documentContent = readFileSync(filePath, 'utf8')
-    }
-    if (documentContent.length > 2 * 1024 * 1024) throw new Error('Document exceeds the 2 MB standalone limit')
+    // Loaded lazily so the native importer graph is only pulled in when a
+    // document is actually passed.
+    const { loadStandaloneDocument } = await import('./src/main/standalone-document-import')
+    const document = loadStandaloneDocument(filePath)
+    for (const warning of document.warnings) process.stderr.write(`${warning}\n`)
+    documentContent = document.html
   } catch (error) {
     process.stderr.write(`Could not load document: ${(error as Error).message}\n`)
     process.exit(1)

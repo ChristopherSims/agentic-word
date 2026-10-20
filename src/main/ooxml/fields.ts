@@ -79,6 +79,12 @@ function blockContainer(xml: string): DocumentBlocks {
     container = bodies[0]
   } else if (name(root) === 'w:hdr' || name(root) === 'w:ftr') {
     container = root
+  } else if (name(root) === 'w:footnotes' || name(root) === 'w:endnotes') {
+    const noteTag = name(root) === 'w:footnotes' ? 'w:footnote' : 'w:endnote'
+    const notes = children(root).filter(node => name(node) === noteTag && Number(attribute(node, 'id')) >= 1)
+    const blocks = notes.flatMap(note => children(note).filter(node => (name(node) || node.type === 'comment') && name(node) !== 'w:sectPr'))
+    if (blocks.length > 10000) throw new Error('Word block limit exceeded')
+    return { blocks, prefix }
   } else {
     throw new Error('Word field import requires a document or header/footer story root')
   }
@@ -147,6 +153,21 @@ const isOn = (value: string | undefined): boolean => ['1', 'true', 'on'].include
  * Complex fields nest in real documents; nested instructions fold into the
  * outer field's verbatim instruction so nothing is interpreted.
  */
+/**
+ * Cached-result text of one node: `w:t` content in document order with
+ * `w:tab` mirrored as a tab character and `w:br`/`w:cr` as a newline, so a
+ * structured multi-entry cache (e.g. a default-tab TOC column) round-trips
+ * through the catalog exactly instead of silently dropping its separators.
+ */
+const cachedTextOf = (node: XmlNode): string =>
+  descendants(node).map(child => {
+    const tag = name(child)
+    if (tag === 'w:t') return text(child)
+    if (tag === 'w:tab') return '\t'
+    if (tag === 'w:br' || tag === 'w:cr') return '\n'
+    return ''
+  }).join('')
+
 function scanBlockFields(block: XmlNode): FieldScanEntry[] {
   const entries: FieldScanEntry[] = []
   const stack: ComplexFrame[] = []
@@ -156,7 +177,7 @@ function scanBlockFields(block: XmlNode): FieldScanEntry[] {
       entries.push({
         node, form: 'simple',
         instruction: attribute(node, 'instr') ?? '',
-        cached: descendants(node).filter(child => name(child) === 'w:t').map(text).join('') || null,
+        cached: cachedTextOf(node) || null,
         locked: isOn(attribute(node, 'fldLock'))
       })
       return
@@ -201,6 +222,16 @@ function scanBlockFields(block: XmlNode): FieldScanEntry[] {
     }
     if (tag === 'w:t' && stack.length && stack[stack.length - 1].separate) {
       stack[stack.length - 1].cached += text(node)
+      return
+    }
+    // Structured cache mirrors: tabs and line breaks inside a cached result
+    // (e.g. a multi-entry default-tab TOC) are display text, not markup.
+    if (tag === 'w:tab' && stack.length && stack[stack.length - 1].separate) {
+      stack[stack.length - 1].cached += '\t'
+      return
+    }
+    if ((tag === 'w:br' || tag === 'w:cr') && stack.length && stack[stack.length - 1].separate) {
+      stack[stack.length - 1].cached += '\n'
       return
     }
     for (const child of children(node)) walk(child)
@@ -277,7 +308,7 @@ function locateField(documentXml: string, fieldId: string):
 function isPlainCacheRun(node: XmlNode): boolean {
   if (name(node) !== 'w:r') return false
   return children(node).every(child =>
-    ['w:rPr', 'w:t'].includes(name(child)) || (child.type === 'text' && !child.data.trim()))
+    ['w:rPr', 'w:t', 'w:tab', 'w:br', 'w:cr'].includes(name(child)) || (child.type === 'text' && !child.data.trim()))
 }
 
 /** Siblings strictly between a complex field's separate and end markers. */
@@ -332,7 +363,7 @@ export function updateFieldCache(documentXml: string, fieldId: string, cached: s
   const { entry, field, prefix } = locateField(documentXml, fieldId)
   if (field.readOnly || field.kind === 'unknown') throw new Error('Word field is preserved read-only')
   const p = prefix ? prefix + ':' : ''
-  const cacheRun = (rPr: string) => `<${p}r>${rPr}<${p}t xml:space="preserve">${escapeXml(cached)}</${p}t></${p}r>`
+  const cacheRun = (rPr: string) => `<${p}r>${rPr}${cacheRunPayload(p, cached)}</${p}r>`
   if (entry.form === 'simple') {
     const node = entry.node
     const nodeRaw = raw(documentXml, node)
@@ -368,6 +399,19 @@ export function updateFieldCache(documentXml: string, fieldId: string, cached: s
   return documentXml.slice(0, region.separate.endIndex! + 1) +
     cacheRun(rPr ? raw(documentXml, rPr) : '') +
     documentXml.slice(region.end.startIndex!)
+}
+
+/**
+ * Run payload of a cached display string: text goes to `w:t` (space
+ * preserved), a tab becomes Word's own `<w:tab/>` and a newline a `<w:br/>`,
+ * so a structured multi-entry cache (Heading\tPage lines) round-trips through
+ * the import mirror exactly instead of being flattened into raw text.
+ */
+function cacheRunPayload(p: string, cached: string): string {
+  const parts = cached.split(/([\t\n])/).filter(part => part.length)
+  if (!parts.length) return `<${p}t/>`
+  return parts.map(part => part === '\t' ? `<${p}tab/>` : part === '\n' ? `<${p}br/>`
+    : `<${p}t xml:space="preserve">${escapeXml(part)}</${p}t>`).join('')
 }
 
 // ─── Safe native field authoring ───
@@ -417,9 +461,7 @@ function assertAppendableParagraph(block: XmlNode): void {
 
 function buildFieldXml(prefix: string, instruction: string, form: 'simple' | 'complex', cached: string): string {
   const p = prefix ? prefix + ':' : ''
-  const result = cached
-    ? `<${p}r><${p}t xml:space="preserve">${escapeXml(cached)}</${p}t></${p}r>`
-    : `<${p}r><${p}t/></${p}r>`
+  const result = cached ? `<${p}r>${cacheRunPayload(p, cached)}</${p}r>` : `<${p}r><${p}t/></${p}r>`
   if (form === 'simple') {
     return `<${p}fldSimple ${p}instr="${escapeXml(instruction)}">${result}</${p}fldSimple>`
   }

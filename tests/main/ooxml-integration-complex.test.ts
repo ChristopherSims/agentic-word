@@ -339,6 +339,8 @@ describe('annotation catalog integration', () => {
     const baseline = importWordFidelity(bytes) as any
     const next = clone(baseline)
     next.attrs.wordAnnotations.comments[0].text = 'Rewritten comment'
+    // Plain text edits drop the canonical body claim; publication recaptures it.
+    delete next.attrs.wordAnnotations.comments[0].body
     const output = exportWordFidelity(bytes, baseline, next)
     expect(part(output, 'word/document.xml')).toEqual(part(bytes, 'word/document.xml'))
     expect(part(output, 'word/comments.xml').toString()).toContain('Rewritten comment')
@@ -348,6 +350,7 @@ describe('annotation catalog integration', () => {
     // Consecutive edit from the reimported baseline.
     const again = clone(reimported)
     again.attrs.wordAnnotations.comments[0].text = 'Second edit'
+    delete again.attrs.wordAnnotations.comments[0].body
     const output2 = exportWordFidelity(output, reimported, again)
     expect(part(output2, 'word/comments.xml').toString()).toContain('Second edit')
   })

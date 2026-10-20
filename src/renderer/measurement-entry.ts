@@ -1,6 +1,9 @@
 import DOMPurify from 'dompurify'
 import { isWordPageLayout } from '../shared/word-formatting'
 import { canonicalLayoutSections } from './utils/ooxml-layout-canonical'
+import { wordStylesChecksum } from './utils/word-body-tab-layout'
+import { isWordBodyTabDefaults } from '../shared/word-body-tab-defaults'
+import { isWordBodyTabDecimalProfile } from '../shared/word-body-tab-decimal'
 import { DOCUMENT_PRINT_CSS } from './utils/document-pagination'
 import { buildOoxmlPrintDocument, paginateOoxmlSections } from './utils/ooxml-print'
 import { projectNativeEndnotes, projectNativeNoteNumbers } from './utils/native-note-projection'
@@ -9,6 +12,8 @@ import {
   buildMeasuredAnchorIndex, createMeasurementEnvelope, digestAnchorIndex, findUnplacedAnchors,
   isTrustedMeasurement, type TrustedMeasurementEnvelope
 } from './utils/ooxml-measured-anchor-index'
+import type { WordNumberingLayoutProjection } from '../shared/word-numbering-layout'
+import { applyMeasuredChapterLabels } from './utils/measured-numbering-layout'
 
 interface MeasurementRequest {
   html: string
@@ -31,6 +36,7 @@ async function measure(request: MeasurementRequest): Promise<TrustedMeasurementE
     const style = /^(?:Heading|heading)\s?([1-9])$/.exec(heading.getAttribute('data-word-style') ?? '')
     const tag = /^h([1-6])$/i.exec(heading.tagName)
     const level = style ? Number(style[1]) : tag ? Number(tag[1]) : null
+    if (heading.hasAttribute('data-word-measured-id')) return
     if (level === null) return
     heading.setAttribute('data-word-measured-heading', String(level))
     headingOrdinal++
@@ -49,12 +55,18 @@ async function measure(request: MeasurementRequest): Promise<TrustedMeasurementE
       throw new Error('External measurement style refused')
     }
   }
+  const numbering = request.attrs.wordNumberingLayout as WordNumberingLayoutProjection | undefined
   projectNativeEndnotes(parsed.body, request.attrs.wordNotes)
-  projectNativeNoteNumbers(parsed.body, request.attrs.wordNotes)
-  const adapted = canonicalLayoutSections(parsed.body.innerHTML, request.attrs.wordPageLayout, request.attrs.wordSections)
+  projectNativeNoteNumbers(parsed.body, request.attrs.wordNotes, !!numbering)
+  const adapted = canonicalLayoutSections(parsed.body.innerHTML, request.attrs.wordPageLayout, request.attrs.wordSections, numbering,
+    { rootStylesChecksum: wordStylesChecksum(request.attrs.wordStyles),
+      rootTabDefaults: isWordBodyTabDefaults(request.attrs.wordBodyTabDefaults) ? request.attrs.wordBodyTabDefaults : null,
+      rootDecimalProfile: isWordBodyTabDecimalProfile(request.attrs.wordBodyTabDecimalProfile)
+        ? request.attrs.wordBodyTabDecimalProfile : null })
   const run = async () => {
     const result = await paginateOoxmlSections({
       sections: adapted.sections, css: DOCUMENT_PRINT_CSS,
+      noteNumbering: numbering?.notePolicies,
       evenAndOddHeaders: (request.attrs.wordStories as { evenAndOddHeaders?: boolean } | null)?.evenAndOddHeaders === true
     })
     result.warnings.push(...adapted.warnings)
@@ -75,6 +87,7 @@ async function measure(request: MeasurementRequest): Promise<TrustedMeasurementE
         throw new Error('Measurement image decode failed')
       }
       const positions = measureAnchorPositionsInPrintDocument(mount, result)
+      if (numbering) applyMeasuredChapterLabels(result, numbering, positions)
       const index = buildMeasuredAnchorIndex(result, { sections: adapted.sections, positions })
       if (findUnplacedAnchors(index, { sections: adapted.sections }).length) {
         throw new Error('Trusted layout left declared anchors unplaced')

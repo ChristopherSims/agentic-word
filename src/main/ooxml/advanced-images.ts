@@ -60,7 +60,7 @@
  *   separately for the publication sidecar.
  */
 import { createHash, randomUUID } from 'crypto'
-import { children, name, raw, escapeXml, assertXmlText, parseXml, namespace, type XmlNode } from './xml'
+import { attribute, children, name, raw, escapeXml, assertXmlText, parseXml, namespace, type XmlNode } from './xml'
 import {
   emuToPixels, pixelsToEmu, isWordImageSize, isWordImageParagraph, isWordAnchorEdit,
   wordAnchorSafeWraps, wordWrapTexts, WORD_RUN_MARK, isWordRunMark, isWordMixedParagraphPublication,
@@ -256,7 +256,7 @@ export function importMixedImageParagraph(block: XmlNode, index: number, ctx: Im
   }
 }
 
-interface PositionValue { align?: string; offsetEmu?: number }
+interface PositionValue { align?: string; offsetEmu?: number; relativeFrom?: string }
 
 /** Extract a bounded position model from a wp:positionH/wp:positionV element. */
 function positionValue(element: XmlNode | undefined, horizontal: boolean): PositionValue | null | undefined {
@@ -323,7 +323,17 @@ function drawingReplacements(documentXml: string, drawing: ParsedDrawing, change
   cx?: number; cy?: number; alt?: string | null; anchor?: WordAnchorEdit
 }): XmlReplacement[] {
   const replacements: XmlReplacement[] = []
-  const openTag = (node: XmlNode) => raw(documentXml, node).match(/^<[^>]+>/)![0]
+  const openTag = (node: XmlNode): string => {
+    const xml = raw(documentXml, node)
+    let quote: string | null = null
+    for (let index = 1; index < xml.length; index++) {
+      const char = xml[index]
+      if (quote) { if (char === quote) quote = null }
+      else if (char === '"' || char === "'") quote = char
+      else if (char === '>') return xml.slice(0, index + 1)
+    }
+    throw new Error('Word drawing opening tag range unavailable')
+  }
   if (change.cx !== undefined || change.cy !== undefined) {
     const cx = change.cx ?? drawing.widthEmu, cy = change.cy ?? drawing.heightEmu
     for (const target of [drawing.extent, drawing.graphicExtent]) {
@@ -424,7 +434,33 @@ function drawingReplacements(documentXml: string, drawing: ParsedDrawing, change
       const inner = edit.align !== undefined
         ? `<${prefix}align>${edit.align}</${prefix}align>`
         : `<${prefix}posOffset>${edit.offsetEmu}</${prefix}posOffset>`
-      const opening = openTag(element)
+      let opening = openTag(element)
+      if (edit.relativeFrom !== undefined) {
+        const positions = elements(drawing.anchor).filter(node => {
+          const info = nsName(node)
+          return info.local === axis && info.uri === nsName(element).uri
+        })
+        if (positions.length !== 1) throw new Error('Word anchor position reference is ambiguous')
+        const simplePos = 'attribs' in drawing.anchor ? drawing.anchor.attribs.simplePos : undefined
+        if (simplePos !== undefined && !['0', 'false', 'off'].includes(simplePos)) {
+          throw new Error('Word simple-position anchors do not support reference edits')
+        }
+        // Preserve the captured opening tag, including quote style and extension
+        // attributes. Only the explicitly authored reference is replaced.
+        let references = 0
+        opening = opening.replace(/(\s+)([^\s=/>]+)(\s*=\s*)(["'])([\s\S]*?)\4/g,
+          (match, space, key, equals, quote) => {
+            if (key !== 'relativeFrom') return match
+            references++
+            return `${space}${key}${equals}${quote}${edit.relativeFrom}${quote}`
+          })
+        if (references > 1) throw new Error('Word anchor position reference is ambiguous')
+        if (!references && 'attribs' in element && element.attribs.relativeFrom !== undefined) {
+          throw new Error('Word anchor reference range unavailable')
+        } else if (!references) {
+          opening = opening.replace(/>$/, ` relativeFrom="${edit.relativeFrom}">`)
+        }
+      }
       replacements.push({ start: element.startIndex!, end: element.endIndex! + 1,
         value: `${opening}${inner}</${element.name}>` })
     }
@@ -557,6 +593,27 @@ function parseEffectList(effectLst: XmlNode): WordDrawingEffects | null {
     return null
   }
   return isWordDrawingEffects(effects) ? effects : null
+}
+
+/** Unknown visual effects are source-preserved, never silently omitted in print. */
+export function assertBodyDrawingEffectsPreview(root: XmlNode): void {
+  const visit = (node: XmlNode) => {
+    const info = nsName(node)
+    if (DRAWING_ML.has(info.uri) && ((info.local === 'effectRef' && attribute(node, 'idx') !== '0') ||
+        (info.local === 'blip' && elements(node).some(child => nsName(child).local !== 'extLst')))) {
+      throw new Error('Unmodeled drawing effects are preserved; preview refuses')
+    }
+    if (DRAWING_ML.has(info.uri) && ['effectLst', 'effectDag'].includes(info.local) && elements(node).length) {
+      let anchored = false
+      for (let parent = node.parent as XmlNode | null; parent; parent = parent.parent as XmlNode | null) {
+        const owner = nsName(parent)
+        if (owner.local === 'anchor' && /wordprocessingDrawing$/.test(owner.uri)) anchored = true
+      }
+      if (!anchored || info.local !== 'effectLst' || !parseEffectList(node)) throw new Error('Unmodeled drawing effects are preserved; preview refuses')
+    }
+    children(node).forEach(visit)
+  }
+  visit(root)
 }
 
 /** Element name prefix (without colon); null when unprefixed. */
@@ -698,9 +755,11 @@ function structuralExtrasOf(child: ModelNode, prior: ModelNode): WordAnchoredStr
     throw new Error('Invalid Word authored polygon wrap')
   }
   if (fxChanged && fx != null && !isWordDrawingEffects(fx)) throw new Error('Invalid Word drawing effects')
+  const priorPoly = prior.attrs?.wordWrapPolygon as WordAuthoredPolygonWrap | null | undefined
   const authored = polyChanged && poly ? (poly as WordAuthoredPolygonWrap) : null
-  const priorWrap = String(prior.attrs?.wrap || 'square')
-  const nextWrap = authored ? authored.wrap : String(child.attrs?.wrap ?? priorWrap)
+  const priorWrap = String(priorPoly?.wrap || prior.attrs?.wrap || 'square')
+  const nextWrap = authored ? authored.wrap
+    : String((poly as WordAuthoredPolygonWrap | null | undefined)?.wrap ?? child.attrs?.wrap ?? priorWrap)
   if (!polyChanged && !fxChanged) {
     if ((POLYGON_WRAPS as readonly string[]).includes(priorWrap) &&
       !(POLYGON_WRAPS as readonly string[]).includes(nextWrap)) {
@@ -862,7 +921,10 @@ function anchorEditDiff(child: ModelNode, prior: ModelNode, drawing: ParsedDrawi
       if (!nextPos || (nextPos.align === undefined) === (nextPos.offsetEmu === undefined)) {
         throw new Error('Word anchor position edits require exactly one of align or offsetEmu')
       }
-      const value = nextPos.align !== undefined ? { align: nextPos.align } : { offsetEmu: nextPos.offsetEmu! }
+      const value = {
+        ...(nextPos.align !== undefined ? { align: nextPos.align } : { offsetEmu: nextPos.offsetEmu! }),
+        ...(nextPos.relativeFrom !== undefined ? { relativeFrom: nextPos.relativeFrom } : {})
+      }
       if (axis === 'positionH') edit.positionH = value as WordAnchorEdit['positionH']
       else edit.positionV = value as WordAnchorEdit['positionV']
     }
@@ -877,7 +939,7 @@ function anchorEditDiff(child: ModelNode, prior: ModelNode, drawing: ParsedDrawi
 function compileAnchoredRun(documentXml: string, child: ModelNode, prior: ModelNode,
   drawingNode: XmlNode, drawing: ParsedDrawing, ctx: ImagePackageContext,
   replacements: XmlReplacement[], priorBinding?: WordAnchoredRunImage,
-  structural = false): WordAnchoredRunImage {
+  structural = true): WordAnchoredRunImage {
   const now = child.attrs?.wordAnchorRun as WordAnchoredRunImage | undefined
   const before = prior.attrs?.wordAnchorRun as WordAnchoredRunImage | undefined
   if (!now || !before || now.relationshipId !== before.relationshipId || now.partName !== before.partName ||

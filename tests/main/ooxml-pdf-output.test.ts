@@ -1,9 +1,28 @@
 import { describe, expect, it, vi } from 'vitest'
-vi.mock('electron', () => ({ BrowserWindow: vi.fn(), session: {} }))
-import { validateMeasuredPrintHtml } from '../../src/main/ooxml/pdf-output'
+const loadURL = vi.hoisted(() => vi.fn(async (_url: string) => undefined))
+vi.mock('electron', () => ({
+  BrowserWindow: class {
+    loadURL = loadURL
+    webContents = {
+      setWindowOpenHandler: vi.fn(), on: vi.fn(),
+      executeJavaScript: vi.fn(async () => undefined),
+      printToPDF: vi.fn(async () => Buffer.from('%PDF-'))
+    }
+    destroy = vi.fn()
+  },
+  session: { fromPartition: vi.fn(() => ({ webRequest: { onBeforeRequest: vi.fn() } })) }
+}))
+import { renderMeasuredPdf, validateMeasuredPrintHtml } from '../../src/main/ooxml/pdf-output'
 import { buildOoxmlPrintDocument } from '../../src/renderer/utils/ooxml-print'
 
 describe('measured PDF input boundary', () => {
+  it('declares UTF-8 and preserves non-ASCII text at the isolated PDF load boundary', async () => {
+    const html = '<div class="sheet">† ‡ Αθήνα مرحبا 日本語</div>'
+    await renderMeasuredPdf(html)
+    const url = loadURL.mock.calls.at(-1)![0]
+    expect(url).toMatch(/^data:text\/html;charset=utf-8;base64,/)
+    expect(Buffer.from(url.split(',')[1], 'base64').toString('utf8')).toBe(html)
+  })
   it('accepts the real measured print assembler output', () => {
     const html = buildOoxmlPrintDocument({ pages: [{ index: 0, sectionIndex: 0, flowIndex: 0, columnIndex: 0, footnoteIds: [] }],
       flows: [{ geometryPx: { width: 816, height: 1056, top: 96, bottom: 96, left: 96, right: 96, header: 48, footer: 48 },
