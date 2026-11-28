@@ -171,7 +171,7 @@ export class DocumentStore {
       }
       this.retainWordSource(filePath, analysis.sha256, baseline, derived)
       warnings.push(...analysis.warnings)
-      warnings.push('Original Word objects are preserved. Supported native edits can be saved to this document after source verification; unsupported objects remain read-only.')
+      warnings.push('Word formatting and objects are preserved. You can edit and save normally; any unsupported Word elements will stay locked and untouched.')
       if (analysis.features.macros) warnings.push('Macro-bearing Word packages cannot be exported.')
       if (!sidecar) {
         this.currentFilePath = filePath
