@@ -373,8 +373,8 @@ export const MenuBar: React.FC = () => {
   }
 
   const handleStartTutorial = () => {
-    useAppStore.getState().setTutorialMode(true)
-    useAppStore.getState().addToast('info', 'Tutorial mode started. Follow the steps to learn WordApp basics.')
+    useAppStore.getState().setTutorialMode(true, 'intro')
+    useAppStore.getState().addToast('info', 'Tutorial mode started. Follow the steps to learn Lexicon basics.')
     setHelpMenuAnchor(null)
   }
 

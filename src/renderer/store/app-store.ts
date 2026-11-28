@@ -527,6 +527,7 @@ interface AppState {
   helpPanelOpen: boolean
   helpPanelView: 'tutorials' | 'faq' | 'resources' | 'highlights'
   tutorialMode: boolean
+  tutorialId: string
   tutorialCurrentStep: number
   featureHighlightsShown: string[] // array of feature IDs that have been shown
   featureHighlightsOpen: boolean
@@ -892,7 +893,8 @@ interface AppState {
   // v0.4.6: Help System Actions
   setHelpPanelOpen: (open: boolean) => void
   setHelpPanelView: (view: AppState['helpPanelView']) => void
-  setTutorialMode: (enabled: boolean) => void
+  setTutorialMode: (enabled: boolean, tutorialId?: string) => void
+  setTutorialId: (id: string) => void
   setTutorialCurrentStep: (step: number) => void
   markFeatureHighlightShown: (featureId: string) => void
   setFeatureHighlightsOpen: (open: boolean) => void
@@ -1396,6 +1398,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   helpPanelOpen: false,
   helpPanelView: 'tutorials',
   tutorialMode: false,
+  tutorialId: 'intro',
   tutorialCurrentStep: 0,
   featureHighlightsShown: [],
   featureHighlightsOpen: false,
@@ -2291,7 +2294,12 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   // v0.4.6: Help System actions
   setHelpPanelOpen: (open) => set({ helpPanelOpen: open }),
   setHelpPanelView: (view) => set({ helpPanelView: view }),
-  setTutorialMode: (enabled) => set({ tutorialMode: enabled }),
+  setTutorialMode: (enabled, tutorialId) => set((s) => ({
+    tutorialMode: enabled,
+    tutorialId: tutorialId ?? s.tutorialId,
+    tutorialCurrentStep: enabled ? 0 : s.tutorialCurrentStep
+  })),
+  setTutorialId: (id) => set({ tutorialId: id, tutorialCurrentStep: 0 }),
   setTutorialCurrentStep: (step) => set({ tutorialCurrentStep: step }),
   markFeatureHighlightShown: (featureId) => set((s) => ({
     featureHighlightsShown: [...new Set([...s.featureHighlightsShown, featureId])]

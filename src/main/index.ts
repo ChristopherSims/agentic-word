@@ -2181,10 +2181,22 @@ function getResourcePath(subpath: string): string {
   }
 }
 
+function getDocsDirectory(): string {
+  const candidates = is.dev
+    ? [join(__dirname, '../../docs'), getResourcePath('help')]
+    : [join(process.resourcesPath, 'docs'), join(__dirname, '../../docs'), getResourcePath('help')]
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+  return candidates[0]
+}
+
 // Documentation IPC handlers
 ipcMain.handle('docs-list', wrapIpcHandler(async () => {
   try {
-    const docsDir = getResourcePath('help')
+    const docsDir = getDocsDirectory()
     console.log('[docs-list] Loading from:', docsDir)
     
     if (!existsSync(docsDir)) {
@@ -2205,6 +2217,7 @@ ipcMain.handle('docs-list', wrapIpcHandler(async () => {
           .join(' ')
         return { id: name, title, filename: f }
       })
+      .sort((a, b) => a.title.localeCompare(b.title))
     
     console.log('[docs-list] Returning docs:', docs.length)
     return { success: true, docs }
@@ -2224,16 +2237,16 @@ ipcMain.handle('docs-read', wrapIpcHandler(async (_e, filename: string) => {
     }
     
     // Validate filename: only permit known chars, reject path traversal
-    const HELP_BASE = getResourcePath('help')
+    const DOCS_BASE = resolve(getDocsDirectory())
 
     if (!/^[a-z0-9][a-z0-9\-_.]*\.[a-z0-9]+$/i.test(filename)) {
       throw new Error(`Invalid filename format: ${filename}`)
     }
 
-    const filePath = resolve(HELP_BASE, filename)
+    const filePath = resolve(DOCS_BASE, filename)
 
-    // Ensure resolved path stays within the help directory
-    if (!filePath.startsWith(HELP_BASE + sep) && filePath !== HELP_BASE) {
+    // Ensure resolved path stays within the docs directory
+    if (!filePath.startsWith(DOCS_BASE + sep) && filePath !== DOCS_BASE) {
       throw new Error(`Path traversal detected: ${filename}`)
     }
     console.log('[docs-read] Filename:', filename)

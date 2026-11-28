@@ -35,6 +35,10 @@ asarUnpack:
 # the directory contains a tracked .gitkeep so this entry never breaks a build
 # that didn't bundle a runtime (the app then falls back to system Python).
 extraResources:
+  - from: docs
+    to: docs
+    filter:
+      - '*.md'
   - from: native/mnesis-worker
     to: mnesis-worker
     filter:

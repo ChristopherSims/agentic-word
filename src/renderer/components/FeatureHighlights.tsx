@@ -22,49 +22,33 @@ export const FeatureHighlights: FC = () => {
 
   const features: Feature[] = [
     {
-      id: 'v0.4.5-collab',
-      version: '0.4.5',
-      title: 'Collaboration 2.0',
+      id: 'v0.7.5-ooxml',
+      version: '0.7.5',
+      title: 'Native OOXML Backend',
       category: 'new',
-      description: 'Real-time multi-user editing with conflict resolution and activity timeline',
+      description: 'Source-pinned DOCX editing, style/theme inheritance, body tabs, and rich section stories',
       details: [
-        'Live collaboration with cursor sharing',
-        'Conflict detection and resolution',
-        'Edit history with full attribution',
-        '@mention support in comments',
-        'Document snapshots for version history'
+        'Byte-preserving DOCX saves for untouched package parts',
+        'Explicit body tab stops (left, center, right, decimal, bar) and leaders',
+        'Multi-section headers/footers with link/unlink and rich story editing',
+        'Canonical rich comments and nested tracked-revision review',
+        'Measured Print Preview with explicit layout-fit gating'
       ],
-      icon: '👥'
+      icon: '📄'
     },
     {
-      id: 'v0.4.6-help',
-      version: '0.4.6',
-      title: 'Documentation & Help System',
-      category: 'new',
-      description: 'Interactive tutorials, FAQ, and contextual help',
-      details: [
-        'Interactive step-by-step tutorials',
-        'Comprehensive FAQ section',
-        'Developer resources and API docs',
-        'Context-sensitive help',
-        'Keyboard shortcuts reference'
-      ],
-      icon: '📚'
-    },
-    {
-      id: 'v0.4.5-comments',
-      version: '0.4.5',
-      title: 'Enhanced Comments',
+      id: 'v0.7.5-agent-vcs',
+      version: '0.7.5',
+      title: 'AI Agent, MCP & Git-Backed VCS',
       category: 'improved',
-      description: 'Better commenting with @mentions and thread management',
+      description: 'Review-first AI editing, local memory controls, and per-document Git history',
       details: [
-        '@mention teammates for feedback',
-        'Reply attribution with timestamps',
-        'Comment permissions (private/shared)',
-        'Thread resolution tracking',
-        'Mention notifications'
+        'Structured agent proposals reviewed before modifying the document',
+        'Live and standalone local MCP support for external agents',
+        'Git-backed commits, branches, unified diffs, and package restore',
+        'Ordered crash-recovery log for unsaved edits'
       ],
-      icon: '💬'
+      icon: '🤖'
     }
   ]
 
@@ -112,7 +96,7 @@ export const FeatureHighlights: FC = () => {
     <Dialog open={featureHighlightsOpen} onClose={handleClose} fullWidth sx={{ maxWidth: "sm" }}>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
         <StarIcon sx={{ color: 'warning.main' }} />
-        What's New in WordApp {currentFeature.version}
+        What's New in Lexicon {currentFeature.version}
       </DialogTitle>
 
       <DialogContent sx={{ pt: 2 }}>

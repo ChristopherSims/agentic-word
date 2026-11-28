@@ -28,8 +28,8 @@ export const HelpMenu: FC = () => {
 
   const handleStartTutorial = () => {
     setHelpPanelOpen(false)
-    setTutorialMode(true)
-    addToast('info', 'Tutorial mode started. Follow the steps to learn WordApp basics.')
+    setTutorialMode(true, 'intro')
+    addToast('info', 'Tutorial mode started. Follow the steps to learn Lexicon basics.')
     handleClose()
   }
 

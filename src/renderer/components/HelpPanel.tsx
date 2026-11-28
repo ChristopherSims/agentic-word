@@ -1,11 +1,12 @@
 import React, { type FC } from 'react'
-import { Box, Typography, Tabs, Tab, IconButton, TextField, List, ListItem, ListItemText, Divider, Chip, Stack, Link, Button, Dialog, DialogTitle, DialogContent } from '@mui/material'
+import { Box, Typography, Tabs, Tab, IconButton, TextField, List, ListItem, Chip, Stack, Button, Dialog, DialogTitle, DialogContent } from '@mui/material'
 import CloseIcon from '@mui/icons-material/Close'
 import SearchIcon from '@mui/icons-material/Search'
 import PlayArrowIcon from '@mui/icons-material/PlayArrow'
 import ExpandIcon from '@mui/icons-material/OpenInNew'
 import { useAppStore } from '../store/app-store'
 import { DocumentationPanel } from './DocumentationPanel'
+import { TUTORIAL_LIST } from './TutorialMode'
 
 export const HelpPanel: FC = () => {
   const { helpPanelOpen, helpPanelView, setHelpPanelOpen, setHelpPanelView, setTutorialMode } = useAppStore()
@@ -14,33 +15,54 @@ export const HelpPanel: FC = () => {
 
   if (!helpPanelOpen) return null
 
-  const tutorials = [
-    { id: 'intro', title: 'Getting Started', duration: '5 min', description: 'Learn the basics of WordApp' },
-    { id: 'editing', title: 'Document Editing', duration: '3 min', description: 'Master text editing features' },
-    { id: 'collab', title: 'Real-Time Collaboration', duration: '4 min', description: 'Work together with others' },
-    { id: 'vcs', title: 'Version Control', duration: '6 min', description: 'Track document history' },
-    { id: 'export', title: 'Export & Share', duration: '3 min', description: 'Export to multiple formats' }
-  ]
-
   const faqs = [
-    { q: 'How do I save my document?', a: 'Use Ctrl+S or File → Save to save your work.' },
-    { q: 'Can I collaborate with others?', a: 'Yes! Open View → Collaboration to invite others or join a session.' },
-    { q: 'What formats can I export to?', a: 'WordApp supports PDF, EPUB, LaTeX, RTF, CSV, and more.' },
-    { q: 'How do I enable dark mode?', a: 'Go to Settings → Appearance and select your preferred theme.' },
-    { q: 'Is there a mobile version?', a: 'Mobile support is planned for a future release.' }
+    {
+      q: 'How do I save my document?',
+      a: 'Use Ctrl+S or File → Save to save your work. Native .docx files preserve original package bytes for untouched parts, and an ordered recovery log protects unsaved edits.'
+    },
+    {
+      q: 'Does Lexicon preserve Word (.docx) formatting?',
+      a: 'Yes. Lexicon uses a source-pinned OOXML backend that preserves styles, themes, body tabs, headers/footers, comments, tracked changes, and unsupported XML parts instead of flattening them.'
+    },
+    {
+      q: 'How do I edit headers, footers, or section stories?',
+      a: 'Open Print Preview and click Section stories… to manage default, first-page, and even-page headers/footers, link or unlink sections, and edit rich story content through canonical review.'
+    },
+    {
+      q: 'How does the AI Agent work with my document?',
+      a: 'Open the Agent workspace to draft or revise text. Agent edits are proposed for review before modifying your document, and Lexicon also supports local MCP connections for external agents.'
+    },
+    {
+      q: 'How does version control (VCS) work?',
+      a: 'Lexicon tracks document history in a local Git repository per document. Open View → VCS to commit snapshots, create branches, compare diffs, and restore earlier revisions.'
+    },
+    {
+      q: 'What formats can I export to?',
+      a: 'Lexicon saves natively to .docx and exports to PDF, HTML, Markdown, EPUB, LaTeX, RTF, and more via File → Export.'
+    },
+    {
+      q: 'How do I enable dark mode or change themes?',
+      a: 'Go to Settings → Appearance to switch between Paper, Graphite, and custom themes.'
+    }
   ]
 
   const resources = [
-    { title: 'User Guide', url: 'https://github.com/ChristopherSims/agentic-word/docs', icon: '📖' },
-    { title: 'API Documentation', url: 'https://github.com/ChristopherSims/agentic-word/api-docs', icon: '⚙️' },
-    { title: 'Plugin Development', url: 'https://github.com/ChristopherSims/agentic-word/plugin-guide', icon: '🔌' },
-    { title: 'Troubleshooting', url: 'https://github.com/ChristopherSims/agentic-word/troubleshooting', icon: '🆘' },
+    { title: 'Repository & README', url: 'https://github.com/ChristopherSims/agentic-word', icon: '📖' },
+    { title: 'OOXML Compatibility Matrix', url: 'https://github.com/ChristopherSims/agentic-word/blob/master/docs/ooxml-compatibility-matrix.md', icon: '📄' },
+    { title: 'Live Editor MCP Guide', url: 'https://github.com/ChristopherSims/agentic-word/blob/master/docs/live-editor-mcp.md', icon: '🔌' },
+    { title: 'Changelog (v0.7.5)', url: 'https://github.com/ChristopherSims/agentic-word/blob/master/CHANGELOG.md', icon: '📝' },
     { title: 'GitHub Issues', url: 'https://github.com/ChristopherSims/agentic-word/issues', icon: '🐛' }
   ]
 
-  const filteredTutorials = tutorials.filter(t => t.title.toLowerCase().includes(searchQuery.toLowerCase()) || t.description.toLowerCase().includes(searchQuery.toLowerCase()))
-  const filteredFaqs = faqs.filter(f => f.q.toLowerCase().includes(searchQuery.toLowerCase()) || f.a.toLowerCase().includes(searchQuery.toLowerCase()))
-  const filteredResources = resources.filter(r => r.title.toLowerCase().includes(searchQuery.toLowerCase()))
+  const q = searchQuery.toLowerCase()
+  const filteredTutorials = TUTORIAL_LIST.filter(t => t.title.toLowerCase().includes(q) || t.description.toLowerCase().includes(q))
+  const filteredFaqs = faqs.filter(f => f.q.toLowerCase().includes(q) || f.a.toLowerCase().includes(q))
+  const filteredResources = resources.filter(r => r.title.toLowerCase().includes(q))
+
+  const handleOpenTutorial = (id: string) => {
+    setHelpPanelOpen(false)
+    setTutorialMode(true, id)
+  }
 
   return (
     <Dialog
@@ -57,13 +79,13 @@ export const HelpPanel: FC = () => {
           mt: 2,
           display: 'flex',
           flexDirection: 'column',
-        }, maxWidth: "sm",
+        }, maxWidth: 'sm',
       }}
     >
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', gap: 1, py: 1, px: 2 }}>
         <Typography variant="subtitle2" sx={{ fontWeight: 600, mr: 'auto' }}>
           <Box component="span" sx={{ px: 1, py: 0.25, borderRadius: 0.75, bgcolor: 'var(--accent-muted)', color: 'var(--accent)', border: 1, borderColor: 'var(--accent)', fontSize: '0.8rem', mr: 1 }}>Help</Box>
-          Help & Documentation
+          Lexicon Help & Documentation
         </Typography>
         <IconButton onClick={() => setHelpPanelOpen(false)} sx={{ p: 1 }}><CloseIcon /></IconButton>
       </DialogTitle>
@@ -75,25 +97,25 @@ export const HelpPanel: FC = () => {
         </Box>
       </Box>
 
-      <Tabs value={helpPanelView} onChange={(_, view) => setHelpPanelView(view)} variant="fullWidth" sx={{ borderBottom: 1, borderColor: 'divider', px: 2 }}>
+      <Tabs value={helpPanelView === 'highlights' ? 'tutorials' : helpPanelView} onChange={(_, view) => setHelpPanelView(view)} variant="fullWidth" sx={{ borderBottom: 1, borderColor: 'divider', px: 2 }}>
         <Tab label="Tutorials" value="tutorials" sx={{ fontSize: 12, textTransform: 'none' }} />
         <Tab label="FAQ" value="faq" sx={{ fontSize: 12, textTransform: 'none' }} />
         <Tab label="Resources" value="resources" sx={{ fontSize: 12, textTransform: 'none' }} />
       </Tabs>
 
       <Box sx={{ px: 2, py: 1 }}>
-        <Button size="small" variant="contained" endIcon={<ExpandIcon sx={{ fontSize: 14 }} />} onClick={() => setDocsPanelOpen(true)} fullWidth disabled sx={{ textTransform: 'none', fontSize: 12, py: 0.75 }}>
-          View Full Documentation (Coming Soon)
+        <Button size="small" variant="contained" endIcon={<ExpandIcon sx={{ fontSize: 14 }} />} onClick={() => setDocsPanelOpen(true)} fullWidth sx={{ textTransform: 'none', fontSize: 12, py: 0.75 }}>
+          View Full Documentation
         </Button>
       </Box>
 
       <DialogContent sx={{ flex: 1, overflow: 'auto', p: 2, minHeight: 0 }}>
-        {helpPanelView === 'tutorials' && (
+        {(helpPanelView === 'tutorials' || helpPanelView === 'highlights') && (
           <Box>
-            <Typography variant="caption" sx={{ display: 'block', mb: 1, fontSize: 12, textTransform: 'uppercase', fontWeight: 600 }}>Video Tutorials</Typography>
+            <Typography variant="caption" sx={{ display: 'block', mb: 1, fontSize: 12, textTransform: 'uppercase', fontWeight: 600 }}>Interactive Tutorials</Typography>
             <List dense sx={{ display: 'flex', flexDirection: 'column', gap: 1 }}>
               {filteredTutorials.map((tut) => (
-                <ListItem key={tut.id} sx={{ p: 1, bgcolor: 'action.hover', borderRadius: 0.75, border: 1, borderColor: 'divider', cursor: 'pointer', '&:hover': { bgcolor: 'action.selected' } }} onClick={() => setTutorialMode(true)}>
+                <ListItem key={tut.id} sx={{ p: 1, bgcolor: 'action.hover', borderRadius: 0.75, border: 1, borderColor: 'divider', cursor: 'pointer', '&:hover': { bgcolor: 'action.selected' } }} onClick={() => handleOpenTutorial(tut.id)}>
                   <PlayArrowIcon sx={{ fontSize: 16, mr: 1, color: 'primary.main' }} />
                   <Box sx={{ flex: 1 }}>
                     <Typography variant="caption" sx={{ fontSize: 12, display: 'block', fontWeight: 600 }}>{tut.title}</Typography>
