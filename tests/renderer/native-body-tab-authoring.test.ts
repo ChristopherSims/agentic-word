@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema, Node } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TextSelection } from '@tiptap/pm/state'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
@@ -49,7 +49,7 @@ describe('bounded native body-tab authoring policy', () => {
     { alignment: 'decimal', position: 1440 },
     { alignment: 'bar', position: 1440 },
     { alignment: 'clear', position: 1440 },
-    { alignment: 'left', position: 1440, leader: 'heavy' },
+    { alignment: 'left', position: 1440, leader: 'unproven' },
     { alignment: 'left', position: 1440, leader: 'wave' },
     { alignment: 'left', position: 0 }
   ])('refuses unsupported explicit stops %o', stop => {

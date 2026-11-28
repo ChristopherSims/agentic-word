@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalInlineImage, CanonicalAnchoredInlineImage, WordRunMark, isInlineImageBinding } from '../../src/shared/ooxml-image'
 import { isWordImageRunBinding } from '../../src/shared/ooxml-complex-content'
 
@@ -22,7 +23,7 @@ describe('canonical inline image node contract', () => {
       ] }] }
     })
     try {
-      const json = editor.getJSON()
+      const json = editorJSON(editor!)
       const image = json.content?.[0].content?.[1]
       expect(image?.type).toBe('inlineImage')
       expect(image?.attrs).toMatchObject({ width: 200, height: 100, runOrdinal: 1 })
@@ -42,7 +43,7 @@ describe('canonical inline image node contract', () => {
       content: '<p>x<img src="data:image/png;base64,iVBORw0KGgo=" width="100" height="50" data-run-ordinal="2">y</p>'
     })
     try {
-      const image = editor.getJSON().content?.[0].content?.[1]
+      const image = editorJSON(editor!).content?.[0].content?.[1]
       expect(image?.type).toBe('inlineImage')
       expect(image?.attrs).toMatchObject({ width: 100, height: 50, runOrdinal: 2, wordImageRun: null, wordAnchorRun: null })
     } finally { editor.destroy() }
@@ -65,7 +66,7 @@ describe('canonical inline image node contract', () => {
       ] }
     })
     try {
-      const json = editor.getJSON()
+      const json = editorJSON(editor!)
       expect(json.content?.[0].content?.[0].type).toBe('anchoredImage')
       expect(json.content?.[1].content?.[0].marks?.[0]).toEqual({ type: 'wordRun', attrs: { runOrdinal: 0 } })
       // Anchored node is inline-only at the schema level: it can never be a

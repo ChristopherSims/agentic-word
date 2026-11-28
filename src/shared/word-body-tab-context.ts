@@ -35,8 +35,8 @@ import type { WordParagraphFormat } from './word-formatting'
  * itself is independent of the number content that follows it.
  */
 export type WordBodyTabStopAlignment = 'left' | 'right' | 'center' | 'decimal' | 'bar'
-/** Leaders provable without changing stop geometry (never heavy/... ). */
-export type WordBodyTabStopLeader = 'none' | 'dot' | 'hyphen' | 'underscore' | 'middleDot'
+/** Leaders provable without changing stop geometry; heavy paints a solid rule. */
+export type WordBodyTabStopLeader = 'none' | 'dot' | 'hyphen' | 'underscore' | 'middleDot' | 'heavy'
 
 export interface WordBodyTabStop {
   position: number
@@ -66,7 +66,7 @@ export interface WordBodyTabContext {
 export const WORD_BODY_TAB_STOP_LIMIT = 64
 export const WORD_BODY_TAB_MAX_POSITION = 31680
 export const WORD_BODY_TAB_ALIGNMENTS: readonly WordBodyTabStopAlignment[] = ['left', 'right', 'center', 'decimal', 'bar']
-export const WORD_BODY_TAB_LEADERS: readonly WordBodyTabStopLeader[] = ['none', 'dot', 'hyphen', 'underscore', 'middleDot']
+export const WORD_BODY_TAB_LEADERS: readonly WordBodyTabStopLeader[] = ['none', 'dot', 'hyphen', 'underscore', 'middleDot', 'heavy']
 
 const STYLES_CHECKSUM = /^sha256:[a-f0-9]{64}$/
 const SAFE_STYLE_ID = /^[^\u0000-\u001f\u007f]{1,128}$/
@@ -127,7 +127,7 @@ const knownStop = (value: unknown): WordBodyTabStop | null => {
  * fields are preserved; the result is bounded to
  * {@link WORD_BODY_TAB_STOP_LIMIT} stops. Clear definitions remove matching
  * inherited definitions, including bars. Binding-dependent decimal/bar
- * eligibility belongs to the caller; heavy leaders and duplicates refuse.
+ * eligibility belongs to the caller; unknown leaders and duplicates refuse.
  * Without context or clears, the legacy direct format is unchanged.
  */
 export function effectiveWordBodyTabFormat(

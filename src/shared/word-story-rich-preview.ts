@@ -31,6 +31,7 @@
 import {
   isWordStoryRichModel, WORD_STORY_IMAGE_NODE, WORD_STORY_TABLE_NODE, type WordStoryImageMediaType
 } from './word-story-rich'
+import type { StoryCellProperties } from './word-story-cells'
 import { isWordParagraphFormat, type WordParagraphFormat } from './word-formatting'
 import {
   planWordStoryTabLayout, wordStoryTabBarsAttribute, wordStoryTabPx, wordStoryTabStopsAttribute,
@@ -555,7 +556,7 @@ function renderParagraph(block: Record<string, unknown>, state: PreviewState): s
   }
   const format = resolved?.format ?? attrs.wordParagraphFormat
   const typed = format as WordParagraphFormat | null | undefined
-  if (format != null && !isWordParagraphFormat(format)) throw new Error('Invalid story paragraph formatting')
+  if (format != null && (!isWordParagraphFormat(format) || format.tabs?.some(stop => stop.leader === 'heavy'))) throw new Error('Invalid story paragraph formatting')
   const px = (value: number) => value / 15
   // Spacing and block indents apply identically to plain and measured
   // paragraphs; first-line/hanging indents, alignment and direction are
@@ -591,6 +592,8 @@ function renderParagraph(block: Record<string, unknown>, state: PreviewState): s
     const origin = (rtl ? (typed?.right ?? 0) : (typed?.left ?? 0)) +
       (lineIndex === 0 ? (typed?.firstLine ?? 0) : (typed?.hanging ?? 0))
     const stops = (typed?.tabs ?? []).flatMap(stop => {
+      // Heavy solid rules are supported only by the bounded body-tab path.
+      if (stop.leader === 'heavy') throw new Error('Unsupported Word story tab leader')
       if (stop.position < origin) {
         // A bar rule behind the text origin would draw in the margin, which
         // this renderer does not own; a consumed stop behind the origin is
@@ -687,11 +690,30 @@ function renderTable(block: Record<string, unknown>, state: PreviewState): strin
       border.width < 0 || border.width > 32 || !/^#[a-f0-9]{6}$/i.test(border.color)) throw new Error('Invalid source table border')
     return `border-${edge}:${border.width}px ${border.style} ${border.color}`
   }
-  const body = rows.map((row, rowIndex) => '<tr>' + (row.content || []).map((cell, cellIndex) => {
+  const body = rows.map((row, rowIndex) => {
+    let column = 0
+    return '<tr>' + (row.content || []).map((cell, cellIndex) => {
+    const properties = cell.attrs as StoryCellProperties | undefined
+    const start = column
+    column += properties?.colSpan ?? 1
     const paragraphs = (cell.content || []) as Array<Record<string, unknown>>
     const inner = paragraphs.length
       ? paragraphs.map(paragraph => renderParagraph(paragraph, state)).join('')
       : '<p></p>'
+    if (properties?.verticalMerge === 'continue') return ''
+    let rowSpan = 1
+    if (properties?.verticalMerge === 'restart') {
+      for (let next = rowIndex + 1; next < rows.length; next++) {
+        let at = 0
+        const below = (rows[next].content ?? []).find(candidate => {
+          const found = at === start
+          at += ((candidate.attrs as StoryCellProperties | undefined)?.colSpan ?? 1)
+          return found
+        })
+        if ((below?.attrs as StoryCellProperties | undefined)?.verticalMerge !== 'continue') break
+        rowSpan++
+      }
+    }
     const css: string[] = []
     if (presentation) {
       css.push('border:none')
@@ -715,8 +737,13 @@ function renderTable(block: Record<string, unknown>, state: PreviewState): strin
         css.push(`background-color:${background}`)
       }
     }
-    return `<td${css.length ? ` style="${css.join(';')}"` : ''}>${inner}</td>`
-  }).join('') + '</tr>').join('')
+    if (properties?.shading) css.push(`background-color:${properties.shading.fill === 'auto' ? 'transparent' : properties.shading.fill}`)
+    for (const [edge, border] of Object.entries(properties?.borders ?? {})) {
+      const style = border!.style === 'single' ? 'solid' : ['none', 'nil'].includes(border!.style) ? 'none' : border!.style
+      css.push(`border-${edge}:${border!.size / 6}px ${style} ${border!.color === 'auto' ? 'currentColor' : border!.color}`)
+    }
+    return `<td${properties?.colSpan ? ` colspan="${properties.colSpan}"` : ''}${rowSpan > 1 ? ` rowspan="${rowSpan}"` : ''}${css.length ? ` style="${css.join(';')}"` : ''}>${inner}</td>`
+  }).join('') + '</tr>' }).join('')
   return `<table${dataset}${presentation ? ' style="border-collapse:collapse;border:none;width:auto"' : ''}><tbody>${body}</tbody></table>`
 }
 

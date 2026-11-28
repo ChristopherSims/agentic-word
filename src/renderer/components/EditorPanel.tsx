@@ -4,7 +4,7 @@ import { replaceEditorContent } from '../utils/canonical-editor-content'
 import { throwIfIpcError } from '../utils'
 import { useEditor, EditorContent } from '@tiptap/react'
 import type { Node as PMNode } from '@tiptap/pm/model'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../shared/editor-starter-kit'
 import Underline from '@tiptap/extension-underline'
 import Placeholder from '@tiptap/extension-placeholder'
 import Link from '@tiptap/extension-link'
@@ -13,7 +13,7 @@ import { PortableTable as Table } from '../../shared/portable-table'
 import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'
 import TableHeader from '@tiptap/extension-table-header'
-import TextStyle from '@tiptap/extension-text-style'
+import { TextStyle } from '@tiptap/extension-text-style'
 import Color from '@tiptap/extension-color'
 import FontFamily from '@tiptap/extension-font-family'
 import { WordHighlight as Highlight } from '../../shared/ooxml-run-highlight'
@@ -356,7 +356,7 @@ const EditorPanelImpl: React.FC = () => {
 
   const editor = useEditor({
     extensions: [
-      StarterKit.configure({ heading: { levels: [1, 2, 3] }, history: getYDoc() ? false : {} }),
+      StarterKit.configure({ heading: { levels: [1, 2, 3] }, undoRedo: getYDoc() ? false : {}, link: false, underline: false }),
       Underline,
       Placeholder.configure({ placeholder: 'Start writing your document...' }),
       Link.configure({ openOnClick: false }),

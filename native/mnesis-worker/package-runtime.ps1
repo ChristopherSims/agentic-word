@@ -2,13 +2,13 @@
 # Lexicon Mnesis sidecar (memory.md §13 packaging gate).
 #
 # Usage:  powershell -ExecutionPolicy Bypass -File package-runtime.ps1
-#         [-PythonVersion 3.12.10]
+#         [-PythonVersion 3.15.1]
 #
 # What it does:
 #   1. Downloads the Windows embeddable Python zip from python.org.
 #   2. Extracts it to ../mnesis-runtime (gitignored except .gitkeep).
 #   3. Enables site-packages (uncomments `import site` in python*._pth).
-#   4. Bootstraps pip via get-pip.py and installs mnesis==0.3.0.
+#   4. Bootstraps pip via get-pip.py and installs mnesis==0.4.0.
 #
 # After this script, `npm run dist` bundles the runtime as
 # resources/mnesis-runtime via electron-builder extraResources, and the
@@ -19,8 +19,8 @@
 # (interpreter at mnesis-runtime/bin/python3), or rely on system Python.
 
 param(
-  [string]$PythonVersion = "3.12.10",
-  [string]$MnesisVersion = "0.3.0"
+  [string]$PythonVersion = "3.15.1",
+  [string]$MnesisVersion = "0.4.0"
 )
 
 $ErrorActionPreference = 'Stop'

@@ -86,6 +86,7 @@ function orderProperties(fragments: Array<{ tag: string; xml: string }>, order: 
 export interface WordStoryRunOptions {
   /** Source-bound character style (`w:rStyle`) resolved by the caller against the package catalog. */
   characterStyle?: string
+  lineBreak?: boolean
 }
 
 function renderRun(marks: RunMark[], value: string, wordNamespace: string, options?: WordStoryRunOptions): string {
@@ -143,7 +144,7 @@ function renderRun(marks: RunMark[], value: string, wordNamespace: string, optio
     ? `<w:t${/^ | $/.test(value) || value === '' ? ' xml:space="preserve"' : ''}>${escapeXml(value)}</w:t>`
     : parts.map((part, index) => `${index ? '<w:tab/>' : ''}${part === ''
       ? '' : `<w:t${/^ | $/.test(part) ? ' xml:space="preserve"' : ''}>${escapeXml(part)}</w:t>`}`).join('')
-  return `<w:r>${rPr}${payload}</w:r>`
+  return `<w:r>${rPr}${options?.lineBreak ? '<w:br/>' : payload}</w:r>`
 }
 
 function renderField(node: WordStoryFieldNode): string {
@@ -166,7 +167,7 @@ function renderInline(inline: Array<Record<string, unknown>>, wordNamespace: str
     }
     if (node?.type === 'hardBreak') {
       flush()
-      runs.push('<w:r><w:br/></w:r>')
+      runs.push(renderRun((node.marks || []) as RunMark[], '', wordNamespace, { lineBreak: true }))
       continue
     }
     if (node?.type !== 'text') throw new Error('Unsupported Word story inline content')

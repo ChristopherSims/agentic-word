@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema } from '@tiptap/core'
 import type { Node as PmNode } from '@tiptap/pm/model'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TextSelection } from '@tiptap/pm/state'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
@@ -19,14 +19,15 @@ const schema = getSchema([
 type Stop = { position: number; alignment: string; leader?: string }
 const ALIGNMENTS = ['left', 'right', 'center'] as const
 /** Absent leader, the long-admitted none/dot/hyphen/middleDot, and underscore. */
-const LEADERS = [undefined, 'none', 'dot', 'hyphen', 'underscore', 'middleDot'] as const
+const LEADERS = [undefined, 'none', 'dot', 'hyphen', 'underscore', 'middleDot', 'heavy'] as const
 const LEADER_CASES = [
   { label: 'absent (no leader)', leader: undefined },
   { label: 'explicit none', leader: 'none' },
   { label: 'dot', leader: 'dot' },
   { label: 'hyphen', leader: 'hyphen' },
   { label: 'underscore', leader: 'underscore' },
-  { label: 'middleDot', leader: 'middleDot' }
+  { label: 'middleDot', leader: 'middleDot' },
+  { label: 'heavy solid rule', leader: 'heavy' }
 ] as const
 const stop = (position: number, alignment: string, leader: string | undefined): Stop =>
   ({ position, alignment, ...(leader === undefined ? {} : { leader }) })
@@ -94,7 +95,7 @@ describe('bounded native body-tab authoring policy: underscore leaders', () => {
     expect(allowed(doc([
       { position: 1440, alignment: 'left', leader: 'underscore' },
       { position: 2160, alignment: 'center', leader: 'underscore' },
-      { position: 2880, alignment: 'right', leader: 'heavy' }
+      { position: 2880, alignment: 'right', leader: 'unproven' }
     ]))).toBe(false)
   })
 
@@ -108,7 +109,7 @@ describe('bounded native body-tab authoring policy: underscore leaders', () => {
     expect(allowed(model, 3, 5)).toBe(true)
   })
 
-  it.each(['heavy', 'wave', 'midlineDot', 'middle-dot', '', 'dots'])(
+  it.each(['unproven', 'wave', 'midlineDot', 'middle-dot', '', 'dots'])(
     'still refuses an unproven %s leader on an otherwise proven stop', leader => {
       for (const alignment of ALIGNMENTS) {
         expect(allowed(doc([stop(1440, alignment, leader)]))).toBe(false)

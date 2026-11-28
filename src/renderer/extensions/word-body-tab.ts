@@ -233,7 +233,8 @@ export function measureWordBodyTabDecorations(
         'data-word-body-tab-width': String(width.widthPx),
         'data-word-body-tab-stop': String(width.stopPx),
         // Display-only leader painting: the bounded glyph run (dot, hyphen,
-        // underscore or middleDot), its probed baseline offset and its
+        // underscore or middleDot; heavy uses an empty baseline-anchored rule),
+        // its probed baseline offset and its
         // measured below-baseline ink allowance ride decoration attributes
         // consumed by the global CSS pseudo-element (clipped to the exact gap
         // horizontally, extended downward by the measured ink allowance and

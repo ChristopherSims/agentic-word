@@ -213,7 +213,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       return null
     }
     const { client } = makeClient(fake)
@@ -227,7 +227,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0', compaction: true } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0', compaction: true } }
       return null
     }
     const { client } = makeClient(fake)
@@ -243,7 +243,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      return { id: frame.id, ok: true, result: { mnesis: false, version: '0.3.0' } }
+      return { id: frame.id, ok: true, result: { mnesis: false, version: '0.4.0' } }
     }
     const { client } = makeClient(fake)
     expect(await client.start()).toBe(false)
@@ -255,7 +255,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       if (frame.op === 'record') {
         return {
           id: frame.id,
@@ -274,7 +274,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       if (frame.op === 'sessions') {
         return { id: frame.id, ok: true, result: [{ sessionId: 's1', agent: 'doc-a' }, { sessionId: 's2', agent: null }] }
       }
@@ -291,7 +291,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       if (frame.op === 'purge') return { id: frame.id, ok: true, result: { sessionsDeleted: 2, messagesDeleted: 4 } }
       return null
     }
@@ -303,7 +303,7 @@ describe('MnesisWorkerClient', () => {
   it('rejects calls whose response reports an error', async () => {    const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       return { id: frame.id, ok: false, error: 'boom' }
     }
     const { client } = makeClient(fake)
@@ -315,7 +315,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       return null // record never answered
     }
     const { client } = makeClient(fake, { timeoutMs: 30 })
@@ -327,7 +327,7 @@ describe('MnesisWorkerClient', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0' } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0' } }
       return null
     }
     fake.crashAfterWrite = false

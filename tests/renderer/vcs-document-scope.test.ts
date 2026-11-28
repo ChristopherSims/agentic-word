@@ -45,7 +45,7 @@ describe('document-bound version-control completions', () => {
     const result = await coordinateVcsContent(captureVcsDocument(), 'Merge',
       async () => ({ success: true, content: '<p>merged</p>' }), result => result.content)
     expect(result.success).toBe(true)
-    expect(setContent).toHaveBeenCalledWith('<p>merged</p>', true)
+    expect(setContent).toHaveBeenCalledWith('<p>merged</p>', { emitUpdate: true })
     expect(acknowledgeApplication).toHaveBeenCalledOnce()
     expect(useAppStore.getState().documentContent).toBe('<p>merged</p>')
   })

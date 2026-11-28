@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Extension, Node as TiptapNode } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { EditorPagination } from '../../src/renderer/extensions/editor-pagination'
@@ -53,8 +53,8 @@ const P_WITH_TAB = (format: WordBodyTabParagraphFormat | null, before: string, a
 
 describe('leader glyph map', () => {
   it('maps each admitted leader to its exact single glyph', () => {
-    expect(WORD_BODY_TAB_LEADERS).toEqual(['dot', 'hyphen', 'underscore', 'middleDot'])
-    expect(WORD_BODY_TAB_LEADER_GLYPHS).toEqual({ dot: '.', hyphen: '-', underscore: '_', middleDot: '·' })
+    expect(WORD_BODY_TAB_LEADERS).toEqual(['dot', 'hyphen', 'underscore', 'middleDot', 'heavy'])
+    expect(WORD_BODY_TAB_LEADER_GLYPHS).toEqual({ dot: '.', hyphen: '-', underscore: '_', middleDot: '·', heavy: '' })
     // The legacy dot export stays the dot glyph.
     expect(WORD_BODY_TAB_LEADER_GLYPH).toBe('.')
     expect(WORD_BODY_TAB_LEADER_GLYPHS.middleDot).toBe('·')
@@ -76,7 +76,7 @@ describe('resolveWordBodyTabStopSequence (hyphen/middleDot leaders)', () => {
       .toEqual({ ok: true, stops: [{ stopPx: 96, alignment: 'left' }], stopsPx: [96], alignment: 'left' })
   })
   it('keeps refusing unknown leaders', () => {
-    for (const leader of ['heavy', 'dotted', 'middle-dot']) {
+    for (const leader of ['unproven', 'dotted', 'middle-dot']) {
       expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader }] }))
         .toEqual({ ok: false, reason: 'unsupported-stop' })
     }
@@ -382,7 +382,7 @@ describe('default leader metrics measure the CHOSEN glyph', () => {
     const { span, measured } = mockedCanvasSpan()
     expect(measureWordBodyTabLeaderAdvance(span)).toBe(5)
     expect(measured).toEqual(['.'])
-    expect(measureWordBodyTabLeaderAdvance(span, 'heavy' as WordBodyTabLeader)).toBeNull()
+    expect(measureWordBodyTabLeaderAdvance(span, 'unproven' as WordBodyTabLeader)).toBeNull()
   })
   it('refuses honestly without a resolvable font or canvas (bare jsdom)', () => {
     document.body.innerHTML = P_WITH_TAB(null, 'ab')
@@ -435,7 +435,7 @@ describe('measureWordBodyTabLeaderBaseline (leader-aware probe)', () => {
   })
   it('refuses unknown kinds without touching the DOM', () => {
     expect(measureWordBodyTabLeaderBaseline(
-      document.createElement('span'), 'heavy' as WordBodyTabLeader)).toBeNull()
+      document.createElement('span'), 'unproven' as WordBodyTabLeader)).toBeNull()
     expect(document.body.querySelectorAll('[aria-hidden="true"]')).toHaveLength(0)
   })
 })
@@ -538,7 +538,7 @@ describe('applyWordBodyTabsInHtml (hyphen/middleDot leaders)', () => {
   it('refuses unknown source leaders before measuring (fatal, never faked)', () => {
     const measured = vi.fn(fakePatternMeasure)
     const format: WordBodyTabParagraphFormat = {
-      version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }]
+      version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'unproven' }]
     }
     const result = applyWordBodyTabsInHtml(P_WITH_TAB(format, 'ab'), { contentWidthPx: 624, measure: measured })
     expect(result.refused).toEqual(['unsupported-stop'])

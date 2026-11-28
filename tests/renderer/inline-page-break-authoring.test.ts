@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema, Node } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { Table } from '@tiptap/extension-table'
 import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'

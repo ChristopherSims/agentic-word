@@ -19,7 +19,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Node as TiptapNode } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { DEFAULT_WORD_PAGE_LAYOUT } from '../../src/shared/word-formatting'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
 import type { WordBodyTabContext } from '../../src/shared/word-body-tab-context'

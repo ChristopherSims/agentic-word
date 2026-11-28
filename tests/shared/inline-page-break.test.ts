@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import { describe, expect, it } from 'vitest'
 import { Editor, getSchema } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
+import { StarterKit } from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions, InlinePageBreak } from '../../src/shared/canonical-schema'
 import { PageBreak } from '../../src/renderer/extensions'
 
@@ -25,7 +26,7 @@ describe('inlinePageBreak canonical atom', () => {
     try {
       editor.commands.setTextSelection(6)
       expect(editor.commands.insertInlinePageBreak()).toBe(true)
-      const paragraph = editor.getJSON().content![0]
+      const paragraph = editorJSON(editor!).content![0]
       expect(paragraph.type).toBe('paragraph')
       expect(paragraph.content!.map(node => node.type)).toEqual(['text', 'inlinePageBreak', 'text'])
       expect(paragraph.content![1]).toEqual({ type: 'inlinePageBreak' })
@@ -41,7 +42,7 @@ describe('inlinePageBreak canonical atom', () => {
     } finally { editor.destroy() }
     const reparsed = makeEditor('<p>A<br data-inline-page-break="true">B</p>')
     try {
-      const content = reparsed.getJSON().content![0].content!
+      const content = editorJSON(reparsed!).content![0].content!
       expect(content.map(node => node.type)).toEqual(['text', 'inlinePageBreak', 'text'])
       expect(content[1].marks ?? []).toEqual([])
     } finally { reparsed.destroy() }
@@ -50,7 +51,7 @@ describe('inlinePageBreak canonical atom', () => {
   it('leaves ordinary hardBreak and the legacy block pageBreak untouched', () => {
     const editor = makeEditor('<p>A<br>B</p><div data-page-break="true"></div>')
     try {
-      const json = editor.getJSON()
+      const json = editorJSON(editor!)
       expect(json.content![0].content!.map(node => node.type)).toEqual(['text', 'hardBreak', 'text'])
       expect(json.content![1].type).toBe('pageBreak')
       expect(editor.getHTML()).toContain('<br>')
@@ -66,7 +67,7 @@ describe('inlinePageBreak canonical atom', () => {
     try {
       editor.commands.setTextSelection(2)
       editor.commands.setHardBreak()
-      expect(editor.getJSON().content![0].content![1].type).toBe('hardBreak')
+      expect(editorJSON(editor!).content![0].content![1].type).toBe('hardBreak')
     } finally { editor.destroy() }
   })
 
@@ -86,7 +87,7 @@ describe('inlinePageBreak canonical atom', () => {
       }
     })
     try {
-      const atom = editor.getJSON().content![0].content![1]
+      const atom = editorJSON(editor!).content![0].content![1]
       expect(atom.type).toBe('inlinePageBreak')
       expect(atom.marks).toEqual([{ type: 'bold' }])
       // attributeless atoms carry no attrs in JSON
@@ -106,7 +107,7 @@ describe('inlinePageBreak canonical atom', () => {
       }
     })
     try {
-      expect(editor.getJSON().content![0].content![0]).toEqual({ type: 'inlinePageBreak' })
+      expect(editorJSON(editor!).content![0].content![0]).toEqual({ type: 'inlinePageBreak' })
     } finally { editor.destroy() }
   })
 
@@ -118,7 +119,7 @@ describe('inlinePageBreak canonical atom', () => {
       const $pos = editor.state.selection.$from
       expect($pos.nodeBefore?.type.name).toBe('inlinePageBreak')
       editor.commands.insertContent('X')
-      const content = editor.getJSON().content![0].content!
+      const content = editorJSON(editor!).content![0].content!
       expect(content.map(node => node.type)).toEqual(['text', 'inlinePageBreak', 'text'])
       expect(content[2].text).toBe('XB')
     } finally { editor.destroy() }

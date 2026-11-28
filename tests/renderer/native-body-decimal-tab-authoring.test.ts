@@ -10,7 +10,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import { getSchema, Node } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TextSelection } from '@tiptap/pm/state'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'

@@ -22,15 +22,15 @@ on:
           - 'false'
 
 env:
-  NODE_VERSION: '24'
+  NODE_VERSION: '26'
   RUST_BACKTRACE: 1
 
 jobs:
   # ────────────────────────────────────────────────────────────────
-  # Typecheck + tests (Node 24) — release gate evidence
+  # Typecheck + tests (Node 26) — release gate evidence
   # ────────────────────────────────────────────────────────────────
   verify:
-    name: Typecheck & Tests (Node 24)
+    name: Typecheck & Tests (Node 26)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code

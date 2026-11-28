@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import { afterEach, describe, expect, it } from 'vitest'
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { PortableTable } from '../../src/shared/portable-table'
 import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'
@@ -44,12 +45,12 @@ describe('footnote panel authority', () => {
   for (const body of ['footnoteContent', 'wordNoteBody'] as const) {
     it(`navigates to ${body} without editing ignored reference text`, async () => {
       await mount(body)
-      const before = editor.getJSON()
+      const before = editorJSON(editor!)
       expect(container.querySelector('[contenteditable]')).toBeNull()
       const button = container.querySelector('button')!
       expect(button.textContent).toBe('Edit note body')
       await act(async () => { button.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
-      expect(editor.getJSON()).toEqual(before)
+      expect(editorJSON(editor!)).toEqual(before)
       expect(editor.state.selection.$from.parent.textContent).toBe('Native body')
     })
   }
@@ -62,6 +63,6 @@ describe('footnote panel authority', () => {
       text.textContent = 'Authored note'
       text.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
     })
-    expect(editor.getJSON().content![0].content![0].attrs!.content).toBe('Authored note')
+    expect(editorJSON(editor!).content![0].content![0].attrs!.content).toBe('Authored note')
   })
 })

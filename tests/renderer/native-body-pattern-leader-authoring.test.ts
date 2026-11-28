@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema } from '@tiptap/core'
 import type { Node as PmNode } from '@tiptap/pm/model'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TextSelection } from '@tiptap/pm/state'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
@@ -96,7 +96,7 @@ describe('bounded native body-tab authoring policy: hyphen and middleDot pattern
     expect(allowed(model, 3, 5)).toBe(true)
   })
 
-  it.each(['heavy', 'wave', 'midlineDot', 'middle-dot', ''])(
+  it.each(['unproven', 'wave', 'midlineDot', 'middle-dot', ''])(
     'still refuses an unproven %s leader on an otherwise proven stop', leader => {
       for (const alignment of ALIGNMENTS) {
         expect(allowed(doc([stop(1440, alignment, leader)]))).toBe(false)

@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, type JSONContent } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
+import { useAppStore } from '../../src/renderer/store/app-store'
 import { Toolbar } from '../../src/renderer/components/Toolbar'
 
 vi.mock('../../src/renderer/components/NativeAnchoredDrawingDialog', () => ({ NativeAnchoredDrawingDialog: () => null }))
@@ -43,6 +45,7 @@ function mount(content: JSONContent[], docAttrs: Record<string, unknown> = {}) {
   elements.push(element, host); document.body.append(element, host)
   editor = new Editor({ element, extensions: [StarterKit, ...CanonicalSchemaExtensions, WordSourceReferences],
     content: { type: 'doc', attrs: docAttrs, content } })
+  useAppStore.setState({ inspectorOpen: false })
   root = createRoot(host)
   act(() => root!.render(<Toolbar editor={editor!} onOpen={() => {}} onNew={() => {}} onSave={() => {}} />))
   return editor
@@ -54,23 +57,23 @@ describe('explicit body-tab toolbar', () => {
     node.attrs!.wordParagraphFormat = { version: 1, tabs: [{ position: 1440, alignment: 'clear' }] }
     const current = mount([node], { wordStyles: STYLES })
     act(() => { current.commands.setTextSelection(7) })
-    const before = current.getJSON()
+    const before = editorJSON(current!)
     expect(button().disabled).toBe(false)
     act(() => button().click())
-    expect(current.getJSON().content![0].attrs).toEqual(before.content![0].attrs)
-    expect(current.getJSON().content![0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
+    expect(editorJSON(current!).content![0].attrs).toEqual(before.content![0].attrs)
+    expect(editorJSON(current!).content![0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
     expect(button().disabled).toBe(true)
     act(() => { current.commands.undo() })
-    expect(current.getJSON()).toEqual(before)
+    expect(editorJSON(current!)).toEqual(before)
     act(() => { current.commands.redo() })
-    expect(current.getJSON().content![0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
+    expect(editorJSON(current!).content![0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
   })
   it('inserts an inline atom at configured stops without changing paragraph text', () => {
     const current = mount([paragraph()])
     act(() => { current.commands.setTextSelection(7) })
     expect(button().disabled).toBe(false)
     act(() => button().click())
-    const body = current.getJSON().content!
+    const body = editorJSON(current!).content!
     expect(body).toHaveLength(1)
     expect(body[0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
     expect(body[0].content!.map(node => node.text ?? '').join('')).toBe('Before After')
@@ -78,29 +81,29 @@ describe('explicit body-tab toolbar', () => {
   it('updates eligibility on selection-only moves into a nested paragraph', () => {
     const current = mount([paragraph(), { type: 'blockquote', content: [paragraph()] }])
     expect(button().disabled).toBe(false)
-    const before = current.getJSON()
+    const before = editorJSON(current!)
     act(() => { current.commands.setTextSelection(current.state.doc.firstChild!.nodeSize + 2) })
     expect(button().disabled).toBe(true)
     act(() => button().click())
-    expect(current.getJSON()).toEqual(before)
+    expect(editorJSON(current!)).toEqual(before)
   })
   it('enforces the stop budget but permits replacement of a selected tab', () => {
     const current = mount([paragraph([
       { type: 'text', text: 'A' }, { type: 'wordTab' }, { type: 'text', text: 'B' }, { type: 'wordTab' }
     ])])
     expect(button().disabled).toBe(true)
-    const before = current.getJSON()
+    const before = editorJSON(current!)
     act(() => { current.commands.setTextSelection({ from: 2, to: 3 }) })
     expect(button().disabled).toBe(false)
     act(() => button().click())
-    expect(current.getJSON()).toEqual(before)
+    expect(editorJSON(current!)).toEqual(before)
   })
   it('inserts into a styled paragraph with a bound inherited context without changing text', () => {
     const current = mount([styledParagraph()], { wordStyles: STYLES })
     act(() => { current.commands.setTextSelection(7) })
     expect(button().disabled).toBe(false)
     act(() => button().click())
-    const body = current.getJSON().content!
+    const body = editorJSON(current!).content!
     expect(body[0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
     expect(body[0].content!.map(node => node.text ?? '').join('')).toBe('Before After')
   })

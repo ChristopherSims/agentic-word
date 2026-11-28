@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Extension, Node as TiptapNode } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { EditorPagination } from '../../src/renderer/extensions/editor-pagination'
@@ -56,8 +56,8 @@ const P_WITH_TAB = (format: WordBodyTabParagraphFormat | null, before: string, a
 
 describe('underscore leader glyph map', () => {
   it('admits underscore alongside dot, hyphen and middleDot with its own glyph', () => {
-    expect(WORD_BODY_TAB_LEADERS).toEqual(['dot', 'hyphen', 'underscore', 'middleDot'])
-    expect(WORD_BODY_TAB_LEADER_GLYPHS).toEqual({ dot: '.', hyphen: '-', underscore: '_', middleDot: '·' })
+    expect(WORD_BODY_TAB_LEADERS).toEqual(['dot', 'hyphen', 'underscore', 'middleDot', 'heavy'])
+    expect(WORD_BODY_TAB_LEADER_GLYPHS).toEqual({ dot: '.', hyphen: '-', underscore: '_', middleDot: '·', heavy: '' })
     expect(WORD_BODY_TAB_LEADER_GLYPHS.underscore).toBe('_')
     // Only a glyph whose ink can sit below the baseline requires a measured
     // ink extent; the other admitted kinds keep their legacy clip.
@@ -80,8 +80,8 @@ describe('resolveWordBodyTabStopSequence (underscore leaders)', () => {
     expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'none' }] }))
       .toEqual({ ok: true, stops: [{ stopPx: 96, alignment: 'left' }], stopsPx: [96], alignment: 'left' })
   })
-  it('keeps refusing unknown leaders (heavy and other unproven kinds)', () => {
-    for (const leader of ['heavy', 'dotted', 'wave']) {
+  it('keeps refusing unknown leaders (unproven and other unproven kinds)', () => {
+    for (const leader of ['unproven', 'dotted', 'wave']) {
       expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader }] }))
         .toEqual({ ok: false, reason: 'unsupported-stop' })
     }
@@ -447,11 +447,11 @@ describe('default leader metrics measure the underscore glyph ITSELF', () => {
     expect(measureWordBodyTabLeaderAdvance(span, 'underscore')).toBe(5)
     expect(measured).toEqual(['_'])
   })
-  it('still refuses kinds that are not admitted (heavy)', () => {
+  it('still refuses kinds that are not admitted (unproven)', () => {
     const { span } = mockedCanvasSpan()
-    expect(measureWordBodyTabLeaderAdvance(span, 'heavy' as WordBodyTabLeader)).toBeNull()
-    expect(measureWordBodyTabLeaderBaseline(span, 'heavy' as WordBodyTabLeader)).toBeNull()
-    expect(measureWordBodyTabLeaderInkDescent(span, 'heavy' as WordBodyTabLeader)).toBeNull()
+    expect(measureWordBodyTabLeaderAdvance(span, 'unproven' as WordBodyTabLeader)).toBeNull()
+    expect(measureWordBodyTabLeaderBaseline(span, 'unproven' as WordBodyTabLeader)).toBeNull()
+    expect(measureWordBodyTabLeaderInkDescent(span, 'unproven' as WordBodyTabLeader)).toBeNull()
   })
 })
 
@@ -571,7 +571,7 @@ describe('measureWordBodyTabLeaderInkDescent (below-baseline ink extent)', () =>
   })
   it('keeps refusing unknown kinds without touching the DOM', () => {
     const { span } = inkSpan({ '_': 3 })
-    expect(measureWordBodyTabLeaderInkDescent(span, 'heavy' as WordBodyTabLeader)).toBeNull()
+    expect(measureWordBodyTabLeaderInkDescent(span, 'unproven' as WordBodyTabLeader)).toBeNull()
   })
 })
 
@@ -769,10 +769,10 @@ describe('applyWordBodyTabsInHtml (underscore leaders)', () => {
     expect(result.html).toContain(`${WORD_BODY_TAB_WIDTH_ATTR}="152"`)
     expect(result.html).not.toContain(WORD_BODY_TAB_REFUSED_ATTR)
   })
-  it('refuses unproven source leaders (heavy) before measuring (fatal, never faked)', () => {
+  it('refuses unproven source leaders (unproven) before measuring (fatal, never faked)', () => {
     const measured = vi.fn(fakeUnderscoreMeasure)
     const format: WordBodyTabParagraphFormat = {
-      version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }]
+      version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'unproven' }]
     }
     const result = applyWordBodyTabsInHtml(P_WITH_TAB(format, 'ab'), { contentWidthPx: 624, measure: measured })
     expect(result.refused).toEqual(['unsupported-stop'])
@@ -1029,7 +1029,7 @@ describe('underscore leader CSS contract', () => {
     for (const kind of WORD_BODY_TAB_LEADERS) {
       expect(WORD_BODY_TAB_LEADER_CSS).toContain(`[data-word-body-tab-leader="${kind}"]::after`)
     }
-    expect(css).not.toContain('[data-word-body-tab-leader="heavy"]')
+    expect(css).not.toContain('[data-word-body-tab-leader="unproven"]')
     expect(css).not.toContain('[data-word-body-tab-leader]::after')
   })
   it('keeps the shared gap/run styling helpers unchanged for underscore gaps', () => {
@@ -1051,5 +1051,73 @@ describe('underscore leader CSS contract', () => {
     expect(css).not.toContain('overflow: clip')
     expect(WORD_BODY_TAB_LEADER_CSS).not.toContain('overflow:clip')
     expect(WORD_BODY_TAB_LEADER_CSS).not.toContain('overflow-clip-margin')
+  })
+})
+
+describe('heavy body-tab solid rules', () => {
+  const heavy = { kind: 'heavy', glyphs: 0, baselineOffsetPx: 0, inkDescentPx: 0 } as const
+  it.each(['left', 'right', 'center'] as const)('measures a %s gap without inventing glyph metrics', alignment => {
+    mockUnderscoreTabLayout()
+    const paragraph = liveParagraph({ version: 1, tabs: [{ position: 1440, alignment, leader: 'heavy' }] }, 'ab')
+    const unavailable = vi.fn(() => null)
+    const result = measureWordBodyTabParagraph(paragraph, [96], {
+      stops: [{ stopPx: 96, alignment, leader: 'heavy' }],
+      leaderAdvancePx: unavailable, leaderBaselineOffsetPx: unavailable, leaderInkDescentPx: unavailable
+    })
+    expect(result).toEqual({ ok: true, widthsPx: [alignment === 'left' ? 76 : alignment === 'right' ? 36 : 56],
+      stopsPx: [96], leaders: [heavy] })
+    expect(unavailable).not.toHaveBeenCalled()
+    expect(paragraph.textContent).toBe('ab\ttail')
+  })
+
+  it('uses equivalent empty continuous rules in derived print and live CSS, not canonical HTML', () => {
+const format: WordBodyTabParagraphFormat = { version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] }
+    const input = P_WITH_TAB(format, 'ab')
+    const result = applyWordBodyTabsInHtml(input, { contentWidthPx: 500, measure: () => ({
+      ok: true, widthsPx: [76], stopsPx: [96], leaders: [heavy]
+    }) })
+    expect(result.applied).toBe(1)
+    expect(result.refused).toEqual([])
+    const derived = new DOMParser().parseFromString(result.html, 'text/html')
+    const span = derived.querySelector('span[data-word-tab]')!
+    const rule = span.querySelector(`[${WORD_BODY_TAB_LEADER_RUN_ATTR}]`) as HTMLElement
+    expect(span.getAttribute(WORD_BODY_TAB_LEADER_ATTR)).toBe('heavy')
+    expect(span.getAttribute(WORD_BODY_TAB_LEADER_GLYPHS_ATTR)).toBe('0')
+    expect(rule.textContent).toBe('')
+    expect(span.textContent).toBe('\t')
+    expect(rule.style.cssText).toContain('bottom: 0px')
+    expect(rule.style.height).toBe('2px')
+    expect(rule.getAttribute('style')).toBe(wordBodyTabLeaderRunCss(0, 0, 'heavy'))
+    expect(WORD_BODY_TAB_LEADER_CSS).toContain(`::after{content:"";${rule.getAttribute('style')}}`)
+    const css = readFileSync(join(process.cwd(), 'src/renderer/styles/global.css'), 'utf8')
+    expect(css).toContain('[data-word-body-tab-leader="heavy"]::after')
+    expect(css).toContain('height: 2px;')
+    expect(input).not.toContain('data-word-body-tab-leader')
+    expect(input).not.toContain('background')
+  })
+
+  it('keeps refusing wrapped and hard-break heavy paragraphs', () => {
+    mockUnderscoreTabLayout(1, { wrapSegment: true })
+    const paragraph = liveParagraph({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] }, 'ab')
+    expect(measureWordBodyTabParagraph(paragraph, [96], {
+      stops: [{ stopPx: 96, alignment: 'left', leader: 'heavy' }]
+    })).toEqual({ ok: false, reason: 'measurement-unavailable' })
+    vi.restoreAllMocks()
+    mockUnderscoreTabLayout()
+    const hardBreak = liveParagraph({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] }, 'a<br>b')
+    expect(measureWordBodyTabParagraph(hardBreak, [96], {
+      stops: [{ stopPx: 96, alignment: 'left', leader: 'heavy' }]
+    })).toEqual({ ok: false, reason: 'measurement-unavailable' })
+    for (const height of [0, 1, Number.NaN]) {
+      vi.restoreAllMocks()
+      mockUnderscoreTabLayout()
+      const tiny = liveParagraph({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] }, 'ab')
+      const span = tiny.querySelector('span[data-word-tab="true"]') as HTMLElement
+      const rect = span.getBoundingClientRect.bind(span)
+      Object.defineProperty(span, 'getBoundingClientRect', { configurable: true, value: () => ({ ...rect(), height }) })
+      expect(measureWordBodyTabParagraph(tiny, [96], {
+        stops: [{ stopPx: 96, alignment: 'left', leader: 'heavy' }]
+      })).toEqual({ ok: false, reason: 'measurement-unavailable' })
+    }
   })
 })

@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TableRow from '@tiptap/extension-table-row'
 import TableCell from '@tiptap/extension-table-cell'
 import TableHeader from '@tiptap/extension-table-header'
@@ -16,9 +17,9 @@ describe('portable table projections', () => {
       content: '<table><tbody><tr><td colwidth="120"><p>Cell</p></td><td colwidth="180"><p>Other</p></td></tr></tbody></table>'
     })
     try {
-      expect(editor.getHTML()).toBe(canonicalModelHTML(editor.getJSON()))
+      expect(editor.getHTML()).toBe(canonicalModelHTML(editorJSON(editor!)))
       expect(editor.getHTML()).not.toContain('<colgroup>')
-      expect(editor.getJSON().content?.[0].content?.[0].content?.[0].attrs?.colwidth).toEqual([120])
+      expect(editorJSON(editor!).content?.[0].content?.[0].content?.[0].attrs?.colwidth).toEqual([120])
       expect(editor.view.dom.querySelector('colgroup col')?.getAttribute('style')).toContain('120px')
     } finally { editor.destroy() }
   })

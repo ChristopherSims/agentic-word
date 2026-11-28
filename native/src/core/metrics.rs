@@ -11,6 +11,7 @@ use std::time::Instant;
 
 /// A single operation's accumulated metrics.
 #[derive(Debug, Clone, serde::Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 pub struct MetricEntry {
     pub calls: u64,
     pub total_ms: f64,

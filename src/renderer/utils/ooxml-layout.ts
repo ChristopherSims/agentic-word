@@ -542,12 +542,18 @@ export function planOoxmlPages(
     }
     for (let column = 0; column < columnCount; column++) {
       if (pages.length >= maxPages) throw new Error(`Document exceeds the ${maxPages}-page layout budget`)
-      let owner = 0
-      for (let k = 0; k < starts.length; k++) if (starts[k] <= column) owner = k
-      const boundary = owner > 0 && starts[owner] === column
-      const sectionsOnPage = boundary ? [flow.sectionIndexes[owner - 1], flow.sectionIndexes[owner]] : [flow.sectionIndexes[owner]]
-      const governing = boundary && rule === 'firstOnPage' ? flow.sectionIndexes[owner - 1] : flow.sectionIndexes[owner]
-      const isFirstOfSection = starts[owner] === column
+      let firstOwner = 0, lastOwner = 0
+      for (let k = 0; k < starts.length; k++) {
+        if (starts[k] < column) firstOwner = k
+        if (starts[k] <= column) lastOwner = k
+      }
+      // Several continuous boundaries may share a page. Retain the section
+      // entering it and every section beginning there, not just the last pair.
+      const sectionsOnPage = flow.sectionIndexes.slice(firstOwner, lastOwner + 1)
+      const boundary = firstOwner !== lastOwner
+      const governingOwner = rule === 'firstOnPage' ? firstOwner : lastOwner
+      const governing = flow.sectionIndexes[governingOwner]
+      const isFirstOfSection = starts[governingOwner] === column
       const section = sections[governing]
       pageNumber = isFirstOfSection && section.pageNumberStart !== undefined ? section.pageNumberStart : pageNumber + 1
       // Effective slots for the governing section; a wanted first/even slot

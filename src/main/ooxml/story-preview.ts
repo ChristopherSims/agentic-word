@@ -1,4 +1,5 @@
 import { createHash } from 'crypto'
+import { storyRowColumns } from '../../shared/word-story-cells'
 import type { OoxmlZipPart } from '../ooxml-zip'
 import { isWordRichStories, richStoryModelBlockIds } from '../../shared/word-story-rich'
 import { importWordStoryFields } from './fields'
@@ -16,7 +17,7 @@ import { resolveStoryTablePreview } from './story-table-preview'
 import { parseWordTableLook, WORD_STORY_AUTHORED_TABLE_LOOK, type WordTableLook } from './story-table-look'
 import { readTheme } from './theme'
 import { importParagraphFormat } from './paragraph-format'
-import { attribute, children, name, parseXml, raw, text, type XmlNode } from './xml'
+import { attribute, children, name, namespace, parseXml, raw, text, type XmlNode } from './xml'
 import type { OoxmlStyleCatalog } from './styles'
 import type { WordParagraphFormat } from '../../shared/word-formatting'
 import { assertBodyDrawingEffectsPreview } from './advanced-images'
@@ -51,6 +52,19 @@ function propertyRoot(fragment: string, catalog: OoxmlStyleCatalog, kind: 'rPr' 
     : ['spacing', 'ind', 'jc', 'numPr', 'keepLines', 'keepNext', 'widowControl', 'bidi', 'tabs', 'outlineLvl', 'pageBreakBefore', ...extra]
   for (const child of children(properties)) {
     if (name(child) && !allowed.includes(name(child).replace(/^w:/, ''))) throw new Error(`Unsupported source story style property: ${name(child)}`)
+    if (name(child) === 'w:shd') {
+      const fill = attribute(child, 'fill'), foreground = attribute(child, 'color'), pattern = attribute(child, 'val')
+      if (!fill || !/^[a-fA-F0-9]{6}$/.test(fill) ||
+        pattern !== undefined && !['clear', 'nil'].includes(pattern) ||
+        foreground !== undefined && foreground !== 'auto' && !/^[a-fA-F0-9]{6}$/.test(foreground) ||
+        children(child).some(node => node.type !== 'text' || node.data.trim()) ||
+        ('attribs' in child && Object.keys(child.attribs).some(key => {
+          if (key === 'xmlns' || key.startsWith('xmlns:')) return false
+          const parts = key.split(':')
+          return parts.length !== 2 || !['fill', 'color', 'val'].includes(parts[1]) ||
+            namespace(child, parts[0]) !== catalog.namespace
+        }))) throw new Error('Unsupported source story flat run shading')
+    }
     if (name(child) === 'w:jc' && !['left', 'right', 'center', 'both'].includes(attribute(child, 'val') ?? '')) throw new Error('Unsupported story style alignment')
     if (name(child) === 'w:pageBreakBefore' && !['0', 'false', 'off'].includes(attribute(child, 'val') ?? '')) throw new Error('Page breaks in story styles cannot fit a fixed page margin')
   }
@@ -186,13 +200,17 @@ export function renderSourceOwnedStoryPreview(parts: OoxmlZipPart[], stories: un
       }
       if (node.type === 'wordStoryTable') {
         const rows = (node.content ?? []) as Node[]
-        const columns = ((rows[0]?.content ?? []) as Node[]).length
+        const columns = storyRowColumns((rows[0]?.content ?? []) as Node[])
         const styleId = node.attrs?.styleId as string | undefined
         if (sourcePart) {
           const source = sourceTables[tables.length]
           if (!source) throw new Error('Source story table correspondence changed')
           const sourceRows = children(source).filter(child => name(child) === 'w:tr')
-          const sourceColumns = sourceRows.length ? children(sourceRows[0]).filter(child => name(child) === 'w:tc').length : 0
+          const sourceColumns = sourceRows.length ? children(sourceRows[0]).filter(child => name(child) === 'w:tc').reduce((sum, cell) => {
+            const pr = children(cell).find(child => name(child) === 'w:tcPr')
+            const span = pr && children(pr).find(child => name(child) === 'w:gridSpan')
+            return sum + Number(span ? attribute(span, 'val') : 1)
+          }, 0) : 0
           if (sourceRows.length !== rows.length || sourceColumns !== columns) {
             throw new Error('Source story table correspondence changed')
           }
@@ -205,16 +223,30 @@ export function renderSourceOwnedStoryPreview(parts: OoxmlZipPart[], stories: un
         const resolution = resolveStoryTablePreview(context.styles, styleId, {
           rows: rows.length, columns, look: tableLook(tables.length), theme
         })
-        tables.push(resolution.table)
-        rows.forEach((row, rowIndex) => ((row.content ?? []) as Node[]).forEach((cell, columnIndex) => {
+        const merged = rows.some(row => row.content?.some(cell => cell.attrs?.colSpan || cell.attrs?.verticalMerge))
+        if (merged && resolution.cells.some(row => row.some(cell => JSON.stringify(cell) !== JSON.stringify(resolution.cells[0][0])))) {
+          throw new Error('Conditional style regions across merged story cells are not supported')
+        }
+        tables.push({ ...resolution.table, ...(resolution.table.cells ? { cells: rows.map((row, rowIndex) => {
+          let column = 0
+          return (row.content ?? []).map(cell => {
+            const result = resolution.table.cells?.[rowIndex]?.[column]
+            column += cell.attrs?.colSpan ?? 1
+            return result!
+          })
+        }) } : {}) })
+        rows.forEach((row, rowIndex) => {
+          let columnIndex = 0
+          ;((row.content ?? []) as Node[]).forEach(cell => {
           const conditional = resolution.cells[rowIndex][columnIndex]
+          columnIndex += cell.attrs?.colSpan ?? 1
           const cellContext: StoryContext = {
             inheritedRunProperties: resolution.runProperties,
             conditionalRunProperties: conditional.runProperties,
             conditionalParagraphProperties: conditional.paragraphProperties
           }
           ;((cell.content ?? []) as Node[]).forEach(paragraph => visit(paragraph, cellContext))
-        }))
+        }) })
         return
       }
       node.content?.forEach(child => visit(child, current))
@@ -283,7 +315,7 @@ export function renderSourceOwnedStoryPreview(parts: OoxmlZipPart[], stories: un
           const properties = children(item).find(child => name(child) === 'w:rPr')
           const directRunProperties = properties ? raw(sourcePart!.data.toString(), properties) : undefined
           const characterStyleId = directRunProperties ? directCharacterStyleId(directRunProperties, catalog) : undefined
-          if (directRunProperties) propertyRoot(directRunProperties, catalog, 'rPr', ['rStyle'])
+          if (directRunProperties) propertyRoot(directRunProperties, catalog, 'rPr', ['rStyle', 'shd'])
           const bound = { ...runOptions,
             ...(characterStyleId ? { characterStyleId } : {}),
             ...(directRunProperties ? { directRunProperties } : {}) }
@@ -322,7 +354,11 @@ export function renderSourceOwnedStoryPreview(parts: OoxmlZipPart[], stories: un
       // underscore/middleDot) flows to the shared story tab resolver, which
       // stays the single authority on what a story layout can paint; leaders
       // beyond that set keep refusing there instead of being silently dropped.
-      const resolvedTabs = resolveWordStoryTabStops(tabLayers.map(layer => layer?.map(stop => ({ ...stop, leader: stop.leader }))))
+      const resolvedTabs = resolveWordStoryTabStops(tabLayers.map(layer => layer?.map(stop => {
+        // Body-only expansion: a shared paragraph token is not story support.
+        if (stop.leader === 'heavy') throw new Error('Unsupported Word story tab leader')
+        return { ...stop, leader: stop.leader }
+      })))
       if (resolvedTabs) format.tabs = resolvedTabs
       else delete format.tabs
       const label = labels[index]

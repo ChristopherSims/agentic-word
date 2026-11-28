@@ -9,7 +9,7 @@ import {
 /**
  * Leader kinds the explicit body-tab control may author on a proven stop: no
  * leader at all (absent), an explicit `none`, `dot`, `hyphen`, `underscore` or
- * `middleDot`. `heavy` and any other (or unknown) kind stay refused. Admitting
+ * `middleDot` or a solid-rule `heavy` leader. Unknown kinds stay refused. Admitting
  * `underscore` keeps parity with the shared WordParagraphFormat (which has
  * always parsed it) and with the measured geometry path's paintable leader set
  * (`.` / `-` / `_` / U+00B7), so an underscore stop stays eligible here.
@@ -18,7 +18,7 @@ import {
  * the leader glyph budget, or a first-forward stop that would overlap or
  * right/center overflow).
  */
-const PROVABLE_LEADERS: ReadonlySet<string> = new Set(['none', 'dot', 'hyphen', 'underscore', 'middleDot'])
+const PROVABLE_LEADERS: ReadonlySet<string> = new Set(['none', 'dot', 'hyphen', 'underscore', 'middleDot', 'heavy'])
 
 /**
  * Conservative UI scope for the explicit body-tab control. Every explicit stop
@@ -31,9 +31,8 @@ const PROVABLE_LEADERS: ReadonlySet<string> = new Set(['none', 'dot', 'hyphen', 
  * advance rule is proven for those — EXCEPT that a `decimal` stop becomes
  * provable when the paragraph carries a BOUND decimal-alignment context (see
  * below). A stop may carry no leader, an explicit
- * `none`, or a `dot`, `hyphen`, `underscore` or `middleDot` leader in any
- * per-stop combination with the three provable kinds; other leaders (heavy or
- * anything unproven) stay refused. Each stop keeps its own leader; the leader
+ * `none`, or a `dot`, `hyphen`, `underscore`, `middleDot` or `heavy` leader in any
+ * per-stop combination with the three provable kinds; unknown leaders stay refused. Each stop keeps its own leader; the leader
  * is never re-paired across stops. The leader is paragraph stop metadata
  * only: it is never copied into the `wordTab` atom or its text, so a literal
  * `-`, `_` or U+00B7 never appears as a structural tab or as canonical text

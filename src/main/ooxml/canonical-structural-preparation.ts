@@ -30,7 +30,7 @@ import { readZipParts, writeZipParts, type OoxmlZipPart } from '../ooxml-zip'
 import { OoxmlPackage } from './package-store'
 import { documentContext } from './section-authoring'
 import { importSections, storyRelationshipIds, storyRelationshipNamespace } from './sections'
-import { enableEvenStories, publishStoryPartBound } from './story-publication'
+import { enableEvenStories, publishStoryPartBound, publishCapturedStoryClone } from './story-publication'
 import { refreshBodyTabDerivedMetadata } from './body-tabs-source'
 import {
   compileStructuralSectionChange, prepareStructuralSectionChange,
@@ -66,6 +66,8 @@ export interface CanonicalStoryDraft {
   /** Unbound story draft; `model` may be an explicit blank (suppression). */
   story: WordStory
   placements: CanonicalStoryPlacement[]
+  /** Main-only captured part identity; clone exact source bytes instead of serializing a draft. */
+  cloneOf?: string
 }
 
 export interface CanonicalStructuralIntents {
@@ -184,7 +186,19 @@ export function prepareCanonicalStructuralSectionChange(args: CanonicalStructura
     if (!draft || !isBlockId(draft.draftId) || draftIds.has(draft.draftId)) throw new Error('Invalid canonical story draft identity')
     draftIds.add(draft.draftId)
     const story = draft.story
-    if (!story || story.partName || story.relationshipId || story.checksum || !story.model) {
+    // A captured source part may be referenced by section slots under a
+    // different variant than the catalog recorded for it (one part, several
+    // `w:type`s), so the clone resolves by part identity and kind and is then
+    // re-published under the placement's variant. Everything except the
+    // variant must still match the captured baseline story exactly.
+    const capturedClone = draft.cloneOf === undefined ? undefined :
+      baseStories.stories.find(existing => existing.partName === draft.cloneOf &&
+        existing.kind === story?.kind)
+    if (draft.cloneOf !== undefined && (!capturedClone ||
+      JSON.stringify({ ...story, variant: capturedClone.variant }) !== JSON.stringify(capturedClone))) {
+      throw new Error('Story clone is not the captured baseline story')
+    }
+    if (!story || (!capturedClone && (story.partName || story.relationshipId || story.checksum || !story.model))) {
       throw new Error('Canonical story drafts must be unbound with an explicit model')
     }
     if (baseStories.stories.some(existing =>
@@ -194,6 +208,15 @@ export function prepareCanonicalStructuralSectionChange(args: CanonicalStructura
     if (!Array.isArray(draft.placements) || !draft.placements.length) {
       throw new Error('Canonical story drafts require at least one section placement')
     }
+    if (capturedClone) {
+      // Publish from the draft so a source part referenced under another
+      // variant is cloned under the placement's variant; the model, bytes and
+      // relationship binding still come from the verified captured source.
+      const assigned = publishCapturedStoryClone(candidateParts, story, relationshipNamespace)
+      published.push({ draftId: draft.draftId, ...assigned, blank: false })
+      continue
+    }
+    if (!story.model) throw new Error('Story draft requires an editable model')
     const carriesRichBinding = (node: unknown): boolean => {
       if (!node || typeof node !== 'object') return false
       if (Array.isArray(node)) return node.some(carriesRichBinding)

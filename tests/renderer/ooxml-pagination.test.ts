@@ -135,6 +135,41 @@ describe('page planning', () => {
     expect(pages[1].sectionIndex).toBe(0)
     expect(pages[1].footerVariant).toBe('default')
   })
+  it('does not repeat the governing section title page or restart at a later continuous boundary', () => {
+    const sections = [section({ titlePage: true, pageNumberStart: 4 }),
+      section({ startType: 'continuous' })]
+    const { pages } = planOoxmlPages(sections, [flow([0, 1])], [3], [[0, 2]], {
+      storySectionRule: 'firstOnPage', evenAndOddHeaders: true,
+      stories: { header: { default: 'D', first: 'F', even: 'E' }, footer: { first: 'FF', even: 'FE' } }
+    })
+    expect(pages.map(page => page.pageNumber)).toEqual([4, 5, 6])
+    expect(pages[2]).toMatchObject({ sectionIndex: 0, isFirstOfSection: false,
+      headerVariant: 'even', footerVariant: 'even', sectionsOnPage: [0, 1] })
+  })
+  it.each(['firstOnPage', 'lastOnPage'] as const)('retains every same-page section with the %s policy', storySectionRule => {
+    const sections = [section(), section({ startType: 'continuous' }), section({ startType: 'continuous', titlePage: true })]
+    const { pages } = planOoxmlPages(sections, [flow([0, 1, 2])], [3], [[0, 1, 1]], {
+      storySectionRule, sectionStories: [
+        { header: { default: 'D0', first: 'F0' } },
+        { header: { default: 'D1', first: 'F1' } },
+        { header: { default: 'D2', first: 'F2' } }
+      ]
+    })
+    expect(pages[1].sectionsOnPage).toEqual([0, 1, 2])
+    expect(pages[1]).toMatchObject(storySectionRule === 'firstOnPage'
+      ? { sectionIndex: 0, isFirstOfSection: false, headerVariant: 'default' }
+      : { sectionIndex: 2, isFirstOfSection: true, headerVariant: 'first' })
+    expect(pages[2].sectionsOnPage).toEqual([2])
+  })
+  it.each(['firstOnPage', 'lastOnPage'] as const)('keeps all sections that start on the first page with the %s policy', storySectionRule => {
+    const sections = [section({ titlePage: true }), section({ startType: 'continuous' }),
+      section({ startType: 'continuous', titlePage: true })]
+    const { pages } = planOoxmlPages(sections, [flow([0, 1, 2])], [1], [[0, 0, 0]], {
+      storySectionRule, stories: { header: { default: 'D', first: 'F' } }
+    })
+    expect(pages[0]).toMatchObject({ sectionsOnPage: [0, 1, 2], isFirstOfSection: true,
+      sectionIndex: storySectionRule === 'firstOnPage' ? 0 : 2, headerVariant: 'first' })
+  })
   it('leaves the title-page story blank (not default) when only default is authored', () => {
     const sections = [section({ titlePage: true })]
     const { pages, warnings } = planOoxmlPages(sections, [flow([0])], [1], [[0]], { stories: { header: { default: 'D' } } })

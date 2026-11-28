@@ -31,7 +31,7 @@ import type { WordParagraphFormat } from '../../shared/word-formatting'
  * Any inheritance that is not provable refuses instead of widening on an
  * assumption: a missing/cyclic/non-paragraph style, malformed/foreign/
  * duplicate layer stops, any unsupported applicable tab kind
- * (unverified decimal/heavy), or any inherited numbering/outline level/indent/
+ * (unverified decimal or unknown leader), or any inherited numbering/outline level/indent/
  * bidi/alignment. Unrelated, unused styles never poison a proven chain.
  */
 export interface WordBodyTabProof {
@@ -138,9 +138,8 @@ export function parseTabStops(tabs: XmlNode): WordBodyTabDefinition[] | null {
     const value = attribute(stop, 'val')
     if (value !== 'left' && value !== 'right' && value !== 'center' && value !== 'decimal' && value !== 'bar' && value !== 'clear') return null
     // Leaders are provable only when absent, 'none', 'dot', 'hyphen',
-    // 'underscore' or 'middleDot': a patterned leader fills the stop's gap
-    // without changing the stop geometry. Every other leader kind (heavy/...)
-    // stays unprovable.
+    // 'underscore', 'middleDot' or 'heavy': paint fills the stop's gap
+    // without changing the stop geometry. Unknown leader kinds refuse.
     const leader = attribute(stop, 'leader')
     if ((value === 'clear' || value === 'bar') && leader !== undefined && leader !== 'none') return null
     if (leader !== undefined && !(WORD_BODY_TAB_LEADERS as readonly string[]).includes(leader)) return null
@@ -596,8 +595,7 @@ export function bodyTabContextForNode(node: WordBodyTabCandidateNode, block: Xml
   const inherited = resolver.inherited(styleId)
   if (!inherited || inherited.stylesChecksum === null) return null
   const directStops = format?.tabs ?? []
-  // Clears remove definitions; bars require the physical/default proof and
-  // heavy leaders stay unprovable. A decimal
+  // Clears remove definitions; bars require the physical/default proof. A decimal
   // direct stop is admitted here only because the physical proof above already
   // required a verified host decimal profile for any active decimal target.
   if (directStops.some(stop => !isWordBodyTabDefinition(stop))) return null

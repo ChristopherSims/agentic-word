@@ -168,7 +168,8 @@ export async function verifyWordStoryPreviewFit(html: string, signal: AbortSigna
         const story = sheet.querySelector(kind)
         if (!story?.textContent && !story?.querySelector('img,table')) continue
         const rect = story!.getBoundingClientRect()
-        if (story!.scrollWidth > story!.clientWidth + 1 || rect.left < page.left - 1 || rect.right > page.right + 1 ||
+        if (story!.scrollWidth > story!.clientWidth + 1 || story!.scrollHeight > story!.clientHeight + 1 ||
+          rect.left < page.left - 1 || rect.right > page.right + 1 ||
           rect.top < page.top - 1 || rect.bottom > page.bottom + 1 ||
           (kind === 'header' ? rect.bottom > body.top + 1 : rect.top < body.bottom - 1)) {
           throw new Error(`Rich ${kind} exceeds its captured page margin`)

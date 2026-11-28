@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
+import { StarterKit } from '../../src/shared/editor-starter-kit'
 import { WordSourceReferences, WordPreservedBlock } from '../../src/shared/word-fidelity'
 describe('Word source references through real editor serialization', () => {
   it('retains integer references and inert object labels through HTML recreation', () => {

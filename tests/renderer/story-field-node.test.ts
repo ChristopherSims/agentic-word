@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import {
   WORD_FIELD_EXTENSION_REGISTRATION, WORD_FIELD_NODE_NAME, WordFieldNode, isWordFieldNodeValue,
   wordFieldNodeAttrsFromHtml
@@ -229,7 +230,7 @@ describe('authored story field inline atom (HTML boundary)', () => {
         content: { type: 'doc', content: [{ type: 'paragraph', content: [{ type: WORD_FIELD_NODE_NAME, attrs }] }] }
       })
       try {
-        const field = editor.getJSON().content?.[0].content?.[0]
+        const field = editorJSON(editor!).content?.[0].content?.[0]
         expect(field?.type).toBe(WORD_FIELD_NODE_NAME)
         // Every declared switch attribute is materialized by the schema, so an
         // absent parameter is an explicit `null` and never a lost key.
@@ -241,7 +242,7 @@ describe('authored story field inline atom (HTML boundary)', () => {
         expect(html).not.toContain('instruction')
         const reimported = new Editor({ extensions: [StarterKit, WordFieldNode], content: html })
         try {
-          const again = reimported.getJSON().content?.[0].content?.[0]
+          const again = editorJSON(reimported!).content?.[0].content?.[0]
           expect(again?.type).toBe(WORD_FIELD_NODE_NAME)
           expect(wordStoryFieldNodeParams(again?.attrs as never))
             .toEqual(wordStoryFieldNodeParams(field?.attrs as never))
@@ -258,7 +259,7 @@ describe('authored story field inline atom (HTML boundary)', () => {
         content: [{ type: WORD_FIELD_NODE_NAME, attrs: { kind: 'page', cached: '1' } }] }] }
     })
     try {
-      expect(legacy.getJSON().content?.[0].content?.[0].attrs)
+      expect(editorJSON(legacy!).content?.[0].content?.[0].attrs)
         .toMatchObject({ pageNumbers: null, separator: null, numberFormat: null })
       const html = legacy.getHTML()
       expect(html).not.toContain('data-word-field-pagenumbers')
@@ -277,7 +278,7 @@ describe('authored story field inline atom (HTML boundary)', () => {
       ] }] }
     })
     try {
-      const json = editor.getJSON()
+      const json = editorJSON(editor!)
       const field = json.content?.[0].content?.[1]
       expect(field?.type).toBe(WORD_FIELD_NODE_NAME)
       expect(field?.attrs).toMatchObject({ kind: 'ref', bookmark: 'Target', hyperlink: true, cached: 'Chapter One' })
@@ -289,7 +290,7 @@ describe('authored story field inline atom (HTML boundary)', () => {
       // HTML import rebuilds the same typed node and the same instruction.
       const reimported = new Editor({ extensions: [StarterKit, WordFieldNode], content: html })
       try {
-        const again = reimported.getJSON().content?.[0].content?.[1]
+        const again = editorJSON(reimported!).content?.[0].content?.[1]
         expect(again?.type).toBe(WORD_FIELD_NODE_NAME)
         expect(again?.attrs?.cached).toBe('Chapter One')
         expect(wordStoryFieldNodeParams(again?.attrs as never))
@@ -309,7 +310,7 @@ describe('authored story field inline atom (HTML boundary)', () => {
       content: '<p><span data-word-field-kind="dde" data-word-field-text="x">x</span></p>'
     })
     try {
-      expect(JSON.stringify(editor.getJSON())).not.toContain(WORD_FIELD_NODE_NAME)
+      expect(JSON.stringify(editorJSON(editor!))).not.toContain(WORD_FIELD_NODE_NAME)
     } finally { editor.destroy() }
   })
 })

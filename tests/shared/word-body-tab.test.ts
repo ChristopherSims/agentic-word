@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import { describe, expect, it } from 'vitest'
 import { Editor, getSchema } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
+import { StarterKit } from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions, WordTab } from '../../src/shared/canonical-schema'
 
 const makeEditor = (content: string | object) =>
@@ -26,7 +27,7 @@ describe('wordTab canonical atom', () => {
     try {
       editor.commands.setTextSelection(6)
       expect(editor.commands.insertWordTab()).toBe(true)
-      const paragraph = editor.getJSON().content![0]
+      const paragraph = editorJSON(editor!).content![0]
       expect(paragraph.type).toBe('paragraph')
       expect(paragraph.content!.map(node => node.type)).toEqual(['text', 'wordTab', 'text'])
       expect(paragraph.content![1]).toEqual({ type: 'wordTab' })
@@ -45,7 +46,7 @@ describe('wordTab canonical atom', () => {
   it('parses a marked span back to the atom instead of flattening to literal text', () => {
     const reparsed = makeEditor(`<p>A<span data-word-tab="true">${TAB}</span>B</p>`)
     try {
-      const content = reparsed.getJSON().content![0].content!
+      const content = editorJSON(reparsed!).content![0].content!
       expect(content.map(node => node.type)).toEqual(['text', 'wordTab', 'text'])
       expect(content[1]).toEqual({ type: 'wordTab' })
     } finally { reparsed.destroy() }
@@ -54,7 +55,7 @@ describe('wordTab canonical atom', () => {
   it('ignores arbitrary serialized children inside a marked span', () => {
     const reparsed = makeEditor('<p>A<span data-word-tab="true">bogus <b>content</b></span>B</p>')
     try {
-      const content = reparsed.getJSON().content![0].content!
+      const content = editorJSON(reparsed!).content![0].content!
       expect(content.map(node => node.type)).toEqual(['text', 'wordTab', 'text'])
       expect(content[1]).toEqual({ type: 'wordTab' })
     } finally { reparsed.destroy() }
@@ -63,7 +64,7 @@ describe('wordTab canonical atom', () => {
   it('does not claim ordinary spans or plain literal tabs', () => {
     const editor = makeEditor(`<p>A<span>${TAB}</span>B</p><p>C${TAB}D</p>`)
     try {
-      const json = editor.getJSON()
+      const json = editorJSON(editor!)
       expect(JSON.stringify(json)).not.toContain('wordTab')
       const first = json.content![0].content!
       expect(first.every(node => node.type === 'text')).toBe(true)
@@ -82,12 +83,12 @@ describe('wordTab canonical atom', () => {
     const editor = makeEditor('<p>AB</p>')
     try {
       editor.commands.setTextSelection(2)
-      const before = JSON.stringify(editor.getJSON())
+      const before = JSON.stringify(editorJSON(editor!))
       // Any existing Tab/Shift+Tab handling (focus/list/table navigation) is
       // untouched; what matters is no shortcut inserts a wordTab or edits text.
       editor.commands.keyboardShortcut('Tab')
       editor.commands.keyboardShortcut('Shift-Tab')
-      expect(JSON.stringify(editor.getJSON())).toBe(before)
+      expect(JSON.stringify(editorJSON(editor!))).toBe(before)
       expect(before).not.toContain('wordTab')
     } finally { editor.destroy() }
   })
@@ -97,10 +98,10 @@ describe('wordTab canonical atom', () => {
     try {
       editor.commands.setTextSelection(6)
       editor.commands.insertWordTab()
-      expect(editor.getJSON().content![0].content!.map(node => node.type)).toEqual(['text', 'wordTab', 'text'])
+      expect(editorJSON(editor!).content![0].content!.map(node => node.type)).toEqual(['text', 'wordTab', 'text'])
       editor.commands.undo()
       // Only the insertion is undone; the loaded document content survives.
-      expect(editor.getJSON().content![0].content!.map(node => node.type)).toEqual(['text'])
+      expect(editorJSON(editor!).content![0].content!.map(node => node.type)).toEqual(['text'])
       expect(editor.getText()).toBe('Hello world')
     } finally { editor.destroy() }
   })
@@ -121,7 +122,7 @@ describe('wordTab canonical atom', () => {
       }
     })
     try {
-      const atom = editor.getJSON().content![0].content![1]
+      const atom = editorJSON(editor!).content![0].content![1]
       expect(atom.type).toBe('wordTab')
       expect(atom.marks).toEqual([{ type: 'bold' }])
       expect(atom.attrs).toBeUndefined()
@@ -140,7 +141,7 @@ describe('wordTab canonical atom', () => {
       }
     })
     try {
-      expect(editor.getJSON().content![0].content![0]).toEqual({ type: 'wordTab' })
+      expect(editorJSON(editor!).content![0].content![0]).toEqual({ type: 'wordTab' })
     } finally { editor.destroy() }
   })
 })

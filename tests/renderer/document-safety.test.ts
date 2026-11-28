@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { PageBreak, CommentMark } from '../../src/renderer/extensions'
 import { FootnoteReference } from '../../src/renderer/components/Footnotes'
 import { searchDocument } from '../../src/renderer/utils/document-search'

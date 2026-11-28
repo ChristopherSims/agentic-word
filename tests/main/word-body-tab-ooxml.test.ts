@@ -237,10 +237,10 @@ describe('OOXML body tab paragraphs with proven explicit left stops', () => {
     }
   })
 
-  it('refuses heavy leaders, patterned bars, unsafe styles, numbering, bidi and nonzero indents', () => {
+  it('refuses unknown leaders, patterned bars, unsafe styles, numbering, bidi and nonzero indents', () => {
     const runs = '<w:r><w:t>A</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>B</w:t></w:r>'
     const cases = [
-      tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="heavy"/></w:tabs></w:pPr>'),
+      tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="unproven"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="bar" w:pos="1440" w:leader="heavy"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:pStyle w:val="Heading1"/><w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr><w:tabs><w:tab w:val="left" w:pos="1440"/></w:tabs></w:pPr>'),
@@ -375,7 +375,7 @@ describe('canonical DOCX export of authored word tabs', () => {
     // standalone writer has no captured source proof (and no verified host
     // profile) for one, so it stays outside this path.
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
-      { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] } }, content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)
+      { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'unproven' }] } }, content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
       { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'decimal' }] } }, content)] } as never)).rejects.toThrow(/tab stops/)
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(

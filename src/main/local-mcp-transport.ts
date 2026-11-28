@@ -115,7 +115,7 @@ export class LocalMcpTransport {
     })
     socket.on('data', bytes => {
       if (buffer.length + bytes.length > LIVE_MCP_MAX_FRAME + 1) { socket.destroy(); return }
-      buffer = Buffer.concat([buffer, bytes])
+      buffer = Buffer.concat([buffer, typeof bytes === 'string' ? Buffer.from(bytes) : bytes])
       let newline: number
       while ((newline = buffer.indexOf(10)) !== -1) {
         const line = buffer.subarray(0, newline).toString('utf8').replace(/\r$/, '')

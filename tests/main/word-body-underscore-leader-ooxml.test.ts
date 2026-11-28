@@ -190,14 +190,14 @@ describe('OOXML body tab paragraphs with underscore leaders on proven explicit s
         { position: 4680, alignment: 'right', leader: 'underscore' }] })
   })
 
-  it('refuses heavy leaders and protected shapes beside underscore stops', () => {
+  it('refuses unknown leaders and protected shapes beside underscore stops', () => {
     const cases = [
       // Every leader beyond none/dot/hyphen/underscore/middleDot stays preservation-only.
-      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="heavy"/></w:tabs></w:pPr>'),
+      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="unproven"/></w:tabs></w:pPr>'),
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="right" w:pos="4680" w:leader="wave"/></w:tabs></w:pPr>'),
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader=""/></w:tabs></w:pPr>'),
       // One bad leader poisons the whole set even beside valid underscore stops.
-      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="underscore"/><w:tab w:val="right" w:pos="4680" w:leader="heavy"/></w:tabs></w:pPr>'),
+      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="underscore"/><w:tab w:val="right" w:pos="4680" w:leader="unproven"/></w:tabs></w:pPr>'),
       // Foreign-namespace or unbound leader/val/pos attributes stay unprovable.
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" x:leader="underscore" xmlns:x="http://example.com/foreign"/></w:tabs></w:pPr>'),
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" leader="underscore"/></w:tabs></w:pPr>'),
@@ -342,7 +342,7 @@ describe('canonical DOCX export of authored underscore-leader word tabs', () => 
 
   it('refuses other leaders and protected shapes on canonical authoring', async () => {
     // Leaders beyond none/dot/hyphen/underscore/middleDot stay refused on every known kind.
-    for (const leader of ['heavy', 'wave', 'dash']) {
+    for (const leader of ['unproven', 'wave', 'dash']) {
       await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
         { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader }] } },
         content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)
@@ -350,7 +350,7 @@ describe('canonical DOCX export of authored underscore-leader word tabs', () => 
     // One bad leader poisons a mixture that also carries valid underscore stops.
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
       { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'underscore' },
-        { position: 4680, alignment: 'right', leader: 'heavy' }] } },
+        { position: 4680, alignment: 'right', leader: 'unproven' }] } },
       content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)
     // Unsupported kinds, bad positions and duplicates stay refused beside underscores.
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
@@ -386,5 +386,49 @@ describe('canonical DOCX export of authored underscore-leader word tabs', () => 
     await expect(exportCanonicalDocx({ type: 'doc', content: [{ type: 'heading',
       attrs: { level: 1, wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'underscore' }] } }, content }] } as never))
       .rejects.toThrow(/ordinary body paragraphs/)
+  })
+})
+
+describe('bounded heavy body-tab source and canonical export', () => {
+  it.each(['left', 'right', 'center'] as const)('roundtrips a %s heavy stop and tab edits without derived paint', alignment => {
+    const pPr = `<w:pPr><w:tabs><w:tab w:val="${alignment}" w:pos="1440" w:leader="heavy"/></w:tabs></w:pPr>`
+    const bytes = document(tabbed(RUNS, pPr))
+    const model = importWordFidelity(bytes) as unknown as Model
+    expect(inlineTypes(model)).toEqual(['text', 'wordTab', 'text'])
+    expect(firstParagraph(model).attrs?.wordParagraphFormat).toEqual({ version: 1,
+      tabs: [{ position: 1440, alignment, leader: 'heavy' }] })
+    expect(exportWordFidelity(bytes, model as never, model as never)).toEqual(bytes)
+    expect(canonicalModelHTML(model as never)).not.toContain('data-word-body-tab-leader')
+    const next = clone(model)
+    firstParagraph(next).content = [
+      { type: 'text', text: 'Changed' }, { type: 'wordTab' }, { type: 'wordTab' },
+      { type: 'text', text: 'Tail', marks: [{ type: 'bold' }] }
+    ]
+    const saved = exportWordFidelity(bytes, model as never, next as never)
+    expect(body(saved)).toContain(pPr)
+    const reopened = importWordFidelity(saved) as unknown as Model
+    expect(inlineTypes(reopened)).toEqual(['text', 'wordTab', 'wordTab', 'text'])
+    expect(firstParagraph(reopened).attrs?.wordParagraphFormat).toEqual(firstParagraph(model).attrs?.wordParagraphFormat)
+    expect(firstParagraph(reopened).content![3].marks).toEqual([{ type: 'bold' }])
+  })
+
+  it('serializes heavy verbatim in source-less DOCX despite the docx library enum omission', async () => {
+    const model = { type: 'doc', content: [{ type: 'paragraph',
+      attrs: { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] } },
+      content: [{ type: 'text', text: 'A' }, { type: 'wordTab' }, { type: 'text', text: 'B' }] }] }
+    const bytes = await exportCanonicalDocx(model as never)
+    expect(body(bytes)).toContain('w:leader="heavy"')
+    const reopened = importWordFidelity(bytes) as unknown as Model
+    expect(inlineTypes(reopened)).toEqual(['text', 'wordTab', 'text'])
+    expect(firstParagraph(reopened).attrs?.wordParagraphFormat).toMatchObject({
+      tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }]
+    })
+  })
+
+  it.each(['bar', 'clear'])('still preserves a %s with a heavy leader rather than modeling it', alignment => {
+    const bytes = document(tabbed(RUNS, `<w:pPr><w:tabs><w:tab w:val="${alignment}" w:pos="1440" w:leader="heavy"/></w:tabs></w:pPr>`))
+    const model = importWordFidelity(bytes) as unknown as Model
+    expect(firstParagraph(model).type).not.toBe('paragraph')
+    expect(exportWordFidelity(bytes, model as never, model as never)).toEqual(bytes)
   })
 })

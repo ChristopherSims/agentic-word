@@ -467,6 +467,21 @@ span[data-word-tab="true"][data-word-body-tab-leader="middleDot"]::after {
   padding-bottom: var(--word-body-tab-leader-ink, 0px);
   pointer-events: none;
 }
+/* Heavy is a continuous baseline-anchored 1.5pt rule, not repeated glyphs.
+   Keep equivalent to WORD_BODY_TAB_HEAVY_RULE_CSS in word-body-tab-layout. */
+span[data-word-tab="true"][data-word-body-tab-leader="heavy"] {
+  position: relative;
+}
+span[data-word-tab="true"][data-word-body-tab-leader="heavy"]::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: currentColor;
+  pointer-events: none;
+}
 .lexicon-editor-page-gap {
   padding: 0;
   margin: 0;

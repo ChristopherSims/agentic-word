@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, type JSONContent } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
+import { useAppStore } from '../../src/renderer/store/app-store'
 import { Toolbar } from '../../src/renderer/components/Toolbar'
 import { replaceEditorContent } from '../../src/renderer/utils/canonical-editor-content'
 
@@ -46,12 +48,13 @@ function mount(content: JSONContent[]) {
   elements.push(element, host); document.body.append(element, host)
   editor = new Editor({ element, extensions: [StarterKit, ...CanonicalSchemaExtensions, WordSourceReferences],
     content: { type: 'doc', content } })
+  useAppStore.setState({ inspectorOpen: false })
   root = createRoot(host)
   act(() => root!.render(<Toolbar editor={editor!} onOpen={() => {}} onNew={() => {}} onSave={() => {}} />))
   return editor
 }
 const button = () => document.querySelector<HTMLButtonElement>('[aria-label="Insert tab at explicit stop"]')
-const tabsInDoc = (current: Editor) => current.getJSON().content!
+const tabsInDoc = (current: Editor) => editorJSON(current!).content!
   .flatMap(node => node.content ?? []).filter(node => node.type === 'wordTab').length
 const assertNoDotGlyphs = (current: Editor) => {
   // The dot glyph is a layout concern owned by the measured leader run; it must
@@ -59,7 +62,7 @@ const assertNoDotGlyphs = (current: Editor) => {
   expect(current.getHTML()).not.toContain('data-word-body-tab-width')
   expect(current.getHTML()).not.toContain('data-word-tab-leader')
   expect(current.getHTML()).not.toMatch(/\.{2,}/)
-  expect(JSON.stringify(current.getJSON())).not.toMatch(/\.{2,}/)
+  expect(JSON.stringify(editorJSON(current!))).not.toMatch(/\.{2,}/)
 }
 
 describe('explicit dot-leader body-tab toolbar', () => {
@@ -74,7 +77,7 @@ describe('explicit dot-leader body-tab toolbar', () => {
     expect(button()!.getAttribute('aria-label')).toBe('Insert tab at explicit stop')
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
-    const body = current.getJSON().content!
+    const body = editorJSON(current!).content!
     expect(body).toHaveLength(1)
     expect(body[0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
     // The original paragraph text is preserved; only the atom is structural.
@@ -91,7 +94,7 @@ describe('explicit dot-leader body-tab toolbar', () => {
     act(() => { current.commands.setTextSelection(7) })
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
-    const body = current.getJSON().content!
+    const body = editorJSON(current!).content!
     expect(body).toHaveLength(1)
     expect(body[0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
     expect(body[0].content!.map(node => node.text ?? '').join('')).toBe('Before After')
@@ -106,16 +109,16 @@ describe('explicit dot-leader body-tab toolbar', () => {
       replaceEditorContent(current, loadedHtml)
       current.commands.setTextSelection(6)
     })
-    const loaded = current.getJSON()
+    const loaded = editorJSON(current!)
     expect(tabsInDoc(current)).toBe(0)
-    expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(leftDot)
+    expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(leftDot)
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
     expect(tabsInDoc(current)).toBe(1)
-    expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(leftDot)
+    expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(leftDot)
     assertNoDotGlyphs(current)
     act(() => { current.commands.undo() })
-    expect(current.getJSON()).toEqual(loaded)
+    expect(editorJSON(current!)).toEqual(loaded)
     expect(tabsInDoc(current)).toBe(0)
     act(() => { current.commands.redo() })
     expect(tabsInDoc(current)).toBe(1)
@@ -133,19 +136,19 @@ describe('explicit dot-leader body-tab toolbar', () => {
       expect(button()!.disabled).toBe(false)
       act(() => button()!.click())
       expect(tabsInDoc(current)).toBe(1)
-      expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
-      expect(current.getJSON().content![0].content!.map(node => node.text ?? '').join('')).toBe('Before After')
+      expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
+      expect(editorJSON(current!).content![0].content!.map(node => node.text ?? '').join('')).toBe('Before After')
       assertNoDotGlyphs(current)
     })
 
-  it.each(['heavy', 'wave'])(
+  it.each(['unproven', 'wave'])(
     'stays disabled for a %s leader and changes nothing on click', leader => {
       const current = mount([paragraph([{ position: 1440, alignment: 'left', leader }, { position: 2880, alignment: 'right', leader: 'dot' }])])
       act(() => { current.commands.setTextSelection(7) })
       expect(button()!.disabled).toBe(true)
-      const before = current.getJSON()
+      const before = editorJSON(current!)
       act(() => button()!.click())
-      expect(current.getJSON()).toEqual(before)
+      expect(editorJSON(current!)).toEqual(before)
     })
 
   it('leaves old uniform and mixed no-leader/none stops reachable (unchanged behavior)', () => {
@@ -157,7 +160,7 @@ describe('explicit dot-leader body-tab toolbar', () => {
       expect(button()!.disabled).toBe(false)
       act(() => button()!.click())
       expect(tabsInDoc(current)).toBe(1)
-      expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
+      expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
       act(() => { current.commands.undo() })
       expect(tabsInDoc(current)).toBe(0)
       unmount()

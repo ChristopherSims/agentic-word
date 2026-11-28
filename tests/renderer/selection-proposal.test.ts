@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { selectionProposalHTML } from '../../src/renderer/utils/selection-proposal'
 
 describe('request-scoped selection rewrites', () => {

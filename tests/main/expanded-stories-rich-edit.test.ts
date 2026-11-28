@@ -168,7 +168,7 @@ describe('captured rich story apply', () => {
     expect(preparation.model.content).toHaveLength(2)
   })
 
-  it('refuses media outside the captured story graph and invalid models without mutating', () => {
+  it('reuses verified package media outside the story graph while preserving existing relationships', () => {
     const parts = fixture()
     const ctx = wordStoryRichContext(parts, W)
     const withForeignImage = { type: 'doc', content: [
@@ -176,8 +176,18 @@ describe('captured rich story apply', () => {
         { type: WORD_STORY_IMAGE_NODE, attrs: { checksum: sha(GIF), mediaType: 'image/gif', width: 4, height: 4 } }
       ] }
     ] }
-    expect(() => applyRichWordStoryEdit(parts, capturedStory(), withForeignImage, ctx))
-      .toThrow(/not referenced by the captured story relationships/)
+    applyRichWordStoryEdit(parts, capturedStory(), withForeignImage, ctx)
+    const relationships = parts.find(part => part.name === 'word/_rels/header1.xml.rels')!.data.toString()
+    expect(relationships).toContain(`Id="rIdImg" Type="${R}/image" Target="media/image1.png"`)
+    expect(relationships).toContain('Target="media/image2.gif"')
+    expect(parts.find(part => part.name === 'word/media/image2.gif')!.data).toEqual(GIF)
+  })
+  it('refuses unknown media and invalid/stale models without mutating', () => {
+    const parts = fixture(), ctx = wordStoryRichContext(parts, W)
+    const unknown = { type: 'doc', content: [{ type: 'paragraph', content: [{
+      type: WORD_STORY_IMAGE_NODE, attrs: { checksum: sha('missing'), mediaType: 'image/gif', width: 4, height: 4 }
+    }] }] }
+    expect(() => applyRichWordStoryEdit(parts, capturedStory(), unknown, ctx)).toThrow()
     expect(() => applyRichWordStoryEdit(parts, capturedStory(), { type: 'doc', content: [{ type: 'sdt' }] }, ctx))
       .toThrow(/Invalid rich Word story model/)
     expect(() => applyRichWordStoryEdit(parts, { ...capturedStory(), checksum: sha('stale') }, editedModel, ctx))

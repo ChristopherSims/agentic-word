@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Extension, Node as TiptapNode } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { EditorPagination } from '../../src/renderer/extensions/editor-pagination'
@@ -56,7 +56,7 @@ describe('resolveWordBodyTabStopSequence (dot leaders)', () => {
     expect(resolved).toEqual({ ok: true, stops: DOT_SEQ, stopsPx: [96, 288, 480], alignment: null })
   })
   it('refuses unknown leaders honestly', () => {
-    for (const leader of ['heavy', 'dotted']) {
+    for (const leader of ['unproven', 'dotted']) {
       expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader }] }))
         .toEqual({ ok: false, reason: 'unsupported-stop' })
     }
@@ -499,7 +499,7 @@ describe('applyWordBodyTabsInHtml (dot leaders)', () => {
   it('refuses unknown source leaders before measuring (fatal, never faked)', () => {
     const measured = vi.fn(fakeDotMeasure)
     const format: WordBodyTabParagraphFormat = {
-      version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }]
+      version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'unproven' }]
     }
     const result = applyWordBodyTabsInHtml(P_WITH_TAB(format, 'ab'), { contentWidthPx: 624, measure: measured })
     expect(result.refused).toEqual(['unsupported-stop'])

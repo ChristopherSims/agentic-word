@@ -210,8 +210,8 @@ describe('OOXML body tab paragraphs with hyphen leaders on proven explicit stops
     const cases = [
       // Every leader beyond none/dot/hyphen/underscore/middleDot stays preservation-only.
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="dash"/></w:tabs></w:pPr>'),
-      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="right" w:pos="4680" w:leader="heavy"/></w:tabs></w:pPr>'),
-      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="center" w:pos="9360" w:leader="heavy"/></w:tabs></w:pPr>'),
+      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="right" w:pos="4680" w:leader="unproven"/></w:tabs></w:pPr>'),
+      tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="center" w:pos="9360" w:leader="unproven"/></w:tabs></w:pPr>'),
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader="wave"/></w:tabs></w:pPr>'),
       tabbed(RUNS, '<w:pPr><w:tabs><w:tab w:val="left" w:pos="1440" w:leader=""/></w:tabs></w:pPr>'),
       // One bad leader poisons the whole set even beside valid hyphen stops.
@@ -367,7 +367,7 @@ describe('canonical DOCX export of authored hyphen-leader word tabs', () => {
 
   it('refuses other leaders and invalid stop payloads on canonical authoring', async () => {
     // Leaders beyond none/dot/hyphen/underscore/middleDot stay refused on every known kind.
-    for (const leader of ['heavy', 'wave', 'dash']) {
+    for (const leader of ['unproven', 'wave', 'dash']) {
       await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
         { wordParagraphFormat: { version: 1, tabs: [{ position: 1440, alignment: 'left', leader }] } },
         content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)

@@ -6,7 +6,7 @@ import {
   HorizontalPositionAlign, VerticalPositionAlign
 } from 'docx'
 import type { IHorizontalPositionOptions, IVerticalPositionOptions } from 'docx'
-import type { IRunOptions, IParagraphOptions } from 'docx'
+import type { IRunOptions, IParagraphOptions, TabStopDefinition } from 'docx'
 import { canonicalModelJSON } from '../canonical-model'
 import { assertXmlText } from './xml'
 import { normalizedStyle } from './run-format'
@@ -326,7 +326,7 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
       // Modeled tab characters are authored only where a reopen proves the
       // same effective explicit stops, each LEFT, RIGHT or CENTER in any
       // mixture of kinds: an ordinary, unstyled paragraph
-      // with direct stops, leaders limited to none/dot/hyphen/underscore/middleDot,
+      // with direct stops, leaders limited to none/dot/hyphen/underscore/middleDot/heavy,
       // no bidi, no nonzero indents, no list or table context and no
       // inline-page-break mix.
       // Anything else would reopen as a preserved block, so it refuses here
@@ -359,7 +359,7 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
           format.tabs.some(tab => tab.alignment === 'decimal') ||
           format.tabs.length > 64 || !effectiveWordBodyTabFormat(format, null)?.tabs?.length ||
           new Set(format.tabs.map(tab => tab.position)).size !== format.tabs.length) {
-          throw new Error('OOXML word tabs require explicit unique left, right or center tab stops with at most dot, hyphen, underscore or middleDot leaders')
+          throw new Error('OOXML word tabs require explicit unique left, right or center tab stops with at most dot, hyphen, underscore, middleDot or heavy leaders')
         }
         if (format.bidi === true || [format.left, format.right, format.firstLine, format.hanging]
           .some(value => value !== undefined && value !== 0)) {
@@ -374,7 +374,11 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
           lineRule: format.lineRule === 'exact' ? LineRuleType.EXACT : format.lineRule === 'atLeast' ? LineRuleType.AT_LEAST : LineRuleType.AUTO } : undefined,
         indent: format ? { left: format.left, right: format.right, firstLine: format.firstLine, hanging: format.hanging } : undefined,
         keepLines: format?.keepLines, widowControl: format?.widowControl, bidirectional: format?.bidi,
-        tabStops: format?.tabs?.map(tab => ({ position: tab.position, type: tab.alignment, leader: tab.leader })),
+        // docx omits the valid OOXML `heavy` token from its TypeScript enum,
+        // but createTabStopItem serializes leader verbatim. Preserve the token;
+        // regression tests verify the emitted XML and native reopen.
+        tabStops: format?.tabs?.map(tab => ({ position: tab.position, type: tab.alignment,
+          leader: tab.leader as TabStopDefinition['leader'] })),
         heading: node.type === 'heading' ? [HeadingLevel.HEADING_1, HeadingLevel.HEADING_2, HeadingLevel.HEADING_3][attrs.level - 1] : undefined })]
     })
   const body = blocks(root.content || [])

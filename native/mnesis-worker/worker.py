@@ -40,7 +40,7 @@ unavailable worker as a no-op (kill switch, mnesis-phase0-spike.md §Verdict).
 
 Logs go to stderr; stdout carries only protocol frames.
 
-Pinned per the Phase 0 spike: mnesis==0.3.0 (see requirements.txt).
+Pinned to mnesis==0.4.0 (see requirements.txt).
 """
 
 import argparse
@@ -50,7 +50,7 @@ import logging
 import os
 import sys
 
-MNESIS_VERSION = "0.3.0"
+MNESIS_VERSION = "0.4.0"
 PROTOCOL_VERSION = 1
 
 try:

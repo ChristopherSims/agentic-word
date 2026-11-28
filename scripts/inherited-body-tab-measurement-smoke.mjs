@@ -46,7 +46,7 @@
 // painted; the real print gate accepts the projection.
 //
 // Refused (negative): ambiguous clear/set definitions,
-// malformed decimal definitions, patterned bars/heavy stops,
+// malformed decimal definitions, patterned bars/unknown leaders,
 // nonzero indents and bidi stay source-protected; a stale checksum and a
 // margin/geometry drift are refused by the real helpers and block the real
 // print gate.
@@ -570,7 +570,7 @@ try {
     ['duplicate clear/set definitions', packageParts({ styles: stylesXml({ base: stop('clear', 2880) + BASE_TABS }) })],
     ['malformed decimal stop', packageParts({ styles: stylesXml({ base: stop('decimal', 0) + BASE_TABS }) })],
     ['patterned bar stop', packageParts({ styles: stylesXml({ base: stop('bar', 720, 'heavy') + BASE_TABS }) })],
-    ['heavy leader', packageParts({ styles: stylesXml({ base: stop('left', 2880, 'heavy') + BASE_TABS }) })],
+    ['unknown leader', packageParts({ styles: stylesXml({ base: stop('left', 2880, 'wave') + BASE_TABS }) })],
     ['nonzero indent', packageParts({ document: documentXml({
       directPPr: `<w:pStyle w:val="Inherited"/><w:ind w:left="720"/><w:tabs>${DIRECT_TABS}</w:tabs>` }) })],
     ['bidi paragraph', packageParts({ document: documentXml({
@@ -584,7 +584,7 @@ try {
     report.refusals.push({ name, modeledTabs: tabs })
     assert.equal(tabs, 0, `${name} was modeled instead of source-protected`)
   }
-  pass('proven default-only/all-cleared sources retain tabs; duplicate definitions, malformed decimal/patterned bars/heavy, nonzero indent and bidi stay source-protected')
+  pass('proven default-only/all-cleared sources retain tabs; duplicate definitions, malformed decimal/patterned bars/unknown leaders, nonzero indent and bidi stay source-protected')
 
   report.passed = true
   console.log('INHERITED BODY TAB MEASUREMENT SMOKE PASSED')

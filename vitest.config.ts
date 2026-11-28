@@ -3,7 +3,7 @@ import { resolve } from 'path'
 
 export default defineConfig({
   // tsx renderer tests use the automatic JSX runtime (no global React)
-  esbuild: { jsx: 'automatic' },
+  oxc: { jsx: { runtime: 'automatic' } },
   test: {
     globals: true,
     environment: 'node',

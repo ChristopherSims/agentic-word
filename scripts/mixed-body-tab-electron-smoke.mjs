@@ -3,12 +3,13 @@ import { _electron } from 'playwright-core'
 import { execFileSync } from 'node:child_process'
 import AdmZip from 'adm-zip'
 import assert from 'node:assert/strict'
-import { copyFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { closeTestElectronWithoutSaving } from './test-electron-close.mjs'
-import { assertUnderscoreTabInk } from './test-body-tab-ink.mjs'
+import { assertHeavyTabInk, assertUnderscoreTabInk } from './test-body-tab-ink.mjs'
 
+const heavy = process.argv.includes('--heavy')
 const patterns = process.argv.includes('--patterns')
 const clear = process.argv.includes('--clear')
 const decimal = process.argv.includes('--decimal')
@@ -27,14 +28,15 @@ const sourceText = `BeforeLeft${middleText}Right`
 const editedText = `PriorLeft${middleText}Right`
 const inherited = process.argv.includes('--inherited') || clear || defaults
 const underscore = process.argv.includes('--underscore') || inherited
-const dot = process.argv.includes('--dot') || patterns || underscore
-const root = mkdtempSync(join(tmpdir(), barMode ? 'lexicon-body-bar-tabs-' : decimal ? 'lexicon-body-decimal-tabs-' : defaults ? 'lexicon-body-default-tabs-' : clear ? 'lexicon-body-clear-tabs-' : inherited ? 'lexicon-body-inherited-tabs-' : underscore ? 'lexicon-body-underscore-leaders-' : patterns ? 'lexicon-body-pattern-leaders-'
+const dot = process.argv.includes('--dot') || patterns || underscore || heavy
+if (heavy) mkdirSync(resolve('tmp'), { recursive: true })
+const root = mkdtempSync(join(heavy ? resolve('tmp') : tmpdir(), heavy ? 'body-heavy-tabs-' : barMode ? 'lexicon-body-bar-tabs-' : decimal ? 'lexicon-body-decimal-tabs-' : defaults ? 'lexicon-body-default-tabs-' : clear ? 'lexicon-body-clear-tabs-' : inherited ? 'lexicon-body-inherited-tabs-' : underscore ? 'lexicon-body-underscore-leaders-' : patterns ? 'lexicon-body-pattern-leaders-'
   : dot ? 'lexicon-body-dot-leaders-' : 'lexicon-mixed-body-tabs-'))
 const report = { artifacts: root, checks: [] }
 const pass = text => { report.checks.push(text); console.log(`PASS: ${text}`) }
-const stops = [[96, 'left', underscore ? 'underscore' : patterns ? 'hyphen' : dot ? 'dot' : undefined],
-  [288, decimal ? 'decimal' : 'center', underscore ? 'underscore' : patterns ? 'middleDot' : dot ? 'dot' : undefined],
-  [480, 'right', underscore ? 'underscore' : undefined],
+const stops = [[96, 'left', heavy ? 'heavy' : underscore ? 'underscore' : patterns ? 'hyphen' : dot ? 'dot' : undefined],
+  [288, decimal ? 'decimal' : 'center', heavy ? 'heavy' : underscore ? 'underscore' : patterns ? 'middleDot' : dot ? 'dot' : undefined],
+  [480, 'right', heavy ? 'heavy' : underscore ? 'underscore' : undefined],
   [defaults ? 512 : 576, 'left', defaults ? undefined : underscore ? 'middleDot' : patterns ? 'middleDot' : dot ? 'dot' : undefined]]
 const leaderKinds = stops.map(([, , leader]) => leader ?? null)
 function fixture(name, definitions, pieces, styled = false, direct = true) {
@@ -127,9 +129,9 @@ const overflow = fixture('right-edge-overflow',
   [[96, 'left', patterns ? 'middleDot' : dot ? 'dot' : undefined],
     [576, 'center', patterns ? 'hyphen' : dot ? 'dot' : undefined]],
   ['Before', 'Left', 'Long trailing segment'])
-const unsupported = fixture('mixed-unknown-stop', [[96, 'left'], [288, 'right', 'heavy']], ['Before', 'After'])
+const unsupported = fixture('mixed-unknown-stop', [[96, 'left'], [288, 'right', 'wave']], ['Before', 'After'])
 const unsupportedLeader = dot
-  ? fixture('unsupported-leader', [[96, 'left', 'heavy'], [288, 'center', 'dot']], ['Before', 'After']) : null
+  ? fixture('unsupported-leader', [[96, 'left', 'wave'], [288, 'center', 'dot']], ['Before', 'After']) : null
 let app, page
 async function launch(profile) {
   app = await _electron.launch({
@@ -149,6 +151,10 @@ async function launch(profile) {
     await page.reload()
     await page.waitForFunction(() => document.querySelector('.tiptap')?.editor && window.wordapp?.file)
   }
+  // The default-open agent dock selects the slim toolbar, hiding tab controls.
+  // Close it through the real UI, rather than mutating application state.
+  const workspace = page.getByText('Agent Workspace', { exact: true })
+  if (await workspace.isVisible()) await workspace.locator('..').locator('..').getByRole('button').last().click()
 }
 async function stop() {
   if (app) { await closeTestElectronWithoutSaving(app); app = undefined }
@@ -162,6 +168,9 @@ async function open(path, count) {
     editor?.state.doc.descendants(node => { if (node.type.name === 'wordTab') tabs++ })
     return document.body.innerText.includes(path) && editor?.getJSON().attrs.wordSections && tabs === count
   }, { path, count })
+  const workspace = page.getByText('Agent Workspace', { exact: true })
+  if (await workspace.isVisible()) await workspace.locator('..').locator('..').getByRole('button').last().click()
+  await page.getByRole('button', { name: /^Insert tab at (?:explicit stop|next Word stop)$/ }).waitFor()
 }
 const model = () => page.evaluate(() => document.querySelector('.tiptap').editor.getJSON())
 const canonicalHtml = () => page.evaluate(() => document.querySelector('.tiptap').editor.getHTML())
@@ -261,6 +270,14 @@ function leaderPaint({ preview, tail = false, kinds }) {
     const expected = kinds[index]
     if (!expected) return !span.hasAttribute('data-word-body-tab-leader')
     if (span.getAttribute('data-word-body-tab-leader') !== expected) return false
+    if (expected === 'heavy') {
+      const run = span.querySelector('[data-word-body-tab-leader-run]')
+      const css = run ? getComputedStyle(run) : getComputedStyle(span, '::after')
+      return Number(span.getAttribute('data-word-body-tab-leader-glyphs')) === 0 &&
+        (preview ? run?.textContent === '' : span.getAttribute('data-word-body-tab-leader-text') === '') &&
+        css.position === 'absolute' && css.height === '2px' && css.bottom === '0px' &&
+        span.getBoundingClientRect().width > 0 && getComputedStyle(span).overflowX === 'hidden'
+    }
     const glyph = { dot: '.', hyphen: '-', middleDot: '\u00b7', underscore: '_' }[expected]
     if (!glyph) return false
     const count = Number(span.getAttribute('data-word-body-tab-leader-glyphs'))
@@ -467,6 +484,7 @@ try {
   }
   await page.waitForFunction(positions, { preview: false, decimalText: decimal ? middleText : null })
   if (dot) await page.waitForFunction(leaderPaint, { preview: false, kinds: leaderKinds })
+  if (heavy) report.heavyLiveInk = await assertHeavyTabInk(page, '.tiptap span[data-word-tab="true"]')
   if (underscore) report.liveInk = await assertUnderscoreTabInk(page, '.tiptap span[data-word-tab="true"]')
   await page.screenshot({ path: join(root, 'live-mixed-stops.png') })
   // Capture after the initial measured frame, not during native-open identity
@@ -477,6 +495,7 @@ try {
   await page.getByRole('button', { name: 'Print Preview', exact: true }).click()
   await page.waitForFunction(positions, { preview: true, decimalText: decimal ? middleText : null })
   if (dot) await page.waitForFunction(leaderPaint, { preview: true, kinds: leaderKinds })
+  if (heavy) report.heavyPreviewInk = await assertHeavyTabInk(page, '#lexicon-print-pages span[data-word-tab="true"]')
   if (underscore) report.previewInk = await assertUnderscoreTabInk(page, '#lexicon-print-pages span[data-word-tab="true"]')
   await page.screenshot({ path: join(root, 'preview-mixed-stops.png') })
   await page.getByRole('button', { name: 'Close (Esc)', exact: true }).click()
@@ -484,7 +503,7 @@ try {
   assert.equal(await canonicalHtml(), beforeHtml)
   assert(!/\.\.\./.test(beforeHtml))
   pass(`one paragraph uses actual left, ${decimal ? 'system-decimal' : 'center'} and right targets in live and preview without canonical mutation`)
-  if (dot) pass('measured leader glyphs visibly fill only selected gaps in live and preview without canonical HTML changes')
+  if (dot) pass('leaders visibly fill only selected gaps in live and preview without canonical HTML changes')
   const unchanged = join(root, 'unchanged-mixed.docx')
   await saveAs(unchanged)
   assert(readFileSync(unchanged).equals(original))
@@ -536,6 +555,7 @@ try {
   await page.waitForFunction(positions, { preview: false, tail: true, tailStop: defaults ? 512 : 576,
     decimalText: decimal ? middleText : null })
   if (dot) await page.waitForFunction(leaderPaint, { preview: false, tail: true, kinds: leaderKinds })
+  if (heavy) report.heavyReopenedInk = await assertHeavyTabInk(page, '.tiptap span[data-word-tab="true"]')
   if (underscore) report.reopenedInk = await assertUnderscoreTabInk(page, '.tiptap span[data-word-tab="true"]')
   pass(`${defaults ? 'implicit default-grid' : 'explicit'} insertion has isolated undo/redo and all four fields survive continued typing and restart`)
   if (defaults) {

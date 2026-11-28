@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
+import { StarterKit } from '../../src/shared/editor-starter-kit'
 import { BlockIdentities, ensureBlockIdentities } from '../../src/shared/block-identities'
 import { canonicalModelHTML } from '../../src/main/canonical-model'
 import { RevisionHistory, readRevisions, resolveRevision } from '../../src/renderer/extensions/revision-history'

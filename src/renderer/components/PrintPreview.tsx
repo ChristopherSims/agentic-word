@@ -25,6 +25,7 @@ import { NativeWordCatalogDialog } from './NativeWordCatalogDialog'
 import { NativeWordStyleDialog } from './NativeWordStyleDialog'
 import { NativeWordStoryFieldDialog } from './NativeWordStoryFieldDialog'
 import { NativeRichWordStoryDialog } from './NativeRichWordStoryDialog'
+import { NativeSectionStoryDialog, type SectionStorySelection } from './NativeSectionStoryDialog'
 import { isWordRichStories, isWordStoryRichModel } from '../../shared/word-story-rich'
 import type { WordRichStoryCatalogs, WordRichStoryRequest } from '../../shared/word-story-rich-request'
 import { nativeMutationToast, submitNativeMutation } from '../utils/native-word-mutation'
@@ -64,6 +65,9 @@ const PrintPreviewBody: FC = () => {
   const [styleDialogOpen, setStyleDialogOpen] = useState(false)
   const [storyFieldDialogOpen, setStoryFieldDialogOpen] = useState(false)
   const [richCatalogs, setRichCatalogs] = useState<WordRichStoryCatalogs | null>(null)
+  const [sectionStoriesOpen, setSectionStoriesOpen] = useState(false)
+  const [richSelection, setRichSelection] = useState<SectionStorySelection | null>(null)
+  const [richCreate, setRichCreate] = useState(false)
   const richBase = useRef<{ documentId: string; json: string } | null>(null)
   const [sectionDraft, setSectionDraft] = useState<{ index: number; layout: typeof DEFAULT_WORD_PAGE_LAYOUT; titlePage: boolean;
     breakType: WordSectionBreakType; columns: WordColumns; pageNumbering?: WordSectionPageNumbering } | null>(null)
@@ -82,6 +86,7 @@ const PrintPreviewBody: FC = () => {
     setStoryDraft(null); setSectionDraft(null)
     storyBase.current = null; sectionBase.current = null
     richBase.current = null; setRichCatalogs(null)
+    setSectionStoriesOpen(false); setRichSelection(null); setRichCreate(false)
   }, [documentId])
   const model = docTabs.find(tab => tab.id === activeTabId)?.model
   const activeAttrs = useAppStore.getState().editor?.state.doc.attrs || model?.attrs as Record<string, unknown> | undefined
@@ -130,7 +135,7 @@ const PrintPreviewBody: FC = () => {
   const [storyFitError, setStoryFitError] = useState('')
   const warningsBlockPrint = layoutWarningsBlockPrint(layoutWarnings) || richStoryPreviewBlocked || (nativeNumberingRequired && !numbering) ||
     (!!stories?.stories.length && storyFitIdentity !== JSON.stringify([sourceModelIdentity, paginationIdentity, resolvedStories?.packageHash]))
-  const openRichStories = async () => {
+  const openRichStories = async (selection: SectionStorySelection | null = null, create = false) => {
     const state = useAppStore.getState()
     if (!state.editor) return
     const capture = { documentId: state.getActiveDocumentId(), json: JSON.stringify(state.editor.getJSON()) }
@@ -140,7 +145,7 @@ const PrintPreviewBody: FC = () => {
       if (current.getActiveDocumentId() !== capture.documentId || JSON.stringify(current.editor?.getJSON()) !== capture.json) {
         throw new Error('Document changed while reading the story catalogs')
       }
-      richBase.current = capture; setRichCatalogs(catalogs)
+      richBase.current = capture; setRichSelection(selection); setRichCreate(create); setRichCatalogs(catalogs)
     } catch (error) {
       useAppStore.getState().addToast('error', `Rich story catalogs unavailable: ${(error as Error).message}`)
     }
@@ -151,7 +156,8 @@ const PrintPreviewBody: FC = () => {
       JSON.stringify(state.editor?.getJSON()) !== capture.json) {
       state.addToast('warning', 'Document changed. Reopen the rich story dialog.'); return
     }
-    setRichCatalogs(null); state.setPrintPreviewOpen(false); state.setChatSidebarOpen(true)
+    setRichCatalogs(null); setRichCreate(false); setSectionStoriesOpen(false)
+    state.setPrintPreviewOpen(false); state.setChatSidebarOpen(true)
     try {
       const result = await submitNativeMutation({ version: 1, domain: 'storyRich', operation: request.operation },
         { documentId: capture.documentId }, { activeDocumentId: () => useAppStore.getState().getActiveDocumentId() })
@@ -162,6 +168,9 @@ const PrintPreviewBody: FC = () => {
     }
   }
   const sectionCatalog = isWordSections(activeAttrs?.wordSections) ? activeAttrs.wordSections : null
+  const richTarget = sectionCatalog && richSelection ?
+    effectiveStorySlots(sectionCatalog, richSelection.section).find(slot =>
+      slot.kind === richSelection.kind && slot.variant === richSelection.variant)?.target : undefined
   // Unbound additions explicitly request the flags the native publisher enables.
   // Existing captured variants alone never imply settings activation.
   const authoredEven = !!stories?.stories.some(story => !story.partName && story.variant === 'even')
@@ -300,7 +309,7 @@ const PrintPreviewBody: FC = () => {
   const formatDate = () => new Date().toLocaleDateString()
 
   const renderHeader = () => {
-    if (stories) return <div dangerouslySetInnerHTML={{ __html: storyHtml('header') }} />
+    if (stories) return <div style={{ font: '9px Georgia,serif', color: '#666' }} dangerouslySetInnerHTML={{ __html: storyHtml('header') }} />
     const { headerLeft, headerCenter, headerRight, showTitle, showDate } = pageHeaderFooter
     const left = headerLeft || (showTitle ? documentTitle : '')
     const center = headerCenter || (showDate ? formatDate() : '')
@@ -316,7 +325,7 @@ const PrintPreviewBody: FC = () => {
   }
 
   const renderFooter = (page: number) => {
-    if (stories) return <div dangerouslySetInnerHTML={{ __html: storyHtml('footer') }} />
+    if (stories) return <div style={{ font: '9px Georgia,serif', color: '#666' }} dangerouslySetInnerHTML={{ __html: storyHtml('footer') }} />
     const { footerLeft, footerCenter, footerRight, showPageNumbers } = pageHeaderFooter
     const center = showPageNumbers ? formatPageNum(page) : footerCenter
     if (!footerLeft && !center && !footerRight) return null
@@ -502,8 +511,22 @@ const PrintPreviewBody: FC = () => {
       <Button disabled={!activeAttrs?.wordStoryFields} onClick={() => setStoryFieldDialogOpen(true)}>Native story fields…</Button>
       <NativeWordStoryFieldDialog open={storyFieldDialogOpen} onClose={() => setStoryFieldDialogOpen(false)} />
       <Button onClick={() => void openRichStories()}>Native rich stories…</Button>
-      {richCatalogs && <NativeRichWordStoryDialog open onClose={() => setRichCatalogs(null)}
-        catalogs={richCatalogs} captured={stories?.stories.find(story => isWordStoryRichModel(story.model))}
+      <Button disabled={!sectionCatalog} onClick={() => {
+        const state = useAppStore.getState()
+        if (!state.editor) return
+        richBase.current = { documentId: state.getActiveDocumentId(), json: JSON.stringify(state.editor.getJSON()) }
+        setSectionStoriesOpen(true)
+      }}>Section stories…</Button>
+      {sectionStoriesOpen && sectionCatalog && <NativeSectionStoryDialog sections={sectionCatalog} stories={stories}
+        initialSection={paginationResult?.pages[currentPage - 1]?.sectionIndex ?? 0}
+        onClose={() => setSectionStoriesOpen(false)} onSubmit={request => void submitRichStory(request)}
+        onEdit={selection => { setSectionStoriesOpen(false); void openRichStories(selection) }}
+        onCreate={selection => { setSectionStoriesOpen(false); void openRichStories(selection, true) }} />}
+      {richCatalogs && <NativeRichWordStoryDialog open onClose={() => { setRichCatalogs(null); setRichCreate(false) }}
+        catalogs={richCatalogs} section={richSelection?.section}
+        createFor={richCreate && richSelection ? richSelection : undefined}
+        captured={!richCreate ? stories?.stories.find(story => isWordStoryRichModel(story.model) &&
+          (richSelection ? story.partName === richTarget && story.kind === richSelection.kind : true)) : undefined}
         onSubmit={request => void submitRichStory(request)} />}
       <Dialog open={sectionDialogOpen} onClose={() => setSectionDialogOpen(false)} fullWidth maxWidth="sm">
         <DialogTitle>Section {(sectionDraft?.index ?? 0) + 1} settings</DialogTitle>

@@ -12,7 +12,7 @@ Newline-delimited JSON over the worker's stdin/stdout. Logs go to stderr.
 
 ```
 -> {"id":1,"op":"ping","params":{}}
-<- {"id":1,"ok":true,"result":{"mnesis":true,"version":"0.3.0"}}
+<- {"id":1,"ok":true,"result":{"mnesis":true,"version":"0.4.0"}}
 
 -> {"id":2,"op":"record","params":{"documentId":"...","userMessage":"...","assistantResponse":"..."}}
 <- {"id":2,"ok":true,"result":{"userMessageId":"...","assistantMessageId":"...","compactionTriggered":false}}
@@ -36,7 +36,7 @@ retains rows, which is not a real forget). Sessions from older workers
 ## Local setup (development)
 
 ```powershell
-py -3.12 -m venv .venv
+py -3.15 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
@@ -58,7 +58,7 @@ electron-builder ships the worker via `extraResources`:
 To bundle a runtime on Windows, run before `npm run dist`:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File package-runtime.ps1   # downloads embeddable Python 3.12, installs mnesis==0.3.0
+powershell -ExecutionPolicy Bypass -File package-runtime.ps1   # downloads embeddable Python 3.15, installs mnesis==0.4.0
 npm run dist
 ```
 

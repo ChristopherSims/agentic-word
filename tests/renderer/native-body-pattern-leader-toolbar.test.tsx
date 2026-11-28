@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, type JSONContent } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
+import { useAppStore } from '../../src/renderer/store/app-store'
 import { Toolbar } from '../../src/renderer/components/Toolbar'
 import { replaceEditorContent } from '../../src/renderer/utils/canonical-editor-content'
 
@@ -62,12 +64,13 @@ function mount(content: JSONContent[]) {
   elements.push(element, host); document.body.append(element, host)
   editor = new Editor({ element, extensions: [StarterKit, ...CanonicalSchemaExtensions, WordSourceReferences],
     content: { type: 'doc', content } })
+  useAppStore.setState({ inspectorOpen: false })
   root = createRoot(host)
   act(() => root!.render(<Toolbar editor={editor!} onOpen={() => {}} onNew={() => {}} onSave={() => {}} />))
   return editor
 }
 const button = () => document.querySelector<HTMLButtonElement>('[aria-label="Insert tab at explicit stop"]')
-const body = (current: Editor) => current.getJSON().content!
+const body = (current: Editor) => editorJSON(current!).content!
 const tabsInDoc = (current: Editor) => body(current)
   .flatMap(node => node.content ?? []).filter(node => node.type === 'wordTab').length
 const textNodes = (current: Editor) => body(current)
@@ -85,7 +88,7 @@ const assertNoLeaderGlyphs = (current: Editor, expectedText = 'Before After') =>
   expect(html).not.toContain('data-word-tab-leader')
   expect(html).not.toContain('data-word-body-tab-leader')
   expect(html).not.toContain('\u00b7')
-  expect(JSON.stringify(current.getJSON())).not.toContain('\u00b7')
+  expect(JSON.stringify(editorJSON(current!))).not.toContain('\u00b7')
   for (const node of wordTabAtoms(current)) expect(Object.keys(node.attrs ?? {})).toHaveLength(0)
   expect(textNodes(current).join('')).toBe(expectedText)
 }
@@ -160,16 +163,16 @@ describe('explicit patterned-leader body-tab toolbar', () => {
       replaceEditorContent(current, loadedHtml)
       current.commands.setTextSelection(6)
     })
-    const loaded = current.getJSON()
+    const loaded = editorJSON(current!)
     expect(tabsInDoc(current)).toBe(0)
-    expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
+    expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
     expect(tabsInDoc(current)).toBe(1)
-    expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
+    expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
     assertNoLeaderGlyphs(current, 'Loaded text')
     act(() => { current.commands.undo() })
-    expect(current.getJSON()).toEqual(loaded)
+    expect(editorJSON(current!)).toEqual(loaded)
     expect(tabsInDoc(current)).toBe(0)
     act(() => { current.commands.redo() })
     expect(tabsInDoc(current)).toBe(1)
@@ -178,30 +181,30 @@ describe('explicit patterned-leader body-tab toolbar', () => {
   it('undoes and redoes a middleDot insertion in isolation', () => {
     const tabs = middleDot('center')
     const current = mount([paragraph(tabs)])
-    const loaded = current.getJSON()
+    const loaded = editorJSON(current!)
     act(() => { current.commands.setTextSelection(7) })
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
     expect(tabsInDoc(current)).toBe(1)
     assertNoLeaderGlyphs(current)
     act(() => { current.commands.undo() })
-    expect(current.getJSON()).toEqual(loaded)
+    expect(editorJSON(current!)).toEqual(loaded)
     expect(tabsInDoc(current)).toBe(0)
     act(() => { current.commands.redo() })
     expect(tabsInDoc(current)).toBe(1)
     expect(body(current)[0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
   })
 
-  it.each(['heavy', 'wave'])(
+  it.each(['unproven', 'wave'])(
     'stays disabled for an unproven %s leader and changes nothing on click', leader => {
       const current = mount([paragraph([
         { position: 1440, alignment: 'left', leader }, { position: 2880, alignment: 'right', leader: 'hyphen' }
       ])])
       act(() => { current.commands.setTextSelection(7) })
       expect(button()!.disabled).toBe(true)
-      const before = current.getJSON()
+      const before = editorJSON(current!)
       act(() => button()!.click())
-      expect(current.getJSON()).toEqual(before)
+      expect(editorJSON(current!)).toEqual(before)
       expect(tabsInDoc(current)).toBe(0)
     })
 
@@ -212,9 +215,9 @@ describe('explicit patterned-leader body-tab toolbar', () => {
       ])])
       act(() => { current.commands.setTextSelection(7) })
       expect(button()!.disabled).toBe(true)
-      const before = current.getJSON()
+      const before = editorJSON(current!)
       act(() => button()!.click())
-      expect(current.getJSON()).toEqual(before)
+      expect(editorJSON(current!)).toEqual(before)
       expect(tabsInDoc(current)).toBe(0)
     })
 

@@ -66,10 +66,20 @@ export const isWordRichStoryCatalogs = (value: unknown): value is WordRichStoryC
       (item as WordRichStoryCatalogMedia).label.length <= 200)
 }
 
-/** `create` authors a new story slot; `update` rewrites a bound captured story in place. */
+/**
+ * `create` authors a new story slot (`section` absent keeps the legacy global
+ * behavior; present writes only that section's explicit placement); `update`
+ * rewrites a bound captured story in place (optionally section-scoped);
+ * `link`/`unlink` manage one section's inheritance; `suppress` publishes an
+ * explicit blank over an inherited nonblank story; `isolate` clones a shared
+ * captured source into one section without touching other explicit owners.
+ * Every non-authoring operation is kind/variant/section only — no model and no
+ * raw part/relationship bindings.
+ */
 export type WordRichStoryOperation =
-  | { op: 'create'; kind: 'header' | 'footer'; variant: 'default' | 'first' | 'even'; model: Record<string, unknown> }
-  | { op: 'update'; kind: 'header' | 'footer'; variant: 'default' | 'first' | 'even'; model: Record<string, unknown> }
+  | { op: 'create'; kind: 'header' | 'footer'; variant: 'default' | 'first' | 'even'; model: Record<string, unknown>; section?: number }
+  | { op: 'update'; kind: 'header' | 'footer'; variant: 'default' | 'first' | 'even'; model: Record<string, unknown>; section?: number }
+  | { op: 'link' | 'unlink' | 'suppress' | 'isolate'; kind: 'header' | 'footer'; variant: 'default' | 'first' | 'even'; section: number }
 
 export interface WordRichStoryRequest {
   type: 'wordRichStory'
@@ -80,7 +90,21 @@ export const WORD_RICH_STORY_REQUEST_TYPE = 'wordRichStory' as const
 export const isWordRichStoryOperation = (value: unknown): value is WordRichStoryOperation => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
   const operation = value as Record<string, unknown>
-  if (Object.keys(operation).some(key => !['op', 'kind', 'variant', 'model'].includes(key))) return false
+  if (!['header', 'footer'].includes(operation.kind as string) ||
+    !['default', 'first', 'even'].includes(operation.variant as string)) return false
+  const sectionValid = Number.isInteger(operation.section) && (operation.section as number) >= 0 &&
+    (operation.section as number) < 256
+  if (operation.op === 'link' || operation.op === 'unlink' ||
+    operation.op === 'suppress' || operation.op === 'isolate') {
+    // Section-scoped operations carry no model and no raw part/relationship
+    // bindings; the section index is the only addressing surface. Semantic
+    // preconditions (e.g. suppression after the first section) fail closed in
+    // the main-side preparation.
+    return sectionValid && Object.keys(operation).every(key => ['op', 'kind', 'variant', 'section'].includes(key))
+  }
+  if (Object.keys(operation).some(key => !['op', 'kind', 'variant', 'model', 'section'].includes(key))) return false
+  if (operation.section !== undefined &&
+    ((operation.op !== 'create' && operation.op !== 'update') || !sectionValid)) return false
   return (operation.op === 'create' || operation.op === 'update') &&
     ['header', 'footer'].includes(operation.kind as string) &&
     ['default', 'first', 'even'].includes(operation.variant as string) &&

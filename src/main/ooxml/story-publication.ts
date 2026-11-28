@@ -4,6 +4,9 @@ import { isWordSections, type WordSections } from '../../shared/ooxml-sections'
 import { children, escapeXml, parseXml, raw, name, namespace, WORD_NAMESPACES } from './xml'
 import { scalarProperty } from './paragraph-format'
 import { posix } from 'path'
+import { createHash } from 'crypto'
+import { isWordStoryRichModel } from '../../shared/word-story-rich'
+import { storyRelationshipIds, storyRelationshipNamespace } from './sections'
 const relNs = 'http://schemas.openxmlformats.org/package/2006/relationships'
 const contentNs = 'http://schemas.openxmlformats.org/package/2006/content-types'
 export function appendXmlChildren(xml: string, added: string): string {
@@ -78,13 +81,50 @@ function publishTypedPart(parts: OoxmlZipPart[], baseName: string, bytes: Buffer
     id = `lexicon-${baseName}-${number}`
     filename = `word/${id}.xml`
     number++
-  } while (ids.has(id) || parts.some(part => part.name === filename) ||
-    children(typeRoot).some(node => 'attribs' in node && node.attribs.PartName === '/' + filename))
+  } while (ids.has(id) || parts.some(part => part.name === filename || part.name === `word/_rels/${id}.xml.rels`) ||
+    children(typeRoot).some(node => 'attribs' in node &&
+      ['/' + filename, `/word/_rels/${id}.xml.rels`].includes(node.attribs.PartName)))
   parts.push({ name: filename, data: bytes })
   relations.data = Buffer.from(appendXmlChildren(relXml, `<${childName(relRoot, 'Relationship')} Id="${id}" Type="${escapeXml(relationshipType)}" Target="${filename.slice(5)}"/>`))
   types.data = Buffer.from(appendXmlChildren(typeXml,
     `<${childName(typeRoot, 'Override')} PartName="/${filename}" ContentType="${escapeXml(contentType)}"/>`))
   return id
+}
+
+/** Exact captured-story copy, not a rich-model reserialization. Same folder keeps relative targets valid. */
+export function publishCapturedStoryClone(parts: OoxmlZipPart[], story: WordStory, relationshipNamespace: string):
+  { relationshipId: string; partName: string; checksum: string } {
+  if (!isWordStoryRichModel(story.model)) throw new Error('Unsupported story content is preserved read-only; cannot unlink it')
+  if (!story.partName || !/^word\/[^/]+\.xml$/.test(story.partName) || !story.checksum) {
+    throw new Error('Story unlink requires a captured top-level Word story part')
+  }
+  const binding = storyRelationshipIds(parts).get(story.partName)
+  if (!binding || binding.kind !== story.kind || binding.id !== story.relationshipId) {
+    throw new Error('Story clone does not match its captured relationship')
+  }
+  const source = parts.find(part => part.name === story.partName)
+  const checksum = source && 'sha256:' + createHash('sha256').update(source.data).digest('hex')
+  if (!source || checksum !== story.checksum) throw new Error('Story clone source checksum changed')
+  const root = parseXml(source.data.toString()).children.filter(node => node.type === 'tag')
+  if (root.length !== 1 || name(root[0]) !== (story.kind === 'header' ? 'w:hdr' : 'w:ftr') ||
+    !('name' in root[0])) throw new Error('Invalid captured story root')
+  const prefix = root[0].name.includes(':') ? root[0].name.split(':')[0] : ''
+  if (storyRelationshipNamespace(namespace(root[0], prefix) || '') !== relationshipNamespace) {
+    throw new Error('Captured story namespace does not match its document')
+  }
+  const sourceRels = `word/_rels/${story.partName.slice(5)}.rels`
+  const rels = parts.find(part => part.name === sourceRels)
+  if (rels) packageRoot(rels.data.toString(), 'Relationships', relNs)
+  const id = publishTypedPart(parts, `${story.kind}-${story.variant}`, Buffer.from(source.data),
+    `application/vnd.openxmlformats-officedocument.wordprocessingml.${story.kind}+xml`, `${relationshipNamespace}/${story.kind}`)
+  if (rels) {
+    const partName = `word/_rels/${id}.xml.rels`
+    parts.push({ name: partName, data: Buffer.from(rels.data) })
+    const types = parts.find(part => part.name === '[Content_Types].xml')!
+    const typeXml = types.data.toString(), root = packageRoot(typeXml, 'Types', contentNs)
+    types.data = Buffer.from(appendXmlChildren(typeXml, `<${childName(root, 'Override')} PartName="/${partName}" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>`))
+  }
+  return { relationshipId: id, partName: `word/${id}.xml`, checksum: checksum! }
 }
 /** A relationship allocated inside a newly published story part's own `.rels`. */
 export interface StoryPartRelationship {

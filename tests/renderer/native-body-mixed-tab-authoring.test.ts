@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema } from '@tiptap/core'
 import type { Node as PmNode } from '@tiptap/pm/model'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TextSelection } from '@tiptap/pm/state'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
@@ -86,7 +86,7 @@ describe('bounded native body-tab authoring policy: mixed explicit left/right/ce
     expect(allowed(doc(tabs))).toBe(false)
   })
 
-  it.each(['heavy', 'wave'])('still refuses a leader on any kind in a mixed set: %s', leader => {
+  it.each(['unproven', 'wave'])('still refuses a leader on any kind in a mixed set: %s', leader => {
     expect(allowed(doc([{ position: 1440, alignment: 'left', leader }, { position: 2880, alignment: 'center' }]))).toBe(false)
     expect(allowed(doc([{ position: 1440, alignment: 'left' }, { position: 2880, alignment: 'right', leader }]))).toBe(false)
     expect(allowed(doc([centerStops[0], { position: 2880, alignment: 'left', leader }]))).toBe(false)
@@ -120,7 +120,7 @@ describe('bounded native body-tab authoring policy: mixed explicit left/right/ce
     // A proven kind carrying an unproven leader still refuses the whole set.
     expect(allowed(doc([
       { position: 1440, alignment: 'left', leader: 'dot' },
-      { position: 2880, alignment: 'center', leader: 'heavy' }
+      { position: 2880, alignment: 'center', leader: 'unproven' }
     ]))).toBe(false)
     expect(allowed(doc([
       { position: 1440, alignment: 'left', leader: 'dot' },

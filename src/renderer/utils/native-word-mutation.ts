@@ -280,6 +280,11 @@ export async function submitNativeMutation(request: OoxmlMutationDomainRequest, 
   if (!prepare) return { status: 'unavailable' }
   const result = await prepare(request)
   if (deps.activeDocumentId() !== guard.documentId) return { status: 'discarded' }
+  if (!result || !['prepared', 'rejected', 'stale', 'cancelled', 'failed'].includes(result.status)) {
+    // IPC exceptions use the shared { success: false, error } envelope, not
+    // the domain result shape. Do not silently lose the main-side refusal.
+    throw new Error(typeof result?.error === 'string' ? result.error : 'Invalid native Word preparation response')
+  }
   return { status: result.status, result }
 }
 

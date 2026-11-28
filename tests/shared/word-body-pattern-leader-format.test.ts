@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
+import { StarterKit } from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
 import { isWordParagraphFormat } from '../../src/shared/word-formatting'
@@ -39,7 +39,7 @@ describe('pattern leader shared paragraph metadata', () => {
       expect(editor.getHTML()).not.toContain('data-word-body-tab-leader')
     } finally { editor.destroy() }
   })
-  it.each(['heavy', 'wave', 'middle-dot', 'midlineDot', ''])('still rejects unknown %s metadata', leader => {
+  it.each(['unproven', 'wave', 'middle-dot', 'midlineDot', ''])('still rejects unknown %s metadata', leader => {
     expect(isWordParagraphFormat(format(leader))).toBe(false)
   })
   it('retains stop shape, range and uniqueness guards', () => {

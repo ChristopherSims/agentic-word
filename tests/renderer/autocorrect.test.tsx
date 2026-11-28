@@ -11,7 +11,7 @@
  */
 import { describe, expect, it, beforeEach } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { Autocorrect } from '../../src/renderer/extensions'
 
 type TextInputProp = (view: unknown, from: number, to: number, text: string) => boolean | undefined

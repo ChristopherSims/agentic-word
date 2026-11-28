@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 /**
  * Toolbar affordance for a bound decimal body-tab profile: the control's
  * aria-label switches to "Insert tab at next Word stop" whenever the
@@ -10,10 +11,11 @@ import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, type JSONContent } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
 import { wordBodyTabDecimalProfileId } from '../../src/shared/word-body-tab-decimal'
+import { useAppStore } from '../../src/renderer/store/app-store'
 import { Toolbar } from '../../src/renderer/components/Toolbar'
 
 vi.mock('../../src/renderer/components/NativeAnchoredDrawingDialog', () => ({ NativeAnchoredDrawingDialog: () => null }))
@@ -57,6 +59,7 @@ function mount(content: JSONContent[], docAttrs: Record<string, unknown> = {}) {
   elements.push(element, host); document.body.append(element, host)
   editor = new Editor({ element, extensions: [StarterKit, ...CanonicalSchemaExtensions, WordSourceReferences],
     content: { type: 'doc', attrs: docAttrs, content } })
+  useAppStore.setState({ inspectorOpen: false })
   root = createRoot(host)
   act(() => root!.render(<Toolbar editor={editor!} onOpen={() => {}} onNew={() => {}} onSave={() => {}} />))
   return editor
@@ -72,7 +75,7 @@ describe('decimal body-tab toolbar affordance', () => {
     expect(legacyButton()).toBeNull()
     expect(decimalButton()!.disabled).toBe(false)
     act(() => decimalButton()!.click())
-    const body = current.getJSON().content!
+    const body = editorJSON(current!).content!
     expect(body[0].content!.filter(node => node.type === 'wordTab')).toHaveLength(1)
     expect(body[0].content!.map(node => node.text ?? '').join('')).toBe('1.25')
   })

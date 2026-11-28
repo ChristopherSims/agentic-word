@@ -15,13 +15,14 @@
  * - explicit stops from `WordParagraphFormat['tabs']` (direct/effective
  *   proven stops only), each stop carrying its own `left`, `right` or
  *   `center` alignment and independently no leader, an explicit `none` or a
- *   paintable `dot`, `hyphen`, `underscore` or `middleDot` leader; mixed
+ *   paintable `dot`, `hyphen`, `underscore`, `middleDot` or `heavy` leader; mixed
  *   alignments and mixed leaders are laid out per stop (the first strictly-
  *   forward stop wins and its alignment picks the gap formula), and a led stop
  *   paints the exact measured gap with a bounded run of real glyph advances of
  *   THAT leader's glyph (`.` / `-` / `_` / U+00B7), clipped to the gap and derived/display-only
  *   (the canonical `\t`, JSON, getHTML, history and journals never carry
- *   leader glyphs).
+ *   leader glyphs). Heavy is a continuous 1.5pt rule immediately above the
+ *   measured gap baseline, not repeated glyphs; exact Word parity is unverified.
  *   The legacy {@link resolveWordBodyTabStops} and {@link wordBodyTabStopsPx}
  *   helpers keep their uniform-only / left-only leaderless contracts for
  *   existing callers,
@@ -124,21 +125,29 @@ export const WORD_BODY_TAB_LEADERS_REQUIRING_INK_EXTENT: readonly WordBodyTabLea
 /** The inner clipped leader run element stamped into derived print HTML copies. */
 export const WORD_BODY_TAB_LEADER_RUN_ATTR = 'data-word-body-tab-leader-run'
 /** Per-stop leader kinds this module can paint (derived/display-only). */
-export type WordBodyTabLeader = 'dot' | 'hyphen' | 'underscore' | 'middleDot'
+export type WordBodyTabLeader = 'dot' | 'hyphen' | 'underscore' | 'middleDot' | 'heavy'
 /** The admitted leader kinds, in a stable order (the generalized CSS iterates these). */
-export const WORD_BODY_TAB_LEADERS: readonly WordBodyTabLeader[] = ['dot', 'hyphen', 'underscore', 'middleDot']
+export const WORD_BODY_TAB_LEADERS: readonly WordBodyTabLeader[] = ['dot', 'hyphen', 'underscore', 'middleDot', 'heavy']
 /**
- * The single glyph each leader kind repeats; the run is clipped to the exact
+ * The single glyph each patterned leader repeats; heavy has an empty string
+ * because it paints a continuous rule, never a glyph. The run is clipped to the exact
  * measured gap. Every glyph (including `_` and U+00B7) is measured with its
  * OWN advance, its OWN probed baseline geometry and its OWN ink extent —
  * never assumed to share the period's metrics, since fallback fonts can seat
  * glyphs (and their below-baseline ink) differently.
  */
 export const WORD_BODY_TAB_LEADER_GLYPHS: Readonly<Record<WordBodyTabLeader, string>> = {
-  dot: '.', hyphen: '-', underscore: '_', middleDot: '\u00B7'
+  dot: '.', hyphen: '-', underscore: '_', middleDot: '\u00B7', heavy: ''
 }
 /** The dot leader's glyph (legacy default; see {@link WORD_BODY_TAB_LEADER_GLYPHS}). */
 export const WORD_BODY_TAB_LEADER_GLYPH = WORD_BODY_TAB_LEADER_GLYPHS.dot
+/** Bounded heavy-rule policy: 1.5pt (2 CSS px), above the tab's baseline.
+ * This is not a claim of exact Word font/platform-specific rule parity.
+ * The overflow-hidden inline-block's bottom margin edge IS its baseline.
+ * No glyph, font substitution, or guessed glyph advance is involved. */
+export const WORD_BODY_TAB_HEAVY_RULE_CSS =
+  'position:absolute;left:0;right:0;bottom:0;height:2px;background:currentColor;pointer-events:none'
+
 /**
  * Inline style of the clipped leader run element stamped into derived print
  * HTML: positioned at the measured baseline offset, clipped to the exact
@@ -147,7 +156,8 @@ export const WORD_BODY_TAB_LEADER_GLYPH = WORD_BODY_TAB_LEADER_GLYPHS.dot
  * so a below-baseline glyph (`_`) is painted instead of shaved by the run's
  * own clip when the line box's descent is shorter than the glyph's ink.
  */
-export function wordBodyTabLeaderRunCss(baselineOffsetPx: number, inkDescentPx = 0): string {
+export function wordBodyTabLeaderRunCss(baselineOffsetPx: number, inkDescentPx = 0, kind?: WordBodyTabLeader): string {
+  if (kind === 'heavy') return WORD_BODY_TAB_HEAVY_RULE_CSS
   const allowance = inkAllowancePx(inkDescentPx)
   return `position:absolute;left:0;top:${wordBodyTabPx(baselineOffsetPx)}px;right:0;` +
     `overflow:hidden;white-space:pre;pointer-events:none` +
@@ -171,14 +181,18 @@ export function wordBodyTabLeaderRunCss(baselineOffsetPx: number, inkDescentPx =
  * which moves the paragraph's text baseline and line box.
  */
 export const WORD_BODY_TAB_LEADER_CSS = WORD_BODY_TAB_LEADERS
+  .filter(kind => kind !== 'heavy')
   .map(kind => `span[${WORD_BODY_TAB_ATTR}="true"][${WORD_BODY_TAB_LEADER_ATTR}="${kind}"]`)
   .map(selector => `${selector}{position:relative}${selector}::after{` +
     `content:attr(${WORD_BODY_TAB_LEADER_TEXT_ATTR});position:absolute;left:0;` +
     `top:var(${WORD_BODY_TAB_LEADER_BASELINE_VAR},0px);right:0;` +
     `overflow:hidden;white-space:pre;pointer-events:none;` +
     `padding-bottom:var(${WORD_BODY_TAB_LEADER_INK_VAR},0px)}`)
-  .join('')
-/** A painted leader run: kind, exact measured glyph repetitions and baseline offset. */
+  .join('') +
+  `span[${WORD_BODY_TAB_ATTR}="true"][${WORD_BODY_TAB_LEADER_ATTR}="heavy"]{position:relative}` +
+  `span[${WORD_BODY_TAB_ATTR}="true"][${WORD_BODY_TAB_LEADER_ATTR}="heavy"]::after{content:"";${WORD_BODY_TAB_HEAVY_RULE_CSS}}`
+/** Display-only paint: patterned glyph repetitions, or a heavy rule with zero
+ * glyphs and zero baseline/ink offsets (the gap's bottom edge is its baseline). */
 export interface WordBodyTabLeaderRun {
   kind: WordBodyTabLeader
   glyphs: number
@@ -232,7 +246,7 @@ export function wordBodyTabWarningCode(reason: WordBodyTabRefusalReason): string
 
 const REFUSAL_DESCRIPTIONS: Record<WordBodyTabRefusalReason, string> = {
   'no-explicit-stops': 'no proven explicit tab stops (default tab interval is never guessed)',
-  'unsupported-stop': 'only explicit left, right, center or (with a bound system decimal profile) decimal stops with no leader or an explicit dot, hyphen, underscore or middleDot leader are supported',
+  'unsupported-stop': 'only explicit left, right, center or (with a bound system decimal profile) decimal stops with no leader or an explicit dot, hyphen, underscore, middleDot or heavy leader are supported',
   'unsupported-context': 'tab appears outside an ordinary body paragraph (numbering, heading, table, list, note, story, wrapper or inline object)',
   'unbound-context': 'tab stops or captured default intervals carry an invalid, stale or unbound context (the root settings/styles metadata or the paragraph style reference does not match)',
   'indents-unsupported': 'paragraph indents combined with explicit tabs are not supported',
@@ -1801,24 +1815,36 @@ export function measureWordBodyTabParagraph(
     let leader: WordBodyTabLeaderRun | null = null
     const stopLeader = sequence?.find(stop => stop.stopPx === plan.stopPx)?.leader
     if (stopLeader !== undefined && plan.widthPx > WORD_BODY_TAB_FORWARD_EPSILON_PX) {
-      const advancePx = leaderAdvance(span, stopLeader)
-      const baselineOffsetPx = leaderBaselineOffset(span, stopLeader)
-      // How far THAT glyph's real ink descends below the baseline: the clip
-      // box must grow by this much or a below-baseline stroke (`_`) is cut.
-      const inkDescentPx = leaderInkDescent(span, stopLeader)
-      if (advancePx === null || !Number.isFinite(advancePx) || advancePx <= 0 ||
-        baselineOffsetPx === null || !Number.isFinite(baselineOffsetPx) || baselineOffsetPx < 0 ||
-        inkDescentPx === null || !Number.isFinite(inkDescentPx) || inkDescentPx < 0) {
-        reset()
-        return { ok: false, reason: 'measurement-unavailable' }
+      if (stopLeader === 'heavy') {
+        // A continuous rule uses the already-proven gap and its baseline;
+        // it has no repeated glyphs or below-baseline ink to measure.
+        // Tiny or unusable line boxes cannot contain the full 2px rule.
+        const heightPx = span.getBoundingClientRect().height / scale
+        if (!Number.isFinite(heightPx) || heightPx < 2) {
+          reset()
+          return { ok: false, reason: 'measurement-unavailable' }
+        }
+        leader = { kind: 'heavy', glyphs: 0, baselineOffsetPx: 0, inkDescentPx: 0 }
+      } else {
+        const advancePx = leaderAdvance(span, stopLeader)
+        const baselineOffsetPx = leaderBaselineOffset(span, stopLeader)
+        // How far THAT glyph's real ink descends below the baseline: the clip
+        // box must grow by this much or a below-baseline stroke (`_`) is cut.
+        const inkDescentPx = leaderInkDescent(span, stopLeader)
+        if (advancePx === null || !Number.isFinite(advancePx) || advancePx <= 0 ||
+          baselineOffsetPx === null || !Number.isFinite(baselineOffsetPx) || baselineOffsetPx < 0 ||
+          inkDescentPx === null || !Number.isFinite(inkDescentPx) || inkDescentPx < 0) {
+          reset()
+          return { ok: false, reason: 'measurement-unavailable' }
+        }
+        const glyphs = Math.ceil(plan.widthPx / advancePx)
+        leaderGlyphs += glyphs
+        if (leaderGlyphs > WORD_BODY_TAB_LIMITS.leaderGlyphs) {
+          reset()
+          return { ok: false, reason: 'measurement-unavailable' }
+        }
+        leader = { kind: stopLeader, glyphs, baselineOffsetPx, inkDescentPx }
       }
-      const glyphs = Math.ceil(plan.widthPx / advancePx)
-      leaderGlyphs += glyphs
-      if (leaderGlyphs > WORD_BODY_TAB_LIMITS.leaderGlyphs) {
-        reset()
-        return { ok: false, reason: 'measurement-unavailable' }
-      }
-      leader = { kind: stopLeader, glyphs, baselineOffsetPx, inkDescentPx }
     }
     leaders.push(leader)
     widthsPx.push(plan.widthPx)
@@ -2007,7 +2033,7 @@ export function applyWordBodyTabsInHtml(html: string, options: WordBodyTabHtmlOp
           }
           const run = span.ownerDocument.createElement('span')
           run.setAttribute(WORD_BODY_TAB_LEADER_RUN_ATTR, 'true')
-          run.setAttribute('style', wordBodyTabLeaderRunCss(leader.baselineOffsetPx, leader.inkDescentPx))
+          run.setAttribute('style', wordBodyTabLeaderRunCss(leader.baselineOffsetPx, leader.inkDescentPx, leader.kind))
           run.textContent = WORD_BODY_TAB_LEADER_GLYPHS[leader.kind].repeat(leader.glyphs)
           span.appendChild(run)
         }

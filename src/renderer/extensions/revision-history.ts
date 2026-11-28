@@ -51,7 +51,7 @@ export const RevisionHistory = Node.create({
   atom: true,
   selectable: false,
   addOptions() {
-    return { enabled: () => false, author: () => 'Author' }
+    return { enabled: (): boolean => false, author: (): string => 'Author' }
   },
   addAttributes() {
     return {

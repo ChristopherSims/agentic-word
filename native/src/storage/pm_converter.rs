@@ -209,7 +209,7 @@ fn convert_list_items(
     for child in list.children() {
         if let Node::Element(_) = child.value() {
             if let Some(el) = ElementRef::wrap(child) {
-                if el.value().name.local.as_ref() == "li" {
+                if el.value().name() == "li" {
                     let content = convert_children_elements(el, inherited_marks);
                     if !content.is_empty() {
                         items.push(PMNode::list_item(content));

@@ -53,6 +53,9 @@ try {
       holder.style.transform = `scale(${zoom})`
       holder.style.transformOrigin = 'top left'
       const p = document.createElement('p')
+      // Pin the fixture font on the paragraph so the isolated print probe
+      // does not inherit its production default instead of this Arial test.
+      p.style.font = '16px Arial'
       p.style.fontWeight = bold ? 'bold' : 'normal'
       p.setAttribute('data-word-format', JSON.stringify({ version: 1,
         tabs: definitions.map(([px, alignment, leader]) =>
@@ -229,7 +232,7 @@ try {
   if (dot) {
     await check([[96, 'left', 'dot'], [288, 'center'], [480, 'right', 'dot']], pieces, targets,
       { name: 'mixed-dot-and-no-leader' })
-    await check([[96, 'left', 'dot'], [288, 'center', 'heavy']], ['Before', 'After'], [],
+    await check([[96, 'left', 'dot'], [288, 'center', 'wave']], ['Before', 'After'], [],
       { name: 'unsupported-leader-mixture', refuse: true })
     await check([[96, 'left', underscore ? 'underscore' : 'dot']], ['Before', 'Words '.repeat(30)], [],
       { name: `${underscore ? 'underscore' : 'dot'}-led-left-wrap-refuses`, refuse: true })

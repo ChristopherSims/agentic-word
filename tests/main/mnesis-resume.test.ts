@@ -71,7 +71,7 @@ describe('worker resume protocol (§E)', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0', protocol: 0 } }
+      return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0', protocol: 0 } }
     }
     const client = makeClient(fake)
     await expect(client.start()).resolves.toBe(false)
@@ -79,9 +79,9 @@ describe('worker resume protocol (§E)', () => {
   })
 
   it('rejects an unsupported Mnesis package version (fail closed)', async () => {
-    expect(isSupportedMnesisVersion('0.3.0')).toBe(true)
-    expect(isSupportedMnesisVersion('0.3.7')).toBe(true)
-    expect(isSupportedMnesisVersion('0.4.0')).toBe(false)
+    expect(isSupportedMnesisVersion('0.4.0')).toBe(true)
+    expect(isSupportedMnesisVersion('0.4.7')).toBe(true)
+    expect(isSupportedMnesisVersion('0.5.0')).toBe(false)
     expect(isSupportedMnesisVersion('1.0.0')).toBe(false)
     expect(isSupportedMnesisVersion('unknown')).toBe(false)
     expect(isSupportedMnesisVersion(undefined)).toBe(false)
@@ -89,7 +89,7 @@ describe('worker resume protocol (§E)', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.1', protocol: 1 } }
+      return { id: frame.id, ok: true, result: { mnesis: true, version: '0.5.1', protocol: 1 } }
     }
     const client = makeClient(fake)
     await expect(client.start()).resolves.toBe(false)
@@ -100,7 +100,7 @@ describe('worker resume protocol (§E)', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0', protocol: 1 } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0', protocol: 1 } }
       if (frame.op === 'load') return { id: frame.id, ok: true, result: { sessionId: 'sess-1', found: true } }
       if (frame.op === 'record') {
         return { id: frame.id, ok: true, result: { sessionId: 'sess-1', compactionTriggered: false } }
@@ -126,7 +126,7 @@ describe('worker resume protocol (§E)', () => {
     const fake = new FakeProcess()
     fake.respond = (req) => {
       const frame = JSON.parse(req)
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0', protocol: 1 } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0', protocol: 1 } }
       if (frame.op === 'record') return { id: frame.id, ok: true, result: { sessionId: 's1' } }
       if (frame.op === 'messages') return { id: frame.id, ok: true, result: [] }
       if (frame.op === 'load') return { id: frame.id, ok: true, result: { sessionId: 's1', found: true } }
@@ -153,7 +153,7 @@ describe('worker resume protocol (§E)', () => {
     fake.respond = (req) => {
       const frame = JSON.parse(req)
       if (frame.op === 'ping') {
-        return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0', protocol: 1, capabilities: ['record'], compaction: false } }
+        return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0', protocol: 1, capabilities: ['record'], compaction: false } }
       }
       return null
     }
@@ -168,7 +168,7 @@ describe('worker resume protocol (§E)', () => {
     fake.respond = (req) => {
       const frame = JSON.parse(req)
       // ping answers; record never does, forcing a timeout.
-      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.3.0', protocol: 1 } }
+      if (frame.op === 'ping') return { id: frame.id, ok: true, result: { mnesis: true, version: '0.4.0', protocol: 1 } }
       return null
     }
     const spawnFn: SpawnFn = vi.fn(() => fake)

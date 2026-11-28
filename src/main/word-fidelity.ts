@@ -272,7 +272,7 @@ function editable(block: XmlNode, allowSection = false, noteIds?: NoteReferenceI
   const runs = p.filter(node => name(node) === 'w:r')
   // Modeled tab characters need proven explicit LEFT/RIGHT/CENTER stops
   // (ordinary body paragraphs only; the kinds may mix per stop, leaders
-  // limited to none/dot/hyphen/underscore/middleDot) and never mix with inline
+  // limited to none/dot/hyphen/underscore/middleDot/heavy) and never mix with inline
   // page breaks; every other tab context stays source-preserved.
   if (runs.some(run => children(run).some(node => name(node) === 'w:tab')) &&
     (!tabProof || find(block, 'w:br').some(node => breakKind(node) === 'page'))) return false
@@ -449,7 +449,7 @@ export function importWordFidelity(bytes: Buffer): Record<string, unknown> {
   const noteIds = notesImported?.referenceIds ?? null
   // One package-level resolver: direct explicit LEFT/RIGHT/CENTER stops
   // (kinds freely mixed per stop, leaders limited to
-  // none/dot/hyphen/underscore/middleDot) merge with proven style-inherited
+  // none/dot/hyphen/underscore/middleDot/heavy) merge with proven style-inherited
   // stops from the effective paragraph style and document defaults. The
   // styles part is parsed once and each effective style's proof is cached.
   const tabResolver = bodyTabResolver(source.parts)
@@ -1175,7 +1175,7 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
   if (source.parts.some(part => /(?:^|\/)vbaProject\.bin$/i.test(part.name))) throw new Error('Macro-bearing Word packages cannot be exported')
   // Compile-time tab proof mirrors import: only paragraphs whose effective
   // explicit LEFT/RIGHT/CENTER stops (kinds freely mixed per stop, leaders
-  // limited to none/dot/hyphen/underscore/middleDot) — direct plus proven
+  // limited to none/dot/hyphen/underscore/middleDot/heavy) — direct plus proven
   // style-inherited — are provably effective can compile tab characters.
   const tabResolver = bodyTabResolver(source.parts)
   // Root decimal profile re-proof: the host profile is read independently fresh

@@ -60,7 +60,7 @@
 // no separator, empty and digitless fields, wrapped fields, a non-fitting first
 // decimal (never skipped to the next known/default stop), stale root/paragraph
 // profile pins, a package `w:decimalSymbol` that contradicts the host, and the
-// unchanged patterned-bar/heavy/numbered/table/note/heading/column/indent/bidi slice.
+// unchanged patterned-bar/unknown-leader/numbered/table/note/heading/column/indent/bidi slice.
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, writeFileSync } from 'node:fs'
@@ -1019,8 +1019,8 @@ try {
     ['patterned bar stop', packageParts({ styles: stylesXml({ decimal: stop('left', LEFT_TWIPS) +
       stop('bar', DECIMAL_TWIPS, 'heavy') + stop('right', RIGHT_TWIPS, 'underscore') }),
       document: documentXml({ paragraphs: paragraph('<w:pStyle w:val="Decimal"/>', run('A') + '<w:tab/>' + run('B')) }) })],
-    ['heavy leader', packageParts({ styles: stylesXml({ decimal: stop('left', LEFT_TWIPS) +
-      stop('decimal', DECIMAL_TWIPS, 'heavy') + stop('right', RIGHT_TWIPS, 'underscore') }),
+    ['unknown leader', packageParts({ styles: stylesXml({ decimal: stop('left', LEFT_TWIPS) +
+      stop('decimal', DECIMAL_TWIPS, 'wave') + stop('right', RIGHT_TWIPS, 'underscore') }),
       document: documentXml({ paragraphs: paragraph('<w:pStyle w:val="Decimal"/>', run('A') + '<w:tab/>' + run('B')) }) })],
     ['numbered', packageParts({ document: documentXml({ paragraphs: paragraph(
       '<w:pStyle w:val="Decimal"/><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr>',
@@ -1051,7 +1051,7 @@ try {
     report.refusals.push({ name: `outside decimal slice: ${name}`, modeledTabs: tabs, ...(error ? { error } : {}) })
     assert.equal(tabs, 0, `${name} was modeled instead of source-protected`)
   }
-  pass('patterned bars/heavy/numbered/heading/indent/bidi/columns/tables/notes stay outside the decimal slice')
+  pass('patterned bars/unknown-leader/numbered/heading/indent/bidi/columns/tables/notes stay outside the decimal slice')
 
   // ── Diagnostics + report ───────────────────────────────────────────────────
 

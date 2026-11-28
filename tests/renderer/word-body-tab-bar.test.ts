@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Node } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
 import { resolveEditorPageSections } from '../../src/renderer/utils/editor-pagination-sections'
 import { measureWordBodyTabDecorations } from '../../src/renderer/extensions/word-body-tab'

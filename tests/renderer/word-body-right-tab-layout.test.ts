@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Extension, Node as TiptapNode } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { EditorPagination } from '../../src/renderer/extensions/editor-pagination'
 import {
   measureWordBodyTabDecorations, WORD_BODY_TAB_EDITOR_LIMITATIONS

@@ -27,6 +27,10 @@
  * media, body, other stories) are preserved byte-for-byte.
  */
 import { createHash } from 'crypto'
+import { importWordStoryTableLayout, storyRowPropertiesXml, storyTableWidthXml } from './story-table-layout'
+import type { WordStoryTableLayout } from '../../shared/word-story-table-layout'
+import { storyRowColumns, type StoryCellProperties } from '../../shared/word-story-cells'
+import { importStoryCellProperties, storyCellPropertiesXml } from './story-cell-properties'
 import type { OoxmlZipPart } from '../ooxml-zip'
 import { attribute, children, escapeXml, find, name, namespace, parseXml, text, type XmlNode } from './xml'
 import { paragraphFormatChanges, importParagraphFormat } from './paragraph-format'
@@ -237,6 +241,7 @@ interface RichRenderState {
    */
   tableLooks?: Array<WordTableLook | null>
   tableIndex: number
+  preserveTableLayouts?: boolean
 }
 
 function renderStoryImageRun(spec: WordStoryImageSpec, state: RichRenderState): string {
@@ -308,7 +313,9 @@ function renderRichInline(inline: Array<Record<string, unknown>>, state: RichRen
     }
     if (node?.type === 'hardBreak') {
       flush()
-      runs.push('<w:r><w:br/></w:r>')
+      const marks = (node.marks || []) as RunMark[]
+      const characterStyle = resolveRunCharacterStyle(marks, state.ctx)
+      runs.push(renderWordStoryRun(marks, '', state.ctx.wordNamespace, { lineBreak: true, characterStyle }))
       continue
     }
     if (node?.type !== 'text') throw new Error('Unsupported Word story inline content')
@@ -351,6 +358,9 @@ function renderRichParagraph(node: Record<string, unknown>, state: RichRenderSta
     fragments.push({ tag: 'w:jc', xml: `<w:jc w:val="${value}"/>` })
   }
   if (attrs.wordParagraphFormat !== undefined && attrs.wordParagraphFormat !== null) {
+    if ((attrs.wordParagraphFormat as WordParagraphFormat).tabs?.some(tab => tab.leader === 'heavy')) {
+      throw new Error('Invalid Word paragraph formatting')
+    }
     const changes = paragraphFormatChanges(null, attrs.wordParagraphFormat as WordParagraphFormat, undefined, '')
     fragments.push(...wordStoryPropertyFragments(changes.added, RICH_PARAGRAPH_PROPERTY_ORDER, state.ctx.wordNamespace, 32))
   }
@@ -369,26 +379,34 @@ function renderRichParagraph(node: Record<string, unknown>, state: RichRenderSta
 
 function renderRichTable(node: Record<string, unknown>, state: RichRenderState): string {
   const attrs = (node.attrs || {}) as Record<string, unknown>
-  if (Object.keys(attrs).some(key => !['blockId', 'styleId'].includes(key))) {
+  if (Object.keys(attrs).some(key => !['blockId', 'styleId', 'layout'].includes(key))) {
     throw new Error('Unsupported Word story table property')
   }
+  const layout = attrs.layout as WordStoryTableLayout | undefined
+  if (layout && !state.preserveTableLayouts) throw new Error('Story table layout requires captured source ownership')
   let tableStyle = ''
   if (attrs.styleId !== undefined && attrs.styleId !== null) {
     if (!isWordStoryStyleId(attrs.styleId)) throw new Error('Invalid Word story table style')
     resolveStoryStyle(state.ctx, attrs.styleId, 'table')
     tableStyle = `<w:tblStyle w:val="${escapeXml(attrs.styleId)}"/>`
   }
-  const rows = node.content as Array<{ content?: Array<{ content?: Array<Record<string, unknown>> }> }>
-  const columns = rows[0].content!.length
-  const grid = '<w:tblGrid>' + Array.from({ length: columns }, () => '<w:gridCol/>').join('') + '</w:tblGrid>'
-  const body = rows.map(row => '<w:tr>' + row.content!.map(cell => {
+  const rows = node.content as Array<{ content: Array<{ attrs?: StoryCellProperties; content?: Array<Record<string, unknown>> }> }>
+  const columns = storyRowColumns(rows[0].content)
+  const grid = '<w:tblGrid>' + Array.from({ length: columns }, (_, col) =>
+    layout?.grid?.[col] != null ? `<w:gridCol w:w="${escapeXml(layout.grid[col]!)}"/>` : '<w:gridCol/>').join('') + '</w:tblGrid>'
+  const body = rows.map((row, rowIndex) => {
+    let column = 0
+    return '<w:tr>' + storyRowPropertiesXml(layout?.rows?.[rowIndex]) + row.content!.map(cell => {
     const paragraphs = Array.isArray(cell.content) && cell.content.length
       ? cell.content.map(paragraph => renderRichParagraph(paragraph, state)).join('')
       : '<w:p/>' // A table cell always contains at least one paragraph (explicit blank).
-    return `<w:tc><w:tcPr><w:tcW w:w="0" w:type="auto"/></w:tcPr>${paragraphs}</w:tc>`
-  }).join('') + '</w:tr>').join('')
+    const width = layout?.cells?.[rowIndex]?.[column] ?? { type: 'auto' as const, value: '0' }
+    column += cell.attrs?.colSpan ?? 1
+    return `<w:tc><w:tcPr>${storyTableWidthXml('w:tcW', width)}${storyCellPropertiesXml(cell.attrs)}</w:tcPr>${paragraphs}</w:tc>`
+  }).join('') + '</w:tr>' }).join('')
   const look = state.tableLooks ? state.tableLooks[state.tableIndex++] : WORD_STORY_AUTHORED_TABLE_LOOK
-  return `<w:tbl><w:tblPr>${tableStyle}<w:tblW w:w="0" w:type="auto"/>` +
+  return `<w:tbl><w:tblPr>${tableStyle}${storyTableWidthXml('w:tblW', layout?.width ?? { type: 'auto', value: '0' })}` +
+    (layout?.algorithm ? `<w:tblLayout w:type="${layout.algorithm}"/>` : '') +
     (look ? wordTableLookXml(look) : '') + '</w:tblPr>' +
     `${grid}${body}</w:tbl>`
 }
@@ -418,10 +436,13 @@ export function renderRichWordStoryPart(story: WordStory, ctx: WordStoryRichCont
  * `options.tableLooks` supplies the exact per-table `w:tblLook` for captured
  * tables (document order); the count must match the model's table count so a
  * look is never reattributed to a different table by accident.
+ * `preserveTableLayouts` is main-only: the captured-edit adapter verifies
+ * source ownership, dimensions and immutable layout values before enabling it.
+ * New-story rendering refuses source-owned layouts.
  */
 export function renderRichWordStoryPartBound(story: WordStory, ctx: WordStoryRichContext,
   fixed?: RichRenderState['fixed'],
-  options?: { tableLooks?: Array<WordTableLook | null> }): RenderedRichWordStoryPart {
+  options?: { tableLooks?: Array<WordTableLook | null>; preserveTableLayouts?: boolean }): RenderedRichWordStoryPart {
   if (!story || typeof story !== 'object' || (story.kind !== 'header' && story.kind !== 'footer')) {
     throw new Error('Invalid Word story kind')
   }
@@ -435,6 +456,7 @@ export function renderRichWordStoryPartBound(story: WordStory, ctx: WordStoryRic
     }
   }
   const state: RichRenderState = { ctx, images: [], fixed, tableIndex: 0,
+    preserveTableLayouts: options?.preserveTableLayouts,
     ...(options?.tableLooks ? { tableLooks: options.tableLooks } : {}) }
   const blocks = content.length ? content : [null]
   const rendered = blocks.map(block => {
@@ -538,7 +560,7 @@ function storyTabs(properties: XmlNode | undefined): WordStoryRichProof['tabs'][
   const tabs = properties && children(properties).find(node => name(node) === 'w:tabs')
   if (!tabs) return null
   const format = importParagraphFormat(properties)
-  if (!format?.tabs) throw new Error('Unsupported Word story tab stops')
+  if (!format?.tabs || format.tabs.some(tab => tab.leader === 'heavy')) throw new Error('Unsupported Word story tab stops')
   return format.tabs.map(tab => ({
     position: tab.position, alignment: tab.alignment, ...(tab.leader ? { leader: tab.leader } : {})
   }))
@@ -619,7 +641,11 @@ export function proveRichWordStoryPart(bytes: Buffer, kind: 'header' | 'footer',
     if (name(block) === 'w:p') proveParagraphProperties(block, styles, numbering, tabs, tabCharacters)
     else {
       const rows = children(block).filter(node => name(node) === 'w:tr')
-      const columns = rows.length ? children(rows[0]).filter(node => name(node) === 'w:tc').length : 0
+      const columns = rows.length ? children(rows[0]).filter(node => name(node) === 'w:tc').reduce((total, cell) => {
+        const pr = children(cell).find(node => name(node) === 'w:tcPr')
+        const span = pr && children(pr).find(node => name(node) === 'w:gridSpan')
+        return total + Number(span ? attribute(span, 'val') : 1)
+      }, 0) : 0
       tables.push({ rows: rows.length, columns })
       tableLooks.push(parseWordTableLook(children(block).find(node => name(node) === 'w:tblPr')))
       walkParagraphs(block)
@@ -782,8 +808,8 @@ export function verifyRichStoryModelCorrespondence(model: Record<string, unknown
   for (const block of (model.content || []) as Array<Record<string, unknown>>) {
     if (block.type === 'paragraph') collectBindings(block)
     else if (block.type === WORD_STORY_TABLE_NODE) {
-      const rows = (block.content || []) as Array<{ content: Array<{ content?: Array<Record<string, unknown>> }> }>
-      expectedTables.push({ rows: rows.length, columns: rows[0].content.length })
+      const rows = (block.content || []) as Array<{ content: Array<{ attrs?: StoryCellProperties; content?: Array<Record<string, unknown>> }> }>
+      expectedTables.push({ rows: rows.length, columns: storyRowColumns(rows[0].content) })
       for (const row of rows) for (const cell of row.content) {
         for (const paragraph of cell.content || []) collectBindings(paragraph)
       }
@@ -851,6 +877,14 @@ export function richStoryModelProjection(model: unknown): unknown {
         if (entry === null || (key === 'form' && entry === 'complex')) delete attrs[key]
       }
     }
+    if (record.type === 'wordLanguage' && record.attrs && typeof record.attrs === 'object') {
+      const attrs = record.attrs as Record<string, unknown>
+      // The editor schema fills absent language slots with null. They emit no
+      // w:lang attribute and must compare like omitted slots, not lost data.
+      for (const key of ['latin', 'eastAsia', 'bidi']) {
+        if (attrs[key] === null) delete attrs[key]
+      }
+    }
     if (record.attrs && typeof record.attrs === 'object' && !Object.keys(record.attrs as object).length) {
       delete record.attrs
     }
@@ -865,7 +899,27 @@ export function richStoryModelProjection(model: unknown): unknown {
     return value
   }
   clean(stripped)
-  return canonical(stripped)
+  const normalized = canonical(stripped)
+  const mergeText = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return
+    if (Array.isArray(value)) { value.forEach(mergeText); return }
+    const record = value as Record<string, unknown>
+    Object.values(record).forEach(mergeText)
+    if (record.type !== 'paragraph' || !Array.isArray(record.content)) return
+    const merged: Array<Record<string, unknown>> = []
+    for (const node of record.content as Array<Record<string, unknown>>) {
+      const previous = merged.at(-1)
+      // OOXML may coalesce adjacent text runs with identical properties.
+      // Objects, breaks, property differences and order remain significant.
+      if (node.type === 'text' && previous?.type === 'text' &&
+        JSON.stringify({ ...previous, text: undefined }) === JSON.stringify({ ...node, text: undefined })) {
+        previous.text = String(previous.text ?? '') + String(node.text ?? '')
+      } else merged.push({ ...node })
+    }
+    record.content = merged
+  }
+  mergeText(normalized)
+  return normalized
 }
 
 /**
@@ -1019,11 +1073,6 @@ function importImageNode(run: XmlNode, relationships: Map<string, { type: string
 }
 
 /** Modeled run text: `w:t` content in order, with `w:tab` as a tab character. */
-function richRunText(run: XmlNode): string {
-  return children(run).filter(child => name(child) === 'w:t' || name(child) === 'w:tab')
-    .map(child => name(child) === 'w:tab' ? '\t' : text(child)).join('')
-}
-
 /** Field-cache run text: `w:t`, `w:tab` (`\t`) and `w:br`/`w:cr` (`\n`) in document order. */
 function fieldCacheRunText(run: XmlNode): string {
   return children(run).filter(child => ['w:t', 'w:tab', 'w:br', 'w:cr'].includes(name(child)))
@@ -1058,7 +1107,6 @@ function importRichInline(paragraph: XmlNode, relationships: Map<string, { type:
     const fieldChar = children(node).find(child => name(child) === 'w:fldChar')
     const instructionText = children(node).find(child => name(child) === 'w:instrText')
     const drawing = children(node).find(child => name(child) === 'w:drawing')
-    const breakNode = children(node).find(child => name(child) === 'w:br')
     if (fieldChar) {
       if (!allowFields) throw new Error('Unsupported Word story field position')
       const type = attribute(fieldChar, 'fldCharType')
@@ -1083,6 +1131,9 @@ function importRichInline(paragraph: XmlNode, relationships: Map<string, { type:
     if (field && field.phase === 'begin') throw new Error('Malformed Word story field')
     if (drawing) {
       if (field) throw new Error('Word story image inside a field cache is not supported')
+      if (children(node).some(child => child.type === 'tag' && !['w:rPr', 'w:drawing'].includes(name(child)))) {
+        throw new Error('Unsupported mixed Word story drawing run')
+      }
       content.push(importImageNode(node, relationships, ctx))
       continue
     }
@@ -1090,13 +1141,31 @@ function importRichInline(paragraph: XmlNode, relationships: Map<string, { type:
       field.cached += fieldCacheRunText(node)
       continue
     }
-    if (breakNode) {
-      content.push({ type: 'hardBreak' })
-      continue
-    }
-    const value = richRunText(node)
     const marks = importRunMarks(node, styleId => resolveStoryStyle(ctx, styleId, 'character'))
-    content.push(marks.length ? { type: 'text', text: value, marks } : { type: 'text', text: value })
+    let value = '', hasText = false
+    const flushText = (): void => {
+      if (hasText) content.push({ type: 'text', text: value, ...(marks.length ? { marks } : {}) })
+      value = ''; hasText = false
+    }
+    for (const child of children(node)) {
+      if (child.type === 'text' && !child.data.trim()) continue
+      const tag = name(child)
+      if (tag === 'w:rPr') continue
+      if (tag === 'w:t') { value += text(child); hasText = true }
+      else if (tag === 'w:tab') { value += '\t'; hasText = true }
+      else if (tag === 'w:br' || tag === 'w:cr') {
+        if ('attribs' in child && Object.entries(child.attribs).some(([key, value]) => {
+          const pieces = key.split(':')
+          return !(key === 'xmlns' || key.startsWith('xmlns:') || (pieces.length === 2 && pieces[1] === 'type' &&
+            namespace(child, pieces[0]) === ctx.wordNamespace && value === 'textWrapping'))
+        })) {
+          throw new Error('Unsupported Word story break payload')
+        }
+        flushText()
+        content.push({ type: 'hardBreak', ...(marks.length ? { marks } : {}) })
+      } else throw new Error('Unsupported Word story run content')
+    }
+    flushText()
   }
   if (field) throw new Error('Unclosed Word story field')
   return content
@@ -1141,7 +1210,8 @@ function importRichParagraphNode(paragraph: XmlNode, blockId: string,
     if (format) attrs.wordParagraphFormat = format
     // Tab stops that the modeled paragraph format cannot carry must refuse
     // rather than being dropped (the preview/print path renders them).
-    if (children(properties).some(node => name(node) === 'w:tabs') && !format?.tabs) {
+    if (children(properties).some(node => name(node) === 'w:tabs') &&
+      (!format?.tabs || format.tabs.some(tab => tab.leader === 'heavy'))) {
       throw new Error('Unsupported Word story tab stops')
     }
   }
@@ -1172,11 +1242,13 @@ export function importRichWordStoryPart(bytes: Buffer, relationshipsXml: string 
     if (tag === 'w:p') return importRichParagraphNode(block, blockId, relationships, ctx, true)
     if (tag !== 'w:tbl') throw new Error('Unsupported rich Word story block')
     const tablePr = children(block).find(node => name(node) === 'w:tblPr')
+    if (children(block).some(node => (node.type !== 'text' || node.data.trim()) &&
+      !['w:tblPr', 'w:tblGrid', 'w:tr'].includes(name(node)))) throw new Error('Unsupported Word story table content')
     const tableAttrs: Record<string, unknown> = { blockId }
     if (tablePr) {
       for (const child of children(tablePr)) {
         if (child.type === 'text' && !child.data.trim()) continue
-        if (!['w:tblStyle', 'w:tblW', 'w:tblLook'].includes(name(child))) {
+        if (!['w:tblStyle', 'w:tblW', 'w:tblLook', 'w:tblLayout'].includes(name(child))) {
           throw new Error(`Unsupported Word story table property: ${name(child)}`)
         }
       }
@@ -1187,29 +1259,36 @@ export function importRichWordStoryPart(bytes: Buffer, relationshipsXml: string 
     if (!rows.length) throw new Error('Word story table requires rows')
     let columns = -1
     const rowModels = rows.map(row => {
+      if (children(row).some(node => (node.type !== 'text' || node.data.trim()) &&
+        !['w:tc', 'w:trPr'].includes(name(node)))) throw new Error('Unsupported Word story row content')
       const cells = children(row).filter(node => name(node) === 'w:tc')
-      if (columns === -1) columns = cells.length
-      if (!cells.length || cells.length !== columns) throw new Error('Unsupported ragged Word story table')
+      const cellProperties = cells.map(cell => importStoryCellProperties(children(cell).find(node => name(node) === 'w:tcPr'), ctx.wordNamespace))
+      const logicalColumns = cellProperties.reduce((total, attrs) => total + (attrs?.colSpan ?? 1), 0)
+      if (columns === -1) columns = logicalColumns
+      if (!cells.length || logicalColumns !== columns) throw new Error('Unsupported ragged Word story table')
       return {
         type: WORD_STORY_TABLE_ROW_NODE,
-        content: cells.map(cell => {
+        content: cells.map((cell, cellIndex) => {
           const paragraphs = children(cell).filter(node => name(node) === 'w:p')
           const cellPr = children(cell).find(node => name(node) === 'w:tcPr')
           if (cellPr) {
             for (const child of children(cellPr)) {
               if (child.type === 'text' && !child.data.trim()) continue
-              if (name(child) !== 'w:tcW') throw new Error(`Unsupported Word story cell property: ${name(child)}`)
+              if (!['w:tcW', 'w:gridSpan', 'w:vMerge', 'w:tcBorders', 'w:shd'].includes(name(child))) throw new Error(`Unsupported Word story cell property: ${name(child)}`)
             }
           }
           if (children(cell).some(node => (node.type !== 'text' || node.data.trim()) &&
             !['w:p', 'w:tcPr'].includes(name(node)))) throw new Error('Unsupported Word story cell content')
           return {
             type: WORD_STORY_TABLE_CELL_NODE,
+            ...(cellProperties[cellIndex] ? { attrs: cellProperties[cellIndex] } : {}),
             content: paragraphs.map(paragraph => importRichParagraphNode(paragraph, blockId, relationships, ctx, false))
           }
         })
       }
     })
+    const layout = importWordStoryTableLayout(block, ctx.wordNamespace, rows.length, columns)
+    if (layout) tableAttrs.layout = layout
     return { type: WORD_STORY_TABLE_NODE, attrs: tableAttrs, content: rowModels }
   })
   const model = { type: 'doc', content }

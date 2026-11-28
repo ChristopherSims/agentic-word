@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { getSchema } from '@tiptap/core'
 import type { Node as PmNode } from '@tiptap/pm/model'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import TextAlign from '@tiptap/extension-text-align'
 import { TextSelection } from '@tiptap/pm/state'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
@@ -78,7 +78,7 @@ describe('bounded native body-tab authoring policy: dot leaders on explicit left
     ]))).toBe(true)
   })
 
-  it.each(['heavy', 'wave', ''])(
+  it.each(['unproven', 'wave', ''])(
     'still refuses an unproven %s leader on an otherwise proven stop', leader => {
       expect(allowed(doc([{ position: 1440, alignment: 'left', leader }]))).toBe(false)
       expect(allowed(doc([{ position: 1440, alignment: 'right', leader }]))).toBe(false)

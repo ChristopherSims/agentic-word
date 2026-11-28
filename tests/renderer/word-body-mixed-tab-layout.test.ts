@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, Extension, Node as TiptapNode } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { EditorPagination } from '../../src/renderer/extensions/editor-pagination'
 import { WORD_BODY_TAB_EDITOR_LIMITATIONS } from '../../src/renderer/extensions/word-body-tab'
 import {
@@ -85,7 +85,7 @@ describe('resolveWordBodyTabStopSequence', () => {
   })
   it('refuses unknown leaders, decimal/bar/clear kinds, duplicates and bad positions', () => {
     // hyphen, middleDot and underscore are known paintable leaders now; unknown ones still refuse.
-    expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'heavy' }] }))
+    expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'left', leader: 'unproven' }] }))
       .toEqual({ ok: false, reason: 'unsupported-stop' })
     expect(resolveWordBodyTabStopSequence({ version: 1, tabs: [{ position: 1440, alignment: 'decimal' }] }))
       .toEqual({ ok: false, reason: 'unsupported-stop' })

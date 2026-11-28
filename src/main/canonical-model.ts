@@ -1,5 +1,5 @@
 import { getSchema, Node, mergeAttributes } from '@tiptap/core'
-import { StarterKit } from '@tiptap/starter-kit'
+import { StarterKit } from '../shared/editor-starter-kit'
 import { Underline } from '@tiptap/extension-underline'
 import { Link } from '@tiptap/extension-link'
 import { CanonicalImage, CanonicalInlineImage, CanonicalAnchoredInlineImage, WordRunMark } from '../shared/ooxml-image'

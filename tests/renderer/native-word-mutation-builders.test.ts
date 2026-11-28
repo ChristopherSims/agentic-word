@@ -4,10 +4,23 @@ import {
   buildCitationAuthorOp, buildCommentCreateOp, buildCommentDeleteOp, buildCommentMoveOp, buildCommentReanchorOp,
   buildCommentReplyOp,
   buildDefineStyleOp, buildDocDefaultColorOp, buildDocDefaultSizeOp, buildFieldCacheOp, buildRevisionResolveOp,
-  buildSetDefaultOp, buildStyleMetadataOp, nativeMutationToast, validateStyleOps
+  buildSetDefaultOp, buildStyleMetadataOp, nativeMutationToast, submitNativeMutation, validateStyleOps
 } from '../../src/renderer/utils/native-word-mutation'
 
 describe('native style op builders', () => {
+  it('surfaces IPC error envelopes rather than dropping native preparation failures', async () => {
+    await expect(submitNativeMutation({ version: 1, domain: 'style', ops: [buildDocDefaultSizeOp(11)] },
+      { documentId: 'owned' }, { activeDocumentId: () => 'owned',
+        prepare: async () => ({ success: false, error: 'Source correspondence refused' }) as never }))
+      .rejects.toThrow('Source correspondence refused')
+  })
+  it('discards an IPC failure if its document is no longer active', async () => {
+    let active = 'owned'
+    expect(await submitNativeMutation({ version: 1, domain: 'style', ops: [buildDocDefaultSizeOp(11)] },
+      { documentId: 'owned' }, { activeDocumentId: () => active,
+        prepare: async () => { active = 'other'; return { success: false, error: 'Old document' } as never } }))
+      .toEqual({ status: 'discarded' })
+  })
   it('builds structurally valid style domain requests from typed drafts', () => {
     const ops = [
       buildDefineStyleOp({

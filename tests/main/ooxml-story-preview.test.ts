@@ -291,8 +291,18 @@ describe('source-owned rich story preview', () => {
       '<w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:hdr>'
     source.push({ name: 'word/header1.xml', data: Buffer.from(header('<w:rStyle w:val="Emph"/>')) })
     const html = renderSourceOwnedStoryPreview(source, story, 'a'.repeat(64)).html[0]
-    // Paragraph style (bold + color) is overridden by the character chain: color and italic come from the chain.
-    expect(html).toMatch(/font-weight:bold;font-style:italic;color:#112233/)
+    // Bold/italic toggle across paragraph and character levels. Color remains
+    // an ordinary scalar override; basedOn is merged within each level.
+    expect(html).toMatch(/font-weight:normal;font-style:normal;color:#112233/)
+    const originalStyles = Buffer.from(style.data)
+    const headerPart = source.find(part => part.name === 'word/header1.xml')!
+    const originalHeader = Buffer.from(headerPart.data)
+    renderSourceOwnedStoryPreview(source, story, 'a'.repeat(64))
+    expect(headerPart.data).toEqual(originalHeader)
+    expect(style.data).toEqual(originalStyles)
+    headerPart.data = Buffer.from(header('<w:rStyle w:val="Emph"/><w:b/><w:i/>'))
+    expect(renderSourceOwnedStoryPreview(source, story, 'a'.repeat(64)).html[0])
+      .toMatch(/font-weight:bold;font-style:italic;color:#112233/)
     expect(html).toContain('font-size:18.666666666666668px')
     const changed = source.find(part => part.name === 'word/header1.xml')!
     changed.data = Buffer.from(header('<w:rStyle w:val="Missing"/>'))

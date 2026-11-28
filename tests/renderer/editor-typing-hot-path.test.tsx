@@ -23,7 +23,7 @@
  */
 import { describe, it, expect } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { InlineSuggestionGhost, inlineSuggestionKey } from '../../src/renderer/extensions'
 import { readRevisions, RevisionHistory } from '../../src/renderer/extensions/revision-history'
 import { clearInlineSuggestionIfVisible, readTrackedChanges } from '../../src/renderer/components/EditorPanel'

@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
+import { editorJSON } from '../helpers/editor-json'
 import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor, type JSONContent } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'
+import { useAppStore } from '../../src/renderer/store/app-store'
 import { Toolbar } from '../../src/renderer/components/Toolbar'
 import { replaceEditorContent } from '../../src/renderer/utils/canonical-editor-content'
 
@@ -55,12 +57,13 @@ function mount(content: JSONContent[]) {
   elements.push(element, host); document.body.append(element, host)
   editor = new Editor({ element, extensions: [StarterKit, ...CanonicalSchemaExtensions, WordSourceReferences],
     content: { type: 'doc', content } })
+  useAppStore.setState({ inspectorOpen: false })
   root = createRoot(host)
   act(() => root!.render(<Toolbar editor={editor!} onOpen={() => {}} onNew={() => {}} onSave={() => {}} />))
   return editor
 }
 const button = () => document.querySelector<HTMLButtonElement>('[aria-label="Insert tab at explicit stop"]')
-const body = (current: Editor) => current.getJSON().content!
+const body = (current: Editor) => editorJSON(current!).content!
 const tabsInDoc = (current: Editor) => body(current)
   .flatMap(node => node.content ?? []).filter(node => node.type === 'wordTab').length
 const textNodes = (current: Editor) => body(current)
@@ -85,7 +88,9 @@ describe('explicit underscore-leader body-tab toolbar', () => {
   it.each([
     { label: 'left underscore', tabs: underscore('left') },
     { label: 'right underscore', tabs: underscore('right') },
-    { label: 'center underscore', tabs: underscore('center') }
+    { label: 'center underscore', tabs: underscore('center') },
+    ...(['left', 'right', 'center'] as const).map(alignment => ({ label: `${alignment} heavy solid rule`,
+      tabs: [{ position: 1440, alignment, leader: 'heavy' }] }))
   ])('exposes the existing control and inserts a structural atom at $label stops', ({ tabs }) => {
     const current = mount([paragraph(tabs)])
     act(() => { current.commands.setTextSelection(7) })
@@ -149,16 +154,16 @@ describe('explicit underscore-leader body-tab toolbar', () => {
       replaceEditorContent(current, loadedHtml)
       current.commands.setTextSelection(6)
     })
-    const loaded = current.getJSON()
+    const loaded = editorJSON(current!)
     expect(tabsInDoc(current)).toBe(0)
-    expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
+    expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
     expect(tabsInDoc(current)).toBe(1)
-    expect(current.getJSON().content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
+    expect(editorJSON(current!).content![0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
     assertNoUnderscoreLeaderGlyphs(current, 'Loaded text')
     act(() => { current.commands.undo() })
-    expect(current.getJSON()).toEqual(loaded)
+    expect(editorJSON(current!)).toEqual(loaded)
     expect(tabsInDoc(current)).toBe(0)
     act(() => { current.commands.redo() })
     expect(tabsInDoc(current)).toBe(1)
@@ -167,21 +172,21 @@ describe('explicit underscore-leader body-tab toolbar', () => {
   it('undoes and redoes an underscore insertion in isolation', () => {
     const tabs = underscore('center')
     const current = mount([paragraph(tabs)])
-    const loaded = current.getJSON()
+    const loaded = editorJSON(current!)
     act(() => { current.commands.setTextSelection(7) })
     expect(button()!.disabled).toBe(false)
     act(() => button()!.click())
     expect(tabsInDoc(current)).toBe(1)
     assertNoUnderscoreLeaderGlyphs(current)
     act(() => { current.commands.undo() })
-    expect(current.getJSON()).toEqual(loaded)
+    expect(editorJSON(current!)).toEqual(loaded)
     expect(tabsInDoc(current)).toBe(0)
     act(() => { current.commands.redo() })
     expect(tabsInDoc(current)).toBe(1)
     expect(body(current)[0].attrs!.wordParagraphFormat.tabs).toEqual(tabs)
   })
 
-  it.each(['heavy', 'wave'])(
+  it.each(['unproven', 'wave'])(
     'stays disabled for an unproven %s leader beside an underscore stop and changes nothing on click', leader => {
       const current = mount([paragraph([
         { position: 1440, alignment: 'left', leader: 'underscore' },
@@ -189,9 +194,9 @@ describe('explicit underscore-leader body-tab toolbar', () => {
       ])])
       act(() => { current.commands.setTextSelection(7) })
       expect(button()!.disabled).toBe(true)
-      const before = current.getJSON()
+      const before = editorJSON(current!)
       act(() => button()!.click())
-      expect(current.getJSON()).toEqual(before)
+      expect(editorJSON(current!)).toEqual(before)
       expect(tabsInDoc(current)).toBe(0)
     })
 
@@ -203,9 +208,9 @@ describe('explicit underscore-leader body-tab toolbar', () => {
       ])])
       act(() => { current.commands.setTextSelection(7) })
       expect(button()!.disabled).toBe(true)
-      const before = current.getJSON()
+      const before = editorJSON(current!)
       act(() => button()!.click())
-      expect(current.getJSON()).toEqual(before)
+      expect(editorJSON(current!)).toEqual(before)
       expect(tabsInDoc(current)).toBe(0)
     })
 

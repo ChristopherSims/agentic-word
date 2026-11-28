@@ -51,7 +51,7 @@ export async function runLiveMcpStdio(path: string): Promise<void> {
     socket.on('close', () => { cleanup(); if (authenticated) done(); else fail(new Error('Live MCP authentication failed')) })
     socket.on('data', bytes => {
       if (buffer.length + bytes.length > LIVE_MCP_MAX_FRAME + 1) { socket.destroy(); fail(new Error('Live MCP response limit exceeded')); return }
-      buffer = Buffer.concat([buffer, bytes])
+      buffer = Buffer.concat([buffer, typeof bytes === 'string' ? Buffer.from(bytes) : bytes])
       let index: number
       while ((index = buffer.indexOf(10)) !== -1) {
         const line = buffer.subarray(0, index)

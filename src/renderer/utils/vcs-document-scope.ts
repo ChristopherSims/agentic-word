@@ -69,7 +69,7 @@ export async function coordinateVcsContent<T>(
       let transaction = editor.state.tr.replaceWith(0, editor.state.doc.content.size, document.content)
       for (const [key, value] of Object.entries(document.attrs)) transaction = transaction.setDocAttribute(key, value)
       editor.view.dispatch(transaction)
-    } else if (!editor.commands.setContent(content, true)) throw new Error('Version application was refused by the editor')
+    } else if (!editor.commands.setContent(content, { emitUpdate: true })) throw new Error('Version application was refused by the editor')
     const applied = editor.getHTML()
     useAppStore.getState().setDocumentContent(applied, editor.getJSON())
     throwIfIpcError(await window.wordapp.vcs.acknowledgeApplication(prepared.id, hashDocumentContent(applied)))

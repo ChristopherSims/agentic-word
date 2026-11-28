@@ -19,10 +19,13 @@
  *   renderer allocates the story part's own relationships.
  * - `wordStoryTable` is a bounded grid of story paragraphs; typed field
  *   nodes stay top-level only so the field catalog's block anchoring is
- *   unchanged.
+ *   unchanged. Optional `layout` is typed captured-source data. Main verifies
+ *   its ownership and immutability before an edit; it is not width/row authoring.
  */
 import { isWordStoryFieldNode } from './word-story-fields'
 import type { WordStories } from './word-stories'
+import { isWordStoryTableLayout } from './word-story-table-layout'
+import { isStoryCellProperties, isStoryTableGrid, storyRowColumns, type StoryTableRows } from './word-story-cells'
 
 /** Word style identifiers are bounded names, never XML or instructions. */
 export const isWordStoryStyleId = (value: unknown): value is string =>
@@ -133,7 +136,7 @@ function isRichTable(block: unknown): boolean {
   if (table.attrs !== undefined) {
     if (!table.attrs || typeof table.attrs !== 'object' || Array.isArray(table.attrs)) return false
     const attrs = table.attrs as Record<string, unknown>
-    if (Object.keys(attrs).some(key => !['blockId', 'styleId'].includes(key))) return false
+    if (Object.keys(attrs).some(key => !['blockId', 'styleId', 'layout'].includes(key))) return false
     if (attrs.styleId !== undefined && attrs.styleId !== null && !isWordStoryStyleId(attrs.styleId)) return false
   }
   if (!Array.isArray(table.content) || !table.content.length ||
@@ -144,18 +147,21 @@ function isRichTable(block: unknown): boolean {
     const tableRow = row as { type?: unknown; attrs?: unknown; content?: unknown }
     if (tableRow.type !== WORD_STORY_TABLE_ROW_NODE || tableRow.attrs !== undefined || !Array.isArray(tableRow.content) ||
       !tableRow.content.length || tableRow.content.length > WORD_STORY_TABLE_LIMITS.columns) return false
-    if (columns === -1) columns = tableRow.content.length
-    // A bounded rectangular grid: no spans, no ragged rows.
-    if (tableRow.content.length !== columns) return false
     for (const cell of tableRow.content as unknown[]) {
       if (!cell || typeof cell !== 'object' || Array.isArray(cell)) return false
       const tableCell = cell as { type?: unknown; attrs?: unknown; content?: unknown }
-      if (tableCell.type !== WORD_STORY_TABLE_CELL_NODE || tableCell.attrs !== undefined) return false
+      if (tableCell.type !== WORD_STORY_TABLE_CELL_NODE ||
+        tableCell.attrs !== undefined && !isStoryCellProperties(tableCell.attrs)) return false
       if (tableCell.content === undefined) continue
       if (!Array.isArray(tableCell.content) ||
         !(tableCell.content as unknown[]).every(paragraph => isRichParagraph(paragraph, { allowFields: false }))) return false
     }
   }
+  const rows = table.content as StoryTableRows
+  if (!isStoryTableGrid(rows)) return false
+  columns = storyRowColumns(rows[0].content)
+  const layout = (table.attrs as Record<string, unknown> | undefined)?.layout
+  if (layout !== undefined && !isWordStoryTableLayout(layout, table.content.length, columns)) return false
   return true
 }
 

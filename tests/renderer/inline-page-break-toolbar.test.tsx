@@ -3,9 +3,10 @@ import React, { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalSchemaExtensions } from '../../src/shared/canonical-schema'
 import { PageBreak } from '../../src/renderer/extensions'
+import { useAppStore } from '../../src/renderer/store/app-store'
 import { Toolbar } from '../../src/renderer/components/Toolbar'
 import { replaceEditorContent } from '../../src/renderer/utils/canonical-editor-content'
 
@@ -36,6 +37,7 @@ function mount(content: string) {
     extensions: [StarterKit, PageBreak, ...CanonicalSchemaExtensions.filter(extension => extension.name !== 'pageBreak')],
     content
   })
+  useAppStore.setState({ inspectorOpen: false })
   root = createRoot(host)
   act(() => root!.render(<Toolbar editor={editor!} onOpen={() => {}} onNew={() => {}} onSave={() => {}} />))
   return editor

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest'
 import { Editor } from '@tiptap/core'
-import StarterKit from '@tiptap/starter-kit'
+import StarterKit from '../../src/shared/editor-starter-kit'
 import { CanonicalImage } from '../../src/shared/ooxml-image'
 import { canonicalModelHTML, canonicalModelJSON } from '../../src/main/canonical-model'
 import { WordSourceReferences } from '../../src/shared/word-fidelity'

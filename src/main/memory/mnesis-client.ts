@@ -266,7 +266,7 @@ const defaultSpawn: SpawnFn = (command, args) =>
 export const MIN_WORKER_PROTOCOL = 1
 
 /** Package version the worker must report (updates-2.md §H). */
-export const SUPPORTED_MNESIS_MAJOR_MINOR = '0.3'
+export const SUPPORTED_MNESIS_MAJOR_MINOR = '0.4'
 
 /**
  * Fail-closed version validation: only the pinned Mnesis line is accepted

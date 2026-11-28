@@ -171,7 +171,7 @@ describe('OOXML body tab paragraphs with proven explicit right stops', () => {
       tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="bar" w:pos="4680" w:leader="heavy"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:tabs><w:tab w:pos="4680"/></w:tabs></w:pPr>'),
       // Other leaders, style chains, numbering, bidi and nonzero indents stay preserved.
-      tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="right" w:pos="4680" w:leader="heavy"/></w:tabs></w:pPr>'),
+      tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="right" w:pos="4680" w:leader="unproven"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:tabs><w:tab w:val="right" w:pos="4680" w:leader="wave"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:pStyle w:val="Heading1"/><w:tabs><w:tab w:val="right" w:pos="4680"/></w:tabs></w:pPr>'),
       tabbed(runs, '<w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr><w:tabs><w:tab w:val="right" w:pos="4680"/></w:tabs></w:pPr>'),
@@ -314,7 +314,7 @@ describe('canonical DOCX export of authored uniform right word tabs', () => {
       content)] } as never)).rejects.toThrow(/tab stops/)
     // Unsupported leaders on right stops stay refused.
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
-      { wordParagraphFormat: { version: 1, tabs: [{ position: 4680, alignment: 'right', leader: 'heavy' }] } }, content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)
+      { wordParagraphFormat: { version: 1, tabs: [{ position: 4680, alignment: 'right', leader: 'unproven' }] } }, content)] } as never)).rejects.toThrow(/tab stops|paragraph formatting/)
     // Decimal/bar/clear stay unsupported.
     await expect(exportCanonicalDocx({ type: 'doc', content: [tabParagraph(
       { wordParagraphFormat: { version: 1, tabs: [{ position: 4680, alignment: 'decimal' }] } }, content)] } as never)).rejects.toThrow(/tab stops/)

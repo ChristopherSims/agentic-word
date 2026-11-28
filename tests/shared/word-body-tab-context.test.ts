@@ -29,7 +29,7 @@ describe('isWordBodyTabStop', () => {
       { position: 1440.5, alignment: 'left' },
       { position: 1440, alignment: 'bar', leader: 'heavy' },
       { position: 1440, alignment: 'clear' },
-      { position: 1440, alignment: 'left', leader: 'heavy' },
+      { position: 1440, alignment: 'left', leader: 'unproven' },
       { position: 1440, alignment: 'left', extra: true },
       null, 'x', 3
     ]) expect(isWordBodyTabStop(value)).toBe(false)

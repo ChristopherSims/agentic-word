@@ -25,6 +25,7 @@ export function styleChain(catalog: OoxmlStyleCatalog, styleId: string): OoxmlSt
     seen.add(current)
     const definition = byId.get(current)
     if (!definition) throw new Error(`Word style inherits from an undefined style: ${current}`)
+    if (definition.type !== byId.get(styleId)?.type) throw new Error('Word style inheritance crosses style types')
     chain.unshift(definition)
     current = definition.basedOn
     if (chain.length > 100) throw new Error('Word style inheritance depth exceeded')
@@ -90,6 +91,9 @@ export function effectivePropertyFragments(catalog: OoxmlStyleCatalog, styleId: 
   if (defaults) fragments.push(defaults)
   const resolved = resolveStyleId(catalog, styleId)
   if (resolved) {
+    if (catalog.styles.find(style => style.styleId === resolved)?.type !== 'paragraph') {
+      throw new Error('Word paragraph style reference is not a paragraph style')
+    }
     for (const style of styleChain(catalog, resolved)) {
       const fragment = section === 'rPr' ? style.runProperties : style.paragraphProperties
       if (fragment) fragments.push(fragment)
@@ -117,7 +121,9 @@ export interface ResolvedRunProperties {
   eastAsianLanguage?: string
 }
 
-const FLAGS: Array<[keyof ResolvedRunProperties, string]> = [
+type RunToggleProperty = 'bold' | 'italic' | 'strike' | 'caps' | 'smallCaps' | 'vanish'
+type RunPropertyLevel = 'defaults' | 'table' | 'paragraph' | 'character' | 'direct'
+const FLAGS: Array<[RunToggleProperty, string]> = [
   ['bold', 'w:b'], ['italic', 'w:i'], ['strike', 'w:strike'], ['caps', 'w:caps'], ['smallCaps', 'w:smallCaps'], ['vanish', 'w:vanish']
 ]
 
@@ -138,15 +144,17 @@ const offValue = (value: string | undefined) => ['0', 'false', 'off', 'none'].in
 
 /**
  * Compute effective run properties for a paragraph style and optional direct
- * `<w:rPr>` fragment. Later fragments override earlier ones per property;
- * themeColor/themeFont references resolve through the captured theme.
+ * `<w:rPr>` fragment. Scalars override in precedence order. Toggle properties
+ * merge within each basedOn chain and combine across style levels (17.7.3,
+ * with Word's document-default parity from MS-OI29500 2.1.230); direct
+ * formatting always sets an absolute value. Theme references stay source-bound.
  */
 export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
   styleId?: string | null
   directRunProperties?: string
   catalog?: OoxmlStyleCatalog
   theme?: OoxmlTheme | null
-  /** Main-owned table/numbering properties between defaults and paragraph styles. */
+  /** Main-owned table-style chain, before paragraph styles (one toggle level). */
   inheritedRunProperties?: string[]
   /** Main-owned table conditional-region properties (after the table style, before paragraph styles). */
   conditionalRunProperties?: string[]
@@ -162,26 +170,35 @@ export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
     return {}
   }
   const theme = options.theme !== undefined ? options.theme : readTheme(parts)
-  const fragments = [...effectivePropertyFragments(catalog, options.styleId, 'rPr')]
-  const inherited = [...(options.inheritedRunProperties ?? []), ...(options.conditionalRunProperties ?? [])]
-  if (inherited.length) fragments.splice(catalog.docDefaults.runProperties ? 1 : 0, 0, ...inherited)
+  const paragraphFragments = effectivePropertyFragments(catalog, options.styleId, 'rPr')
+  const fragments: Array<{ xml: string; level: RunPropertyLevel }> = []
+  if (catalog.docDefaults.runProperties) {
+    fragments.push({ xml: paragraphFragments.shift()!, level: 'defaults' })
+  }
+  for (const xml of [...(options.inheritedRunProperties ?? []), ...(options.conditionalRunProperties ?? [])]) {
+    fragments.push({ xml, level: 'table' })
+  }
+  for (const xml of paragraphFragments) fragments.push({ xml, level: 'paragraph' })
   if (options.characterStyleId) {
     for (const style of characterStyleChain(catalog, options.characterStyleId)) {
-      if (style.runProperties) fragments.push(style.runProperties)
+      if (style.runProperties) fragments.push({ xml: style.runProperties, level: 'character' })
     }
   }
-  if (options.directRunProperties) fragments.push(options.directRunProperties)
+  if (options.directRunProperties) fragments.push({ xml: options.directRunProperties, level: 'direct' })
+  const toggles: Record<RunPropertyLevel, Partial<Record<RunToggleProperty, boolean>>> = {
+    defaults: {}, table: {}, paragraph: {}, character: {}, direct: {}
+  }
   const resolved: ResolvedRunProperties = {}
   const complex = !!options.script && isComplexScript(options.script)
   if (complex) { resolved.bold = false; resolved.italic = false }
-  const hasComplexSize = complex && fragments.some(fragment => propertyElements(fragment, catalog).some(node => name(node) === 'w:szCs'))
-  for (const fragment of fragments) {
+  const hasComplexSize = complex && fragments.some(fragment => propertyElements(fragment.xml, catalog).some(node => name(node) === 'w:szCs'))
+  for (const { xml: fragment, level } of fragments) {
     for (const element of propertyElements(fragment, catalog)) {
       const tag = name(element)
       const flag = FLAGS.find(([, flagTag]) => flagTag === tag)
       if (flag) {
         if (complex && ['bold', 'italic'].includes(flag[0])) continue
-        resolved[flag[0]] = !offValue(attribute(element, 'val')) as never
+        toggles[level][flag[0]] = !offValue(attribute(element, 'val'))
         continue
       }
       switch (tag) {
@@ -232,7 +249,7 @@ export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
         }
         case 'w:bCs':
         case 'w:iCs':
-          if (options.script && isComplexScript(options.script)) resolved[tag === 'w:bCs' ? 'bold' : 'italic'] = !offValue(attribute(element, 'val'))
+          if (complex) toggles[level][tag === 'w:bCs' ? 'bold' : 'italic'] = !offValue(attribute(element, 'val'))
           break
         case 'w:lang': {
           const language = attribute(element, 'eastAsia')
@@ -260,6 +277,17 @@ export function resolveEffectiveRunProperties(parts: OoxmlZipPart[], options: {
           break
       }
     }
+  }
+  for (const [property] of FLAGS) {
+    if (!Object.values(toggles).some(values => values[property] !== undefined)) continue
+    const baseline = toggles.defaults[property] ?? false
+    let value = baseline
+    // A missing property inherits the document default for that level. Only
+    // a differing effective value flips it; basedOn nodes are NOT levels.
+    for (const level of ['table', 'paragraph', 'character'] as const) {
+      if (toggles[level][property] !== undefined && toggles[level][property] !== baseline) value = !value
+    }
+    resolved[property] = toggles.direct[property] ?? value
   }
   return resolved
 }
