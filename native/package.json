@@ -18,6 +18,6 @@
     "build:debug": "napi build"
   },
   "devDependencies": {
-    "@napi-rs/cli": "^3.10.9"
+    "@napi-rs/cli": "^3.11.1"
   }
 }
