@@ -1,4 +1,4 @@
-import { resolve, relative, isAbsolute } from 'path'
+import { resolve, relative, isAbsolute, win32 } from 'path'
 
 export function safeIdentifier(value: string): string {
   if (typeof value !== 'string' || !/^[a-zA-Z0-9_-]{1,200}$/.test(value)) {
@@ -8,7 +8,15 @@ export function safeIdentifier(value: string): string {
 }
 
 export function containedPath(root: string, entry: string): string {
-  if (typeof entry !== 'string' || !entry || isAbsolute(entry)) throw new Error('Invalid relative storage path')
+  if (
+    typeof entry !== 'string' ||
+    !entry ||
+    isAbsolute(entry) ||
+    win32.isAbsolute(entry) ||
+    entry.split(/[\\/]/).includes('..')
+  ) {
+    throw new Error('Invalid relative storage path')
+  }
   const path = resolve(root, entry)
   const rel = relative(resolve(root), path)
   if (!rel || rel === '..' || rel.startsWith('..\\') || rel.startsWith('../') || isAbsolute(rel)) {
