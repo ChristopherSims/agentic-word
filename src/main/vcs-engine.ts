@@ -145,7 +145,7 @@ export class VcsEngine {
       'cherryPick', 'stashPush', 'stashPop', 'stashDrop', 'rebaseSquash', 'rebaseReorder',
       'rebaseEdit', 'setHooks', 'setBranchProtection', 'removeBranchProtection',
       'createMergeRequest', 'approveMergeRequest', 'rejectMergeRequest', 'closeMergeRequest',
-      'mergeWithStrategy'
+      'mergeWithStrategy', 'mergeMergeRequest', 'completeMergeRequest'
     ] as const
     for (const name of mutations) {
       const operation = this[name].bind(this) as (...args: never[]) => Promise<unknown>
@@ -156,7 +156,8 @@ export class VcsEngine {
           const captured = structuredClone(args)
           const branchName = this.currentBranch()
           const branchBound = ['createBranch', 'createTag', 'merge', 'cherryPick', 'stashPush',
-            'rebaseSquash', 'rebaseReorder', 'rebaseEdit', 'mergeWithStrategy'].includes(name)
+            'rebaseSquash', 'rebaseReorder', 'rebaseEdit', 'mergeWithStrategy', 'mergeMergeRequest',
+            'completeMergeRequest'].includes(name)
           return this.mutate(() => {
             if (branchBound && this.currentBranchName !== branchName) throw new Error('VCS branch changed while operation was pending')
             return operation(...captured)
@@ -673,6 +674,9 @@ export class VcsEngine {
       const merged = threeWayMerge(base, content, source.content)
       if (merged.conflicts.length) throw new Error('Reorder creates conflicting document changes')
       content = merged.content
+      if (source.model && content !== source.content) {
+        throw new Error('Cannot reorder canonical document commits when their content changes')
+      }
       const commit = { ...source, id: uuid(), content, parents: previousParent ? [previousParent] : [], tags: [] }
       rewritten.push(commit)
       previousParent = commit.id
@@ -1122,6 +1126,41 @@ export class VcsEngine {
     if (!mr) return null
 
     mr.status = 'closed'
+    mr.updatedAt = Date.now()
+    await this.persist()
+    return mr
+  }
+
+  async mergeMergeRequest(mrId: string, content: string): Promise<MergeResult> {
+    const mr = this.mergeRequests.get(mrId)
+    if (!mr) throw new Error('Merge request not found')
+    if (mr.status !== 'approved') throw new Error('Merge request must be approved before merging')
+    if (mr.targetBranch !== this.currentBranchName) throw new Error('Switch to the merge request target branch before merging')
+    if (!this.branches.has(mr.sourceBranch) || !this.branches.has(mr.targetBranch)) {
+      throw new Error('Merge request source or target branch no longer exists')
+    }
+    return this.mergeWithStrategy(mr.sourceBranch, content, { strategy: 'recursive' })
+  }
+
+  async completeMergeRequest(mrId: string, mergeCommitId?: string): Promise<VcsMergeRequest> {
+    const mr = this.mergeRequests.get(mrId)
+    if (!mr) throw new Error('Merge request not found')
+    if (mr.status === 'merged') return mr
+    if (mr.status !== 'approved') throw new Error('Only an approved merge request can be completed')
+    if (mr.targetBranch !== this.currentBranchName) throw new Error('Merge request target branch changed during application')
+    const source = this.branches.get(mr.sourceBranch)
+    const target = this.branches.get(mr.targetBranch)
+    if (!source || !target) throw new Error('Merge request source or target branch no longer exists')
+    if (mergeCommitId) {
+      const mergeCommit = this.commits.get(mergeCommitId)
+      if (target.head !== mergeCommitId || !mergeCommit ||
+          !mergeCommit.parents.some(parent => parent && this.findCommonAncestor(parent, source.head) === parent)) {
+        throw new Error('Merge request completion does not match the target branch head')
+      }
+    } else if (source.head !== target.head) {
+      throw new Error('Merge request completion requires the published merge commit')
+    }
+    mr.status = 'merged'
     mr.updatedAt = Date.now()
     await this.persist()
     return mr

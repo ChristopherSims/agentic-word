@@ -8,6 +8,7 @@ import { withRecoveryStorageLock } from './recovery-storage-lock'
 import type { RecoveryDocument, RecoverySnapshot, RecoveryEdit, RecoveryEditIdentity } from '../shared/document-recovery'
 
 const MAX_BYTES = 24 * 1024 * 1024
+const CHECKPOINT_EDIT_INTERVAL = 16
 export function validateRecoveryDocuments(value: unknown): RecoveryDocument[] {
   if (!Array.isArray(value) || value.length > 50) throw new Error('Invalid recovery documents')
   const ids = new Set<string>()
@@ -31,7 +32,7 @@ export function validateRecoveryDocuments(value: unknown): RecoveryDocument[] {
 export class RecoveryJournal {
   private snapshot: RecoverySnapshot = { sequence: 0, documents: [] }
   private writing: Promise<void> | undefined
-  private pending: Array<{ documents: RecoveryDocument[]; edit?: RecoveryEditIdentity; bytes: number;
+  private pending: Array<{ documents: RecoveryDocument[]; serializedDocuments: string; edit?: RecoveryEditIdentity; bytes: number;
     waiters: Array<{ resolve: (sequence: number) => void; reject: (error: unknown) => void }> }> = []
   private pendingBytes = 0
   private editorOrdinals = new Map<string, { documentId: string; ordinal: number }>()
@@ -41,6 +42,7 @@ export class RecoveryJournal {
   private slots: string[]
   private blocked = false
   private mirrorNeeded = true
+  private mirrorsNeedRepair = true
   private log: RecoveryLog
 
   constructor(private directory: string) {
@@ -122,7 +124,8 @@ export class RecoveryJournal {
   }
 
   private enqueue(documents: RecoveryDocument[], edit?: RecoveryEditIdentity): Promise<number> {
-    const bytes = Buffer.byteLength(JSON.stringify(documents))
+    const serializedDocuments = JSON.stringify(documents)
+    const bytes = Buffer.byteLength(serializedDocuments)
     if (bytes > MAX_BYTES || this.pendingBytes + bytes > 64 * 1024 * 1024 || this.pending.length >= 128) {
       throw new Error('Recovery transaction backlog exceeds limits; save current work manually')
     }
@@ -131,9 +134,10 @@ export class RecoveryJournal {
       if (!edit && last && !last.edit) {
         this.pendingBytes -= last.bytes
         last.documents = documents
+        last.serializedDocuments = serializedDocuments
         last.bytes = bytes
         last.waiters.push({ resolve, reject })
-      } else this.pending.push({ documents, edit, bytes, waiters: [{ resolve, reject }] })
+      } else this.pending.push({ documents, serializedDocuments, edit, bytes, waiters: [{ resolve, reject }] })
       this.pendingBytes += bytes
     })
     this.startDrain()
@@ -154,26 +158,31 @@ export class RecoveryJournal {
       const job = this.pending.shift()!
       this.pendingBytes -= job.bytes
       const captured = job.documents
+      const serializedDocuments = job.serializedDocuments
       try {
         if (this.blocked) throw new Error('A newer recovery format exists; checkpoint writes are disabled')
-        const serializedDocuments = JSON.stringify(captured)
         if (!job.edit && !this.mirrorNeeded && serializedDocuments === JSON.stringify(this.snapshot.documents)) {
           job.waiters.forEach(waiter => waiter.resolve(this.snapshot.sequence))
           continue
         }
         const next = { version: captured.some(doc => doc.model) ? 2 : 1, sequence: this.snapshot.sequence + 1, documents: captured,
           checksum: createHash('sha256').update(serializedDocuments).digest('hex') }
-        const serialized = JSON.stringify(next)
+        const serialized = `{"version":${next.version},"sequence":${next.sequence},"documents":${serializedDocuments},"checksum":"${next.checksum}"}`
         if (Buffer.byteLength(serialized) > MAX_BYTES) throw new Error('Recovery checkpoint exceeds limits')
         const removed = this.snapshot.documents.some(doc => !captured.some(nextDoc => nextDoc.documentId === doc.documentId))
         await withRecoveryStorageLock(this.repairContext().directory, async () => {
-          await this.log.commit(next.sequence, captured, removed || this.log.needsCompaction(), job.edit)
+          const compact = removed || this.log.needsCompaction()
+          await this.log.commit(next.sequence, captured, compact, job.edit, serializedDocuments)
           this.snapshot = { sequence: next.sequence, documents: captured }
+          const publishCheckpoint = !job.edit || removed || compact || this.mirrorsNeedRepair || next.sequence % CHECKPOINT_EDIT_INTERVAL === 0
           this.mirrorNeeded = true
-          await atomicWriteFile(this.slots[next.sequence % 2], serialized)
-          // Mirror the current state so excluded/protected documents do not linger in the other slot.
-          await atomicWriteFile(this.slots[(next.sequence + 1) % 2], serialized)
-          this.mirrorNeeded = false
+          if (publishCheckpoint) {
+            await atomicWriteFile(this.slots[next.sequence % 2], serialized)
+            // Mirror the current state so excluded/protected documents do not linger in the other slot.
+            await atomicWriteFile(this.slots[(next.sequence + 1) % 2], serialized)
+            this.mirrorNeeded = false
+            this.mirrorsNeedRepair = false
+          }
         })
         job.waiters.forEach(waiter => waiter.resolve(next.sequence))
       } catch (error) {

@@ -147,34 +147,22 @@ export interface FileExportResult {
 
 // ─── Awareness State (Y.js) ───
 
+/**
+ * Cursor field published on the awareness state. `anchor`/`head` are Yjs
+ * relative positions (see collab-cursors.ts); `position` is the absolute
+ * ProseMirror position older clients publish instead.
+ */
+export interface AwarenessCursor {
+  anchor?: unknown
+  head?: unknown
+  position?: number
+  selection?: { from: number; to: number }
+}
+
 export interface AwarenessState {
   user?: {
     name: string
     color: string
   }
-}
-
-// ─── Presence user from server ───
-
-export interface PresenceUser {
-  name: string
-  color: string
-}
-
-// ─── ProseMirror Editor View (minimal for cursor access) ───
-
-export interface EditorViewLike {
-  state: {
-    selection: {
-      from: number
-      to: number
-    }
-    doc: {
-      content: { size: number }
-    }
-  }
-}
-
-export interface TipTapElement extends HTMLElement {
-  editorView: EditorViewLike
+  cursor?: AwarenessCursor
 }

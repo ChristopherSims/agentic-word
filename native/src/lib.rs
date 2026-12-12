@@ -35,6 +35,7 @@ pub fn ping() -> String {
 pub struct RustCore {
     db: Arc<Database>,
     cache: Arc<DocCache>,
+    search_index: Arc<crate::search::index::SearchIndex>,
 }
 
 #[napi]
@@ -52,10 +53,13 @@ impl RustCore {
 
         let db = Database::open(config).map_err(|e| napi::Error::from_reason(e.to_string()))?;
         let cache = DocCache::new(32);
+        let search_index = crate::search::index::SearchIndex::open(&db.config().search_index_path)
+            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
 
         Ok(RustCore {
             db: Arc::new(db),
             cache: Arc::new(cache),
+            search_index: Arc::new(search_index),
         })
     }
 
@@ -416,17 +420,13 @@ impl RustCore {
 
     #[napi]
     pub fn search_index_document(&self, document_id: String, title: String, content: String) -> napi::Result<()> {
-        let index = crate::search::index::SearchIndex::open(&self.db.config().search_index_path)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-        index.index_document(&document_id, &title, &content)
+        self.search_index.index_document(&document_id, &title, &content)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 
     #[napi]
     pub fn search_documents(&self, query: String, limit: i32) -> napi::Result<Vec<crate::search::index::IndexedDoc>> {
-        let index = crate::search::index::SearchIndex::open(&self.db.config().search_index_path)
-            .map_err(|e| napi::Error::from_reason(e.to_string()))?;
-        crate::search::query::search_documents(&index, &query, limit as usize)
+        crate::search::query::search_documents(&self.search_index, &query, limit as usize)
             .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 
@@ -477,5 +477,21 @@ impl RustCore {
         let bytes = crate::storage::encryption::decrypt(&ciphertext, &nonce, &salt, &password)
             .map_err(|e| napi::Error::from_reason(e))?;
         String::from_utf8(bytes).map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::RustCore;
+
+    #[test]
+    fn core_searches_documents_indexed_on_the_same_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = RustCore::new(dir.path().to_string_lossy().into_owned(), Some(false)).unwrap();
+        core.search_index_document("doc-1".into(), "First".into(), "persistent native needle".into())
+            .unwrap();
+
+        let results = core.search_documents("native needle".into(), 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].document_id, "doc-1");
     }
 }

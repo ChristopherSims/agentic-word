@@ -1,6 +1,6 @@
 import {
   AlignmentType, Document, ExternalHyperlink, FootnoteReferenceRun, HeadingLevel, HeightRule, ImageRun,
-  LevelFormat, LineRuleType, Packer, PageBreak, Paragraph, Tab, Table, TableCell, TableRow, TextRun, Header, Footer,
+  LevelFormat, LineRuleType, OnOffElement, Packer, PageBreak, Paragraph, Tab, Table, TableCell, TableRow, TextRun, Header, Footer,
   TextWrappingType, TableLayoutType, VerticalAlignTable, VerticalMergeType, WidthType,
   HorizontalPositionRelativeFrom, VerticalPositionRelativeFrom,
   HorizontalPositionAlign, VerticalPositionAlign
@@ -255,16 +255,20 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
         const rows = node.content || []
         if (!rows.length) throw new Error('OOXML tables require at least one row')
         if (rows.some(row => row.type !== 'tableRow')) throw new Error('Unsupported OOXML table content')
+        const layout = node.attrs?.wordTableLayout
+        if (layout != null && !isWordTableLayout(layout)) throw new Error('Invalid OOXML table layout metadata')
+        if (layout?.styleId != null) throw new Error('OOXML table styles require a style adapter')
         // Native vertical merges: the model omits continuation cells, so the
         // grid is placed here and continuations are emitted explicitly. Tables
         // without merges keep the historical per-row mapping (irregular row
         // widths stay tolerated exactly as before).
         const merged = rows.some(row => (row.content || []).some(cell => Number(cell.attrs?.rowspan || 1) > 1))
         const gridRows = rows as unknown as Parameters<typeof placeRows>[0]
-        const placed = merged ? placeRows(gridRows, measureRows(gridRows)) : null
-        const layout = node.attrs?.wordTableLayout
-        if (layout != null && !isWordTableLayout(layout)) throw new Error('Invalid OOXML table layout metadata')
-        if (layout?.styleId != null) throw new Error('OOXML table styles require a style adapter')
+        const measured = merged || layout?.columns.length ? measureRows(gridRows) : 0
+        if (layout?.columns.length && measured !== layout.columns.length) {
+          throw new Error('OOXML table does not match the declared grid')
+        }
+        const placed = merged ? placeRows(gridRows, measured) : null
         if (layout && !nativeComplexContent && (layout.alignment != null || layout.width != null || layout.layout != null)) {
           throw new Error('OOXML table properties require the native complex-content adapter')
         }
@@ -272,6 +276,7 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
           ...(layout?.alignment != null ? { alignment: TABLE_ALIGNMENTS[layout.alignment] } : {}),
           ...(layout?.width != null ? { width: { size: layout.width, type: WidthType.DXA } } : {}),
           ...(layout?.layout != null ? { layout: layout.layout === 'fixed' ? TableLayoutType.FIXED : TableLayoutType.AUTOFIT } : {}),
+          ...(layout?.columns.length ? { columnWidths: layout.columns } : {}),
           rows: rows.map((row, rowIndex) => {
             const rowProperties = row.attrs?.wordRowProperties
             if (rowProperties != null && (!isWordRowProperties(rowProperties) || !nativeComplexContent)) {
@@ -285,7 +290,7 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
               children: (placed ? placed[rowIndex] : (row.content || []).map((cell, column) =>
                 ({ node: cell, column, span: Number(cell.attrs?.colspan || 1), continuation: false }))).map(slot => {
                 if (slot.continuation) {
-                  return new TableCell({ verticalMerge: VerticalMergeType.CONTINUE, children: [new Paragraph('')] })
+                  return new TableCell({ columnSpan: slot.span, verticalMerge: VerticalMergeType.CONTINUE, children: [new Paragraph('')] })
                 }
                 const cell = slot.node! as unknown as ModelNode
                 const cellProperties = cell.attrs?.wordCellProperties
@@ -293,13 +298,20 @@ export async function exportCanonicalDocx(model: Record<string, unknown>,
                   throw new Error('OOXML table cell properties require the native complex-content adapter')
                 }
                 const children = blocks(cell.content || [], undefined, true)
-                return new TableCell({
-                  columnSpan: Number(cell.attrs?.colspan || 1),
+                const result = new TableCell({
+                  columnSpan: slot.span,
                   ...(Number(cell.attrs?.rowspan || 1) > 1 ? { verticalMerge: VerticalMergeType.RESTART } : {}),
                   ...(cellProperties?.shading ? { shading: { fill: cellProperties.shading.slice(1) } } : {}),
                   ...(cellProperties?.verticalAlign ? { verticalAlign: CELL_VERTICAL_ALIGNMENTS[cellProperties.verticalAlign] } : {}),
                   children: children.length ? children : [new Paragraph('')]
                 })
+                if (cellProperties?.noWrap) {
+                  // docx has no noWrap option; insert it in schema order before vAlign.
+                  const properties = (result as unknown as { properties: { root: unknown[] } }).properties
+                  properties.root.splice(properties.root.length - (cellProperties.verticalAlign ? 1 : 0), 0,
+                    new OnOffElement('w:noWrap'))
+                }
+                return result
               })
             })
           })

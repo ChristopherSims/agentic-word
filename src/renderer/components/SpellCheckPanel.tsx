@@ -1,6 +1,7 @@
-import React, { useState } from 'react'
+import React, { useRef, useState } from 'react'
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
 import { useAppStore } from '../store/app-store'
-import { spellCheckContent, getSpellingSuggestions, createDefaultDictionaries, addWordToDictionary, ignoreWord as ignoreWordInDict, calculateSpellCheckStats } from '../utils/spell-check-utils'
+import { checkEditorSpelling, createDefaultDictionaries, addWordToDictionary, calculateSpellCheckStats } from '../utils/spell-check-utils'
 import type { SpellingError, Dictionary } from '../utils/spell-check-utils'
 import './styles/spell-check-panel.css'
 
@@ -15,7 +16,6 @@ export const SpellCheckPanel: React.FC = () => {
     spellCheckErrors,
     selectedDictionary,
     ignoreWords,
-    documentContent,
     setSpellCheckPanelOpen,
     setSpellCheckEnabled,
     setSpellCheckErrors,
@@ -25,20 +25,17 @@ export const SpellCheckPanel: React.FC = () => {
   } = useAppStore()
 
   const [dictionaries] = useState<Map<string, Dictionary>>(() => createDefaultDictionaries())
+  const checked = useRef<{ doc: ProseMirrorNode; tab: string } | null>(null)
   const [statistics, setStatistics] = useState<ReturnType<typeof calculateSpellCheckStats> | null>(null)
 
   // Run spell check
   const handleSpellCheck = () => {
     const currentDict = dictionaries.get(selectedDictionary)
-    if (!currentDict) return
-
-    // Add ignored words to the dictionary's ignore set
-    for (const word of ignoreWords) {
-      ignoreWordInDict(currentDict, word)
-    }
-
-    const errors = spellCheckContent(documentContent, currentDict.words, ignoreWords)
-    const words = documentContent.split(/\s+/).length
+    const { editor, activeTabId } = useAppStore.getState()
+    if (!currentDict || !editor || editor.isDestroyed) return
+    const doc = editor.state.doc
+    checked.current = { doc, tab: activeTabId }
+    const { errors, words } = checkEditorSpelling(doc, currentDict.words, ignoreWords)
 
     // Calculate statistics
     const stats = calculateSpellCheckStats(errors, words)
@@ -57,13 +54,16 @@ export const SpellCheckPanel: React.FC = () => {
 
   // Accept spelling suggestion
   const handleAcceptSuggestion = (error: SpellingError, suggestion: string) => {
-    const startIndex = documentContent.lastIndexOf(error.word, error.offset)
-    if (startIndex === -1) return
-
-    const endIndex = startIndex + error.word.length
-
-    // Note: In a real implementation, this would update the document content through the editor
-    console.log(`Replace "${error.word}" with "${suggestion}"`)
+    const { editor, activeTabId, addToast } = useAppStore.getState()
+    const from = error.offset
+    const to = from + error.word.length
+    if (!editor || editor.isDestroyed || !editor.isEditable || checked.current?.tab !== activeTabId ||
+        checked.current.doc !== editor.state.doc || editor.state.doc.textBetween(from, to) !== error.word) {
+      addToast('warning', 'The document changed or is read-only. Check spelling again.')
+      return
+    }
+    editor.view.dispatch(editor.state.tr.insertText(suggestion, from, to))
+    handleSpellCheck()
   }
 
   // Add word to ignored list
@@ -81,7 +81,7 @@ export const SpellCheckPanel: React.FC = () => {
 
   if (!spellCheckPanelOpen) return null
 
-  const sortedErrors = spellCheckErrors.sort((a, b) => a.lineNumber - b.lineNumber)
+  const sortedErrors = spellCheckErrors
 
   return (
     <div className="spell-check-panel">

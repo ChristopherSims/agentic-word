@@ -308,15 +308,21 @@ export class LiveEditorMcpCoordinator {
   }
 
   private async read(session: LiveSession): Promise<unknown> {
+    const baseline = session.revision
+    const generation = session.generation
+    const canRefresh = !session.mutating
     const snapshot = await this.snapshot(session.documentId)
     if (snapshot === null) throw new LiveToolError('editor_unavailable', 'Editor is unavailable for this document')
     const revision = liveRevisionFor(snapshot.content)
-    // A read never overwrites the session's mutation baseline; callers compare revisions themselves.
+    // A slow read must not supersede a newer acknowledgment or an outstanding edit.
+    if (canRefresh && !session.mutating && session.generation === generation && session.revision === baseline) {
+      session.revision = revision
+    }
     return {
       content: [{ type: 'text', text: snapshot.content || '(empty document)' }],
       documentId: session.documentId,
       revision,
-      clean: revision === session.revision,
+      clean: revision === baseline,
       canonical: Boolean(snapshot.model),
       ...(snapshot.model ? { model: snapshot.model } : {})
     }

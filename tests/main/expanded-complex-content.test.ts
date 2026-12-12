@@ -333,6 +333,40 @@ describe('canonical export: native complex content', () => {
     expect(xml).toContain('Lower')
   })
 
+  it('preserves declared grids, continuation spans and supported cell properties', async () => {
+    const model = modelOf([{ type: 'table', attrs: {
+      wordTableLayout: { version: 1, columns: [1000, 2000, 3000] }
+    }, content: [
+      { type: 'tableRow', content: [
+        { type: 'tableCell', attrs: { rowspan: 2, colspan: 2 }, content: [paragraph('Merged')] },
+        { type: 'tableCell', attrs: { wordCellProperties: {
+          version: 1, shading: '#eeeeee', noWrap: true, verticalAlign: 'center'
+        } }, content: [paragraph('Right')] }] },
+      { type: 'tableRow', content: [
+        { type: 'tableCell', content: [paragraph('Lower')] }] },
+      { type: 'tableRow', content: [
+        { type: 'tableCell', content: [paragraph('One')] },
+        { type: 'tableCell', content: [paragraph('Two')] },
+        { type: 'tableCell', content: [paragraph('Three')] }] }
+    ] }])
+    const { xml } = await docxOf(model, { nativeComplexContent: true })
+    expect(xml).toContain('<w:tblGrid><w:gridCol w:w="1000"/><w:gridCol w:w="2000"/><w:gridCol w:w="3000"/></w:tblGrid>')
+    expect(xml.match(/<w:gridSpan w:val="2"\/>/g)).toHaveLength(2)
+    expect(xml).toContain('<w:tcPr><w:tcW w:type="dxa" w:w="3000"/><w:gridSpan w:val="2"/><w:vMerge w:val="continue"/></w:tcPr>')
+    expect(xml).toContain('<w:shd w:fill="eeeeee" w:val="clear"/><w:noWrap/><w:vAlign w:val="center"/>')
+    expect(xml).toContain('<w:tcW w:type="dxa" w:w="1000"/>')
+    expect(xml).toContain('<w:tcW w:type="dxa" w:w="2000"/>')
+  })
+
+  it('refuses rows that do not match their declared grid', async () => {
+    const model = modelOf([{ type: 'table', attrs: {
+      wordTableLayout: { version: 1, columns: [1000, 2000] }
+    }, content: [{ type: 'tableRow', content: [
+      { type: 'tableCell', content: [paragraph('TooShort')] }
+    ] }] }])
+    await expect(exportCanonicalDocx(model)).rejects.toThrow(/does not match the declared grid/)
+  })
+
   it('exports tables inside newly authored note bodies only when opted in', async () => {
     const model = modelOf([
       { type: 'paragraph', content: [

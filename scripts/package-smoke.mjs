@@ -7,6 +7,10 @@
  *
  * Usage:
  *   node scripts/package-smoke.mjs [--resources <unpacked resources dir>]
+ *   node scripts/package-smoke.mjs --require-native [--native-only]
+ *
+ * --require-native asserts that the current platform's Rust addon was unpacked.
+ * --native-only runs only that assertion, for packaging jobs and fixture tests.
  *
  * With no argument it searches common electron-builder output directories.
  */
@@ -30,8 +34,10 @@ function findResources() {
     if (!existsSync(base)) continue
     for (const entry of statSafe(base)) {
       candidates.push(join(base, entry, 'resources'))
+      candidates.push(join(base, entry, 'Lexicon.app', 'Contents', 'Resources'))
     }
     candidates.push(join(base, 'resources'))
+    candidates.push(join(base, 'Resources'))
   }
   return candidates.find((c) => existsSync(join(c, 'app.asar'))) ?? null
 }
@@ -154,13 +160,33 @@ const call = (op, params) => new Promise((res, rej) => { const myid = id++; cons
 }
 
 
+function probeNativePackage(resources, required) {
+  const suffix = process.platform === 'win32' ? `${process.platform}-${process.arch}-msvc`
+    : process.platform === 'linux' ? `${process.platform}-${process.arch}-gnu`
+    : `${process.platform}-${process.arch}`
+  const names = [`rust-core.${suffix}.node`, 'rust-core.node']
+  const nativeDir = join(resources, 'app.asar.unpacked', 'native')
+  const bundled = names.map((name) => join(nativeDir, name)).find((path) => existsSync(path))
+  if (bundled) ok(`native addon packaged for ${process.platform}/${process.arch}: ${bundled}`)
+  else if (required) fail(`native addon missing from ${nativeDir}; expected one of: ${names.join(', ')}`)
+  else console.log(`… native addon not present for ${process.platform}/${process.arch}; TypeScript fallback remains available`)
+}
+
 async function main() {
   const explicitWorker = argValue('--worker')
   const explicitPython = argValue('--python')
   const resources = explicitWorker && explicitPython ? null : findResources()
 
+  const nativeOnly = process.argv.includes('--native-only')
+  const requireNative = process.argv.includes('--require-native')
+
   if (!resources && !(explicitWorker && explicitPython)) {
     fail('No packaged resources dir found (pass --resources <dir>, or --worker/--python).')
+    return
+  }
+
+  if (nativeOnly && !resources) {
+    fail('--native-only requires a packaged resources dir')
     return
   }
 
@@ -172,8 +198,16 @@ async function main() {
     workerPath = join(resources, 'mnesis-worker', 'worker.py')
     python = join(resources, 'mnesis-runtime', PLATFORM_PY)
 
-    if (existsSync(asar) && statSync(asar).size > 0) ok('app.asar present and non-empty')
-    else fail('app.asar missing or empty')
+    if (!nativeOnly) {
+      if (existsSync(asar) && statSync(asar).size > 0) ok('app.asar present and non-empty')
+      else fail('app.asar missing or empty')
+    }
+
+    if (nativeOnly || requireNative) probeNativePackage(resources, requireNative)
+    if (nativeOnly) {
+      console.log(process.exitCode ? 'PACKAGE SMOKE FAILED' : 'PACKAGE SMOKE PASSED')
+      return
+    }
 
     if (existsSync(workerPath)) ok('mnesis-worker/worker.py present')
     else fail('mnesis-worker/worker.py missing')

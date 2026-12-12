@@ -3,6 +3,8 @@
  * Includes dictionary support, spell checking, and custom dictionaries
  */
 
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model'
+
 export interface SpellingError {
   id: string
   word: string
@@ -157,6 +159,28 @@ export function spellCheckContent(
   }
 
   return errors
+}
+
+export function checkEditorSpelling(doc: ProseMirrorNode, dictionary: Set<string>, ignored: Set<string>) {
+  const errors: SpellingError[] = []
+  let words = 0
+  let line = 0
+  doc.descendants((block, pos) => {
+    if (!block.isTextblock) return
+    // Non-text inline nodes occupy model positions too. Keep adjacent marked text together.
+    let text = ''
+    block.forEach(child => {
+      text += child.text ?? (child.type.name === 'hardBreak' ? '\n' : ' '.repeat(child.nodeSize))
+    })
+    for (const error of spellCheckContent(text, dictionary, ignored)) {
+      const offset = pos + 1 + error.offset
+      errors.push({ ...error, id: String(offset), offset, lineNumber: line + error.lineNumber })
+    }
+    line += text.split('\n').length
+    words += text.match(/\b[\w'-]+\b/g)?.length ?? 0
+    return false
+  })
+  return { errors, words }
 }
 
 /**

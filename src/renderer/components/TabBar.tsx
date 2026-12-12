@@ -256,6 +256,7 @@ const TabBarImpl: FC = () => {
             </span>
             {docTabs.length > 1 && (
               <IconButton
+                aria-label={`Close ${tab.title}`}
                 size="small"
                 onClick={(e) => { 
                   e.stopPropagation()

@@ -222,6 +222,26 @@ class Worker:
 
         return await asyncio.to_thread(_rows)
 
+    async def _release_named_sessions(self, db_path: str, session_ids: list) -> None:
+        """Close cached handles for the named session ids in one database.
+
+        The cache is keyed by (db_path, document_id), so comparing cache keys
+        with session ids never matches; the loaded handle's own session id is
+        what identifies the row about to be deleted. Handles for other
+        databases and other documents stay open.
+        """
+        wanted = set(session_ids)
+        for key, session in list(self.sessions.items()):
+            if key[0] != db_path:
+                continue
+            if getattr(session, "_session_id", None) not in wanted:
+                continue
+            self.sessions.pop(key, None)
+            try:
+                await session.close()
+            except Exception as exc:  # best-effort — disposal proceeds
+                print(f"purge: close({key[1]}) failed: {exc}", file=sys.stderr)
+
     async def purge(self, params: dict) -> dict:
         """Dispose explicitly named sessions in one database (§D).
 
@@ -233,13 +253,7 @@ class Worker:
         session_ids = [str(s) for s in (params.get("sessionIds") or [])]
         if not session_ids:
             return {"sessionsDeleted": 0, "messagesDeleted": 0}
-        for key in [k for k in list(self.sessions) if k[0] == db_path and k[1] in session_ids]:
-            session = self.sessions.pop(key, None)
-            if session is not None:
-                try:
-                    await session.close()
-                except Exception as exc:  # best-effort — disposal proceeds
-                    print(f"purge: close({key[1]}) failed: {exc}", file=sys.stderr)
+        await self._release_named_sessions(db_path, session_ids)
 
         def _purge() -> dict:
             import sqlite3

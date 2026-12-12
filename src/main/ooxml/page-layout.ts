@@ -1,5 +1,6 @@
 import { isWordPageLayout, type WordPageLayout } from '../../shared/word-formatting'
 import { attribute, children, name, namespace, WORD_NAMESPACES, escapeXml, raw, type XmlNode } from './xml'
+import { sortSectionChildren } from './section-order'
 export function importPageLayout(section: XmlNode | undefined): WordPageLayout | null {
   if (!section) return null
   const size = children(section).find(node => name(node) === 'w:pgSz')
@@ -25,10 +26,15 @@ export function renderPageLayout(layout: WordPageLayout, section: XmlNode | unde
     for (const [key, value] of Object.entries(entries)) if (value !== undefined) attrs[`w:${key}`] = String(value)
     return `<${tag}${Object.entries(attrs).map(([key, value]) => ` ${key}="${escapeXml(value)}"`).join('')}/>`
   }
-  const retained = section ? children(section).filter(node => !['w:pgSz', 'w:pgMar'].includes(name(node))).map(node => raw(xml, node)).join('') : ''
+  const retained = section ? children(section).filter(node => !['w:pgSz', 'w:pgMar'].includes(name(node)))
+    .map(node => ({ tag: name(node), xml: raw(xml, node) })) : []
   let opening = section ? raw(xml, section).match(/^<[^>]+>/)![0].replace(/\/>$/, '>') : '<w:sectPr>'
   if (!opening.includes('xmlns:w=')) opening = opening.replace(/>$/, ` xmlns:w="${uri}">`)
   const close = section && 'name' in section ? section.name : 'w:sectPr'
-  return `${opening}${retained}${property('w:pgSz', { w: layout.width, h: layout.height, orient: layout.width > layout.height ? 'landscape' : 'portrait' })}` +
-    `${property('w:pgMar', { top: layout.top, right: layout.right, bottom: layout.bottom, left: layout.left, header: layout.header, footer: layout.footer, gutter: layout.gutter })}</${close}>`
+  const properties = sortSectionChildren([
+    ...retained,
+    { tag: 'w:pgSz', xml: property('w:pgSz', { w: layout.width, h: layout.height, orient: layout.width > layout.height ? 'landscape' : 'portrait' }) },
+    { tag: 'w:pgMar', xml: property('w:pgMar', { top: layout.top, right: layout.right, bottom: layout.bottom, left: layout.left, header: layout.header, footer: layout.footer, gutter: layout.gutter }) }
+  ])
+  return `${opening}${properties.join('')}</${close}>`
 }

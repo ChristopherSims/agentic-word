@@ -6,6 +6,23 @@ import { DocumentStore } from '../../src/main/document-store'
 import { importWordFidelity } from '../../src/main/word-fidelity'
 
 describe('document save safety', () => {
+  it('writes editable plain text, escapes literal markup on reopen and refuses fake PDF bytes', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'lexicon-formats-'))
+    const store = new DocumentStore()
+    const path = join(dir, 'notes.txt')
+    await store.saveFile(path, '<p>One <strong>&amp; two</strong></p><p></p><p>&lt;tag&gt;<br>four</p>')
+    expect(await readFile(path, 'utf8')).toBe('One & two\n\n<tag>\nfour')
+    const reopened = await store.openFile(path)
+    expect(reopened.content).toBe('<p>One &amp; two<br><br>&lt;tag&gt;<br>four</p>')
+    await store.saveFile(path, reopened.content)
+    expect(await readFile(path, 'utf8')).toBe('One & two\n\n<tag>\nfour')
+    await store.saveFile(path, '<ul><li><p>First</p></li><li><p>Second</p></li></ul><table><tr><td><p>A</p></td><td><p>B</p></td></tr></table>')
+    expect(await readFile(path, 'utf8')).toBe('First\nSecond\nA\tB')
+    const pdf = join(dir, 'existing.PDF')
+    await writeFile(pdf, 'original')
+    await expect(store.saveFile(pdf, '<p>wrong format</p>')).rejects.toThrow('Print Preview')
+    expect(await readFile(pdf, 'utf8')).toBe('original')
+  })
   it('never overwrites an existing DOCX package', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'lexicon-save-'))
     const path = join(dir, 'original.docx')

@@ -232,15 +232,25 @@ describe('rich story HTML preview', () => {
       wordParagraphFormat: { version: 1, tabs: [{ position: 720, alignment: 'left' }] } },
       [{ type: 'text', text: 'A' }, { type: 'hardBreak' }, { type: 'text', text: 'B\tC' }])] }, { media })
     expect(broken.match(/data-word-tab-stops="48:left"/g)).toHaveLength(1)
-    expect(broken).toContain('<div>A</div>')
+    const rendered = new DOMParser().parseFromString(broken, 'text/html')
+    const lines = rendered.querySelector('p')!.children
+    expect(lines).toHaveLength(2)
+    expect(lines[0].textContent).toBe('A')
+    expect(lines[1].classList.contains('word-story-tab-line')).toBe(true)
     expect(broken).toContain('data-word-tab-anchor="start" data-word-tab-stop="48"')
     const hanging = renderWordStoryRichPreview({ type: 'doc', content: [paragraph({
       wordParagraphFormat: { version: 1, hanging: 360, tabs: [{ position: 720, alignment: 'left' }] } },
       [{ type: 'text', text: 'A\tB' }, { type: 'hardBreak' }, { type: 'text', text: 'C\tD' }])] }, { media })
-    // The stops are margin-relative: the hanging indent shifts the second
-    // line's origin by 24px and the consumed stop re-expresses as 48-24=24px.
+    // A hanging indent is a NEGATIVE first-line offset from the block indent:
+    // the first line's origin sits 24px before it and the following line stays
+    // at the block indent, so the first line's consumed stop re-expresses as
+    // 720-(-360)=72px while the second line keeps 48px. Both land on the same
+    // absolute stop (72px from a line shifted -24px, 48px from an unshifted
+    // one).
+    expect(hanging).toContain('margin-left:-24px')
+    expect(hanging).toContain('data-word-tab-stops="72:left"')
+    expect(hanging).toContain('data-word-tab-stops="48:left"')
     expect(hanging).toContain('margin-inline-start:24px')
-    expect(hanging).toContain('data-word-tab-stops="24:left"')
     expect(hanging.match(/word-story-tab-line/g)).toHaveLength(2)
     const cached = { type: 'doc', content: [paragraph({ wordParagraphFormat: { version: 1, tabs: [{ position: 720, alignment: 'left' }] } },
       [{ type: 'wordField', attrs: { kind: 'toc', cached: 'Entry\t7' } }])] }
@@ -286,5 +296,39 @@ describe('rich story HTML preview', () => {
     expect(wrappable).toContain('data-word-tab-wrappable="true"')
     expect(wrappable).toContain('white-space:pre-wrap;overflow-wrap:break-word')
     expect(wrappable).toContain('max-width:100%')
+  })
+
+  it('places hanging-indented tab origins at the outdented first line (LTR and RTL)', () => {
+    const model = (format: Record<string, unknown>) => ({ type: 'doc', content: [paragraph({
+      wordParagraphFormat: { version: 1, tabs: [{ position: 1080, alignment: 'left' }], ...format } },
+      [{ type: 'text', text: 'A\tB' }, { type: 'hardBreak' }, { type: 'text', text: 'C\tD' }])] })
+    // Word: left 720 with hanging 360 puts the first line at 360 twips and the
+    // second at 720 - never the other way round (720 then 1080).
+    const ltr = renderWordStoryRichPreview(model({ left: 720, hanging: 360 }), { media })
+    // The paragraph box starts at the outdented first line (24px), so the fit
+    // gate measures every line inside the box the page actually prints.
+    expect(ltr).toContain('margin-left:24px')
+    // First line origin 360: stop 1080 re-expresses as 720tw = 48px.
+    expect(ltr).toContain('data-word-tab-stops="48:left"')
+    // Second line origin 720: stop 1080 re-expresses as 360tw = 24px and the
+    // line starts 24px into the paragraph box.
+    expect(ltr).toContain('data-word-tab-stops="24:left"')
+    expect(ltr).toContain('margin-inline-start:24px')
+    expect(ltr.match(/word-story-tab-line/g)).toHaveLength(2)
+    // Right-to-left stories mirror the block indent: `right` is the start-side
+    // indent and the same signed first-line offset applies.
+    const rtl = renderWordStoryRichPreview(model({ right: 720, hanging: 360, bidi: true }), { media })
+    expect(rtl).toContain('data-word-tab-rtl="true"')
+    expect(rtl).toContain('margin-right:24px')
+    expect(rtl).not.toContain('margin-left:24px')
+    expect(rtl).toContain('data-word-tab-stops="48:left"')
+    expect(rtl).toContain('data-word-tab-stops="24:left"')
+    expect(rtl.match(/margin-inline-start:24px/g)).toHaveLength(1)
+    // A positive first-line offset is unchanged and needs no outdent.
+    const first = renderWordStoryRichPreview(model({ left: 720, firstLine: 360 }), { media })
+    expect(first).not.toContain('margin-left:24px')
+    expect(first).toContain('margin-left:48px')
+    expect(first).toContain('margin-inline-start:24px')
+    expect(first).not.toContain('margin-inline-start:-')
   })
 })

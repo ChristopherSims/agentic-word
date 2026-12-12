@@ -288,8 +288,10 @@ export function wordOffsetOfElement(root: ParentNode, marker: Element): number {
  * Split a `<table>` fragment at a row boundary. `rowIndex` counts ALL rows in
  * document order (including a header row). The first fragment keeps the table
  * wrapper, any `colgroup`/`thead` and rows before `rowIndex`; the second keeps
- * the wrapper and `colgroup` with the remaining body rows (the header is NOT
- * repeated — packed flows keep token coverage exact by construction).
+ * the wrapper and `colgroup` with the remaining body rows. With
+ * `repeatHeader` the tail also repeats a marked copy of the source `thead`
+ * (the same continuation behavior the column packer uses) so a table that
+ * spans pages keeps its headings; note-bearing headers refuse instead.
  */
 /** Physical rows only: a nested table must remain inside its owning cell. */
 export function directTableRows(table: Element): HTMLElement[] {
@@ -340,6 +342,76 @@ export function splitTableAtRow(html: string, rowIndex: number, options?: { repe
     }
   }
   return [head, tail]
+}
+
+/**
+ * How many rows fit in `available` px, measured in row order from `startRow`.
+ * `reservePx` is space the fragment must give up before its first row (the
+ * header copy a continuation page repeats). The 0.5px slack matches the
+ * packers' sub-pixel fit tolerance so a fragment is never split for rounding.
+ */
+export function fitTableRows(available: number, rowHeights: readonly number[], options?: {
+  startRow?: number
+  reservePx?: number
+}): number {
+  const start = options?.startRow ?? 0
+  if (!Number.isInteger(start) || start < 0 || start > rowHeights.length) throw new Error('Invalid table row offset')
+  if (!Number.isFinite(available)) throw new Error('Invalid table row space')
+  let accumulated = options?.reservePx ?? 0
+  if (!Number.isFinite(accumulated) || accumulated < 0) throw new Error('Invalid table row reservation')
+  let fit = 0
+  for (let index = start; index < rowHeights.length; index++) {
+    const height = rowHeights[index]
+    if (!Number.isFinite(height) || height < 0) throw new Error('Invalid table row height')
+    if (accumulated + height > available + 0.5) break
+    accumulated += height
+    fit++
+  }
+  return fit
+}
+
+/**
+ * Plan one page-sized fragment of a table that has to break.
+ *
+ * `rowHeights` are the ORIGINAL table's measured rows (header rows first) and
+ * `rowOffset` is the original index of the first row the fragment still
+ * carries, so a continuation fragment spends the height of the header copy its
+ * page repeats BEFORE admitting any body row — otherwise a page would be
+ * planned for rows that the repeated heading already pushed off it. The
+ * returned pair is produced by {@link splitTableAtRow} with the requested
+ * continuation behavior; note-bearing headers still refuse there, and a
+ * repeated heading that fills a whole page refuses instead of overflowing.
+ */
+export function planTableFragment(input: {
+  html: string
+  rowHeights: readonly number[]
+  rowOffset: number
+  headerRows: number
+  available: number
+  repeatHeader: boolean
+}): { fitRows: number; headHtml: string; tailHtml: string } {
+  const { html, rowHeights, rowOffset, headerRows, available, repeatHeader } = input
+  if (!Number.isInteger(rowOffset) || rowOffset < 0 || rowOffset > rowHeights.length) throw new Error('Invalid table row offset')
+  if (!Number.isInteger(headerRows) || headerRows < 0 || headerRows > rowHeights.length) throw new Error('Invalid table header rows')
+  const continuation = rowOffset > 0
+  const headerHeightPx = rowHeights.slice(0, headerRows).reduce((sum, height) => sum + height, 0)
+  // The split index is fragment-local: a continuation fragment already carries
+  // the repeated header copy as its leading rows, while the first fragment's
+  // header rows are still counted inside `fitRows`.
+  const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
+  const fragmentHeaderRows = doc.querySelector('table')?.querySelector(':scope > thead')?.children.length ?? 0
+  const fitRows = fitTableRows(available, rowHeights, {
+    startRow: rowOffset,
+    reservePx: continuation && repeatHeader ? headerHeightPx : 0
+  })
+  // A repeated heading that fills the page leaves no printable continuation:
+  // refusing matches the column packer instead of overflowing the page.
+  if (continuation && fragmentHeaderRows > 0 && fitRows === 0) {
+    throw new Error('Repeated table header leaves no room for a body row on this page')
+  }
+  const splitRow = (continuation ? fragmentHeaderRows : 0) + fitRows
+  const [headHtml, tailHtml] = splitTableAtRow(html, splitRow, { repeatHeader })
+  return { fitRows, headHtml, tailHtml }
 }
 
 /** Whitespace-separated word count of an HTML fragment's text content. */

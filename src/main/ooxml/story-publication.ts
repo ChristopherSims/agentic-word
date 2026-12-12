@@ -20,7 +20,13 @@ export function appendXmlChildren(xml: string, added: string): string {
     : original.slice(0, original.lastIndexOf('</')) + added + original.slice(original.lastIndexOf('</'))
   return xml.slice(0, root.startIndex!) + replacement + xml.slice(root.endIndex! + 1)
 }
-export function enableWordFlag(xml: string, tag: string): string {
+/**
+ * Enable one schema scalar flag on a Word root (`w:settings`, `w:sectPr`).
+ * `insert` places a newly generated flag element; section publication passes
+ * its ranked inserter so the flag lands at its schema position.
+ */
+export function enableWordFlag(xml: string, tag: string,
+  insert: (xml: string, added: string, tag: string) => string = appendXmlChildren): string {
   const root = parseXml(xml).children.find(node => node.type === 'tag')
   if (!root) throw new Error('Missing Word flag root')
   const originals = children(root).filter(node => name(node) === tag)
@@ -33,7 +39,7 @@ export function enableWordFlag(xml: string, tag: string): string {
   // Bind the generated alias locally without changing any captured attribute's meaning.
   if (original && namespace(original, 'w') && namespace(original, 'w') !== uri) throw new Error('Conflicting Word flag namespace alias')
   if (!value.includes('xmlns:w=')) value = value.replace(/\/>$/, ` xmlns:w="${escapeXml(uri)}"/>`)
-  return original ? xml.slice(0, original.startIndex!) + value + xml.slice(original.endIndex! + 1) : appendXmlChildren(xml, value)
+  return original ? xml.slice(0, original.startIndex!) + value + xml.slice(original.endIndex! + 1) : insert(xml, value, tag)
 }
 function packageRoot(xml: string, localName: string, uri: string) {
   const roots = parseXml(xml).children.filter(node => node.type === 'tag')

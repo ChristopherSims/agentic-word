@@ -2,6 +2,7 @@ import { posix } from 'path'
 import type { OoxmlZipPart } from '../ooxml-zip'
 import { attribute, children, escapeXml, name, namespace, parseXml, raw, WORD_NAMESPACES, type XmlNode } from './xml'
 import { importPageLayout } from './page-layout'
+import { SECTION_ORDER } from './section-order'
 import {
   isWordChapterSeparator, isWordColumns, isWordPageNumberFormat, isWordSection, isWordSectionPageNumbering,
   isWordSections, WORD_SECTION_PAGE_START_MAX,
@@ -304,13 +305,6 @@ export function sectionContentRanges(sections: WordSections, blockCount: number)
   return ranges
 }
 
-/** Schema order of `w:sectPr` children (ECMA-376 CT_SectPr sequence). */
-const SECTION_ORDER: Record<string, number> = {
-  'w:headerReference': 0, 'w:footerReference': 1, 'w:footnotePr': 2, 'w:endnotePr': 3, 'w:type': 4,
-  'w:pgSz': 5, 'w:pgMar': 6, 'w:paperSrc': 7, 'w:pgBorders': 8, 'w:lnNumType': 9, 'w:pgNumType': 10,
-  'w:cols': 11, 'w:formProt': 12, 'w:vAlign': 13, 'w:noEndnote': 14, 'w:titlePg': 15, 'w:textDirection': 16,
-  'w:bidi': 17, 'w:rtlGutter': 18, 'w:docGrid': 19, 'w:printerSettings': 20
-}
 const OFF_VALUES = ['0', 'false', 'off']
 
 /** Scalar flag rebuild (`w:titlePg`); `undefined` keeps the original raw element. */

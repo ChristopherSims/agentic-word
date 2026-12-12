@@ -2,8 +2,8 @@ import React, { useState, useEffect, useRef } from 'react'
 import { Box, Stack, Menu, MenuItem, IconButton, LinearProgress } from '@mui/material'
 import { Minimize as MinimizeIcon, CropSquare as MaximizeIcon, Close as CloseIcon } from '@mui/icons-material'
 import { useAppStore } from '../store/app-store'
-import { throwIfIpcError } from '../utils'
-import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
+import { newDocument, openDocument, saveActiveDocument } from '../utils/document-persistence'
+import { runUpdateCheck } from '../utils/update-check'
 
 // Menu timing configuration
 const MENU_MIN_OPEN_MS = 300  // Minimum time menu stays open (debounce for immediate close)
@@ -25,6 +25,7 @@ export const MenuBar: React.FC = () => {
   const updateCanInstall = useAppStore((s) => s.updateCanInstall)
   const updatePhase = useAppStore((s) => s.updatePhase)
   const updateProgress = useAppStore((s) => s.updateProgress)
+  const updateError = useAppStore((s) => s.updateError)
   // Timeout refs for menu auto-close
   const fileMenuTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const editMenuTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -73,52 +74,18 @@ export const MenuBar: React.FC = () => {
 
   // File menu handlers
   const handleFileNew = () => {
-    const state = useAppStore.getState()
-    state.addDocTab({ title: 'Untitled', filePath: null, content: '', isDirty: false })
+    newDocument()
     setFileMenuAnchor(null)
   }
 
-  const handleFileOpen = async () => {
-    const filePath = await window.wordapp?.file.openDialog()
-    if (filePath) {
-      const result = await openDocumentFile(filePath)
-      if (result) {
-        const name = result.filePath.split(/[\\/]/).pop() || 'Untitled'
-        useAppStore.getState().addDocTab({ 
-          title: name, 
-          filePath: result.filePath, 
-          documentId: result.documentId,
-          content: result.content,
-          model: result.model,
-          isDirty: false 
-        })
-      }
-    }
+  const handleFileOpen = () => {
     setFileMenuAnchor(null)
+    void openDocument()
   }
 
-  const handleFileSaveAs = async () => {
-    const state = useAppStore.getState()
-    const snapshot = captureDocumentSnapshot(state.documentContent)
-    const filePath = await window.wordapp?.file.saveDialog()
-    if (filePath) {
-      state.markSaving()
-      try {
-        const result = await saveDocumentFile(filePath, state.documentContent, snapshot)
-        throwIfIpcError(result)
-        if (!result) throw new Error('File was not written')
-        // Keep the tab and the documentId registry in sync with the new path so
-        // stable document identity (memory/sessions) survives Save As
-        const fileName = filePath.split(/[\\/]/).pop() || state.documentTitle
-        useAppStore.getState().updateDocTab(state.activeTabId, { title: fileName, filePath })
-        useAppStore.getState().markSaved(state.activeTabId, state.documentContent, filePath)
-      } catch (err) {
-        const message = (err as Error).message || 'Unknown error'
-        useAppStore.getState().markSaveFailed(message, state.activeTabId)
-        useAppStore.getState().addToast('error', `Save failed: ${message}`)
-      }
-    }
+  const handleFileSaveAs = () => {
     setFileMenuAnchor(null)
+    void saveActiveDocument('save-as')
   }
 
   const handleFilePrint = () => {
@@ -140,19 +107,8 @@ export const MenuBar: React.FC = () => {
     setFileMenuAnchor(null)
   }
 
-  const handleRecentFileClick = async (filePath: string) => {
-    const result = await openDocumentFile(filePath)
-    if (result) {
-      const name = result.filePath.split(/[\\/]/).pop() || 'Untitled'
-      useAppStore.getState().addDocTab({ 
-        title: name, 
-        filePath: result.filePath, 
-        documentId: result.documentId,
-        content: result.content,
-        model: result.model,
-        isDirty: false 
-      })
-    }
+  const handleRecentFileClick = (filePath: string) => {
+    void openDocument(filePath)
     setRecentFilesMenuAnchor(null)
     setFileMenuAnchor(null)
   }
@@ -328,22 +284,7 @@ export const MenuBar: React.FC = () => {
 
   const handleCheckForUpdates = async () => {
     setSettingsMenuAnchor(null)
-    const store = useAppStore.getState()
-    store.setUpdatePhase('checking')
-    try {
-      const result = await window.wordapp?.update.check()
-      if (result?.available) {
-        store.setUpdateAvailable(true, result.latestVersion, result.downloadUrl, result.canInstall)
-        store.setUpdatePhase(result.canInstall ? 'downloading' : 'available')
-        store.addToast('info', `Update available: v${result.latestVersion}`)
-      } else {
-        store.setUpdatePhase('not-available')
-        store.addToast('success', `You're running the latest version (v${result?.currentVersion})`)
-      }
-    } catch {
-      store.setUpdatePhase('idle')
-      store.addToast('error', 'Failed to check for updates')
-    }
+    await runUpdateCheck()
   }
 
   const handleDownloadUpdate = async () => {
@@ -547,6 +488,10 @@ export const MenuBar: React.FC = () => {
           )}
         </Menu>
         <MenuItem divider />
+        <MenuItem onClick={() => {
+          setFileMenuAnchor(null)
+          useAppStore.getState().setBackupManagementPanelOpen(true)
+        }}>Manage Backups</MenuItem>
         <MenuItem onClick={handleFileSaveAs}>Save As <span style={{ marginLeft: 'auto', paddingLeft: '20px', color: 'var(--ui-text-muted)', fontSize: '0.85em' }}>Ctrl+Shift+S</span></MenuItem>
         <MenuItem onClick={() => { window.dispatchEvent(new Event('lexicon:export-bundle')); setFileMenuAnchor(null) }}>Export <span style={{ marginLeft: 'auto', paddingLeft: '20px', color: 'var(--ui-text-muted)', fontSize: '0.85em' }}>Ctrl+Shift+B</span></MenuItem>
         <MenuItem onClick={handleFilePrint}>Print <span style={{ marginLeft: 'auto', paddingLeft: '20px', color: 'var(--ui-text-muted)', fontSize: '0.85em' }}>Ctrl+P</span></MenuItem>
@@ -735,6 +680,9 @@ export const MenuBar: React.FC = () => {
         <MenuItem onClick={handleOpenFontManager}>Font Manager</MenuItem>
         <MenuItem onClick={handleOpenAccessibility}>Accessibility</MenuItem>
         <MenuItem onClick={handleCheckForUpdates}>Check for Updates</MenuItem>
+        {!updateAvailable && updatePhase === 'error' && (
+          <MenuItem onClick={handleCheckForUpdates} title={updateError || undefined}>Retry update check</MenuItem>
+        )}
         {updateAvailable && updatePhase === 'downloaded' && (
           <MenuItem onClick={handleInstallUpdate}>
             <span

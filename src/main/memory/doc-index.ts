@@ -222,6 +222,7 @@ const DEFAULT_CHUNK: Required<ChunkOptions> = {
  */
 export function chunkBlocks(blocks: DocBlock[], opts: ChunkOptions = {}): DocChunk[] {
   const { targetChars, maxChars, overlapChars } = { ...DEFAULT_CHUNK, ...opts }
+  if (!Number.isSafeInteger(maxChars) || maxChars < 1) throw new RangeError('maxChars must be a positive integer')
   const chunks: DocChunk[] = []
   let current: DocBlock[] = []
   let currentPath: string[] = []
@@ -255,13 +256,17 @@ export function chunkBlocks(blocks: DocBlock[], opts: ChunkOptions = {}): DocChu
   }
   flush()
 
-  // Enforce the hard maximum on oversized single blocks (a single block
-  // larger than maxChars is split at the character level as a last resort).
-  return chunks.map((c) =>
-    c.text.length > maxChars
-      ? { ...c, text: c.text.slice(0, maxChars), hash: contentHash(c.text.slice(0, maxChars)) }
-      : c
-  )
+  // Enforce the hard maximum without dropping the remainder of oversized
+  // blocks. Split chunks retain the original block range and section context.
+  return chunks.flatMap((chunk) => {
+    if (chunk.text.length <= maxChars) return [chunk]
+    const parts: DocChunk[] = []
+    for (let start = 0; start < chunk.text.length; start += maxChars) {
+      const text = chunk.text.slice(start, start + maxChars)
+      parts.push({ ...chunk, text, hash: contentHash(text) })
+    }
+    return parts
+  })
 }
 
 function renderChunk(blocks: DocBlock[], overlapChars: number, previous?: DocChunk): string {

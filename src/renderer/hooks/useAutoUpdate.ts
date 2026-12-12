@@ -8,6 +8,7 @@
 
 import { useEffect } from 'react'
 import { useAppStore } from '../store/app-store'
+import { runUpdateCheck } from '../utils/update-check'
 
 export const useAutoUpdate = () => {
   const updateAvailable = useAppStore((s) => s.updateAvailable)
@@ -25,24 +26,7 @@ export const useAutoUpdate = () => {
     }).catch(() => {})
   }, [])
 
-  const checkForUpdates = async () => {
-    const store = useAppStore.getState()
-    store.setUpdatePhase('checking')
-    try {
-      const result = await window.wordapp?.update.check()
-      if (result?.available) {
-        store.setUpdateAvailable(true, result.latestVersion, result.downloadUrl, result.canInstall)
-        store.setUpdatePhase(result.canInstall ? 'downloading' : 'available')
-        store.addToast('info', `Update available: v${result.latestVersion}`)
-      } else {
-        store.setUpdatePhase('not-available')
-        store.addToast('success', `You're running the latest version (v${result?.currentVersion})`)
-      }
-    } catch {
-      store.setUpdatePhase('idle')
-      store.addToast('error', 'Failed to check for updates')
-    }
-  }
+  const checkForUpdates = async () => runUpdateCheck()
 
   const downloadAndInstall = async () => {
     const store = useAppStore.getState()

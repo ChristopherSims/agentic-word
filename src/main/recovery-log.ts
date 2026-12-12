@@ -1,6 +1,6 @@
 import { createHash } from 'crypto'
 import { existsSync, lstatSync, readFileSync } from 'fs'
-import { open, unlink } from 'fs/promises'
+import { lstat, open, readFile, unlink } from 'fs/promises'
 import { atomicWriteFile } from './atomic-file'
 import type { RecoveryDocument, RecoveryEditIdentity, RecoveryFileIdentity } from '../shared/document-recovery'
 
@@ -64,7 +64,8 @@ export class RecoveryLog {
     return { path: this.path, size: this.bytes, sha256: this.diskDigest }
   }
 
-  async commit(sequence: number, documents: RecoveryDocument[], compact = false, edit?: RecoveryEditIdentity): Promise<void> {
+  async commit(sequence: number, documents: RecoveryDocument[], compact = false, edit?: RecoveryEditIdentity,
+    serializedDocuments = JSON.stringify(documents)): Promise<void> {
     if (this.blocked) throw new Error(this.warning || 'Recovery transaction publication is disabled')
     if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error('Invalid recovery transaction sequence')
     const prior = this.records[this.records.length - 1]
@@ -74,29 +75,38 @@ export class RecoveryLog {
     try {
       await lock.writeFile(JSON.stringify({ pid: process.pid, startedAt: Date.now() }))
       await lock.sync()
-      // A second application may have published since this instance loaded.
-      if (existsSync(this.path)) {
-        const stat = lstatSync(this.path)
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > LIMIT ||
-            createHash('sha256').update(readFileSync(this.path)).digest('hex') !== this.diskDigest) {
-          throw new Error('Recovery transaction log changed in another process')
-        }
+      // Retain the verified hash state so a successful append needs no second full-file read or hash.
+      let diskHash = createHash('sha256')
+      let current: Buffer | undefined
+      try {
+        const stat = await lstat(this.path)
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > LIMIT) throw new Error('Unsafe recovery log')
+        current = await readFile(this.path)
+        if (current.byteLength > LIMIT) throw new Error('Recovery transaction log exceeds limits')
+        diskHash.update(current)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      if (current) {
+        if (diskHash.copy().digest('hex') !== this.diskDigest) throw new Error('Recovery transaction log changed in another process')
       } else if (this.diskDigest !== null) throw new Error('Recovery transaction log disappeared')
       const previous = compact ? null : this.records[this.records.length - 1]?.checksum ?? null
       const body = { version: edit ? 2 as const : 1 as const, sequence, previous, documents, ...(edit ? { edit } : {}) }
-      const record = { ...body, checksum: digest(body) }
-      const frame = JSON.stringify(record) + '\n'
+      const serializedBody = `{"version":${body.version},"sequence":${sequence},"previous":${JSON.stringify(previous)},"documents":${serializedDocuments}${edit ? `,"edit":${JSON.stringify(edit)}` : ''}}`
+      const record = { ...body, checksum: createHash('sha256').update(serializedBody).digest('hex') }
+      const frame = `${serializedBody.slice(0, -1)},"checksum":"${record.checksum}"}\n`
       const size = Buffer.byteLength(frame)
       if (size > LIMIT || (!compact && this.bytes + size > LIMIT)) throw new Error('Recovery transaction log exceeds limits')
       if (compact) {
         await atomicWriteFile(this.path, frame)
+        diskHash = createHash('sha256').update(frame)
       } else {
         const file = await open(this.path, 'a', 0o600)
         try { await file.writeFile(frame); await file.sync() } finally { await file.close() }
+        diskHash.update(frame)
       }
-      const raw = readFileSync(this.path)
-      this.diskDigest = createHash('sha256').update(raw).digest('hex')
-      this.bytes = raw.byteLength
+      this.diskDigest = diskHash.digest('hex')
+      this.bytes = compact ? size : this.bytes + size
       if (compact) this.records.length = 0
       this.records.push(record)
     } catch (error) {

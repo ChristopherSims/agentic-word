@@ -97,7 +97,19 @@ interface FragmentAnchor {
   textPreview: string
 }
 
-function parseFragmentAnchors(html: string): FragmentAnchor[] {
+/**
+ * Unnamed heading identities continue across fragments: a heading fragment is
+ * a page slice of the authored flow, so a per-fragment counter would mint the
+ * same `heading:<n>` id twice and turn a genuine second heading into a
+ * duplicate. The counter therefore lives in the scan state, not in the
+ * fragment, and only headings WITHOUT an authored identity consume ordinals
+ * so named headings never shift the unnamed sequence.
+ */
+interface FragmentScanState {
+  headingOrdinal: number
+}
+
+function parseFragmentAnchors(html: string, state: FragmentScanState): FragmentAnchor[] {
   const doc = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
   for (const stripped of Array.from(doc.querySelectorAll(STRIP_BEFORE_SCAN))) stripped.remove()
   const anchors: FragmentAnchor[] = []
@@ -106,16 +118,15 @@ function parseFragmentAnchors(html: string): FragmentAnchor[] {
     for (const br of Array.from(copy.querySelectorAll('br'))) br.replaceWith(doc.createTextNode(' '))
     return (copy.textContent || '').split(/\s+/).filter(Boolean).slice(0, PREVIEW_WORDS).join(' ')
   }
-  let headingOrdinal = 0
   for (const element of Array.from(doc.body.querySelectorAll('h1,h2,h3,h4,h5,h6,[data-word-measured-heading],[data-bookmark],a[name],[id]'))) {
     const tag = element.tagName.toLowerCase()
     const projectedLevel = element.getAttribute('data-word-measured-heading')
     const nativeLevel = projectedLevel !== null && /^[1-9]$/.test(projectedLevel) ? Number(projectedLevel) : null
     if (/^h[1-6]$/.test(tag) || nativeLevel !== null) {
-      headingOrdinal += 1
       const named = element.getAttribute('data-word-measured-id') || element.getAttribute('data-bookmark') || element.getAttribute('id')
+      if (!named) state.headingOrdinal += 1
       anchors.push({
-        anchorId: named || `heading:${headingOrdinal}`,
+        anchorId: named || `heading:${state.headingOrdinal}`,
         kind: 'heading', level: nativeLevel ?? Number(tag[1]), textPreview: preview(element)
       })
       continue
@@ -198,6 +209,7 @@ export function buildMeasuredAnchorIndex(
   const seen = new Set<string>()
   const duplicateAnchors: string[] = []
   let unmeasuredAnchors = 0
+  const scanState: FragmentScanState = { headingOrdinal: 0 }
   for (const page of result.pages) {
     if (page.blank) continue
     const flow = result.flows[page.flowIndex]
@@ -209,7 +221,7 @@ export function buildMeasuredAnchorIndex(
       if (firstPage && firstPage.index !== page.index) continue
     }
     for (const fragment of pageFragments(result, page.index)) {
-      for (const anchor of parseFragmentAnchors(fragment)) {
+      for (const anchor of parseFragmentAnchors(fragment, scanState)) {
         if (seen.has(anchor.anchorId)) {
           if (!duplicateAnchors.includes(anchor.anchorId)) duplicateAnchors.push(anchor.anchorId)
           continue
@@ -260,8 +272,12 @@ export function findUnplacedAnchors(
   options: { sections: readonly OoxmlLayoutSection[] }
 ): string[] {
   const declared = new Set<string>()
+  // The authored sections are scanned in document order with the same
+  // fragment state the measured index uses, so an unnamed heading keeps the
+  // ordinal it was placed under across a page or section boundary.
+  const scanState: FragmentScanState = { headingOrdinal: 0 }
   for (const section of options.sections) {
-    for (const anchor of parseFragmentAnchors(section.contentHtml)) declared.add(anchor.anchorId)
+    for (const anchor of parseFragmentAnchors(section.contentHtml, scanState)) declared.add(anchor.anchorId)
   }
   const placed = new Set(index.anchors.map(anchor => anchor.anchorId))
   return [...declared].filter(anchorId => !placed.has(anchorId))

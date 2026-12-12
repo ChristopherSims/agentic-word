@@ -33,8 +33,8 @@ import {
   type OoxmlStoryKind, type OoxmlStoryVariant
 } from './ooxml-layout'
 import {
-  directTableRows, extractNotes, promoteTableHeaderRows, splitHtmlAtWord, splitTableAtRow,
-  stripRemoteLayoutContent, wordOffsetOfElement
+  directTableRows, extractNotes, fitTableRows, planTableFragment, promoteTableHeaderRows, splitHtmlAtWord,
+  splitTableAtRow, stripRemoteLayoutContent, wordOffsetOfElement
 } from './ooxml-layout-dom'
 import { assertPrintDocumentBudget } from './ooxml-print-validation'
 import type { WordNumberingLayoutProjection } from '../../shared/word-numbering-layout'
@@ -150,7 +150,7 @@ interface PackPiece {
   wordCount: number
   breakBefore: boolean
   keepWithNext: boolean
-  table?: { rowHeights: number[]; rowOffset: number }
+  table?: { rowHeights: number[]; rowOffset: number; headerRows: number }
   refs: Array<{ id: string; wordOffset: number; rowIndex?: number }>
   markerSection: number | null
 }
@@ -278,6 +278,9 @@ async function paginateOoxmlSectionsOnce(options: OoxmlPaginateOptions): Promise
   //    uniform maximum, and no reservation on noteless pages).
   // Equal-width multi-column flows WITHOUT footnotes keep native CSS
   // column fragmentation (no reservation is ever needed there).
+  // Every packed path splits oversized tables at row boundaries and repeats
+  // the table header on each continuation page, reserving the height that copy
+  // spends on the page before fitting body rows.
   const flowIsPacked = flows.map((flow, flowIndex) => {
     if (flow.synthetic) return false
     const hasRefs = flow.sectionIndexes.some(sectionIndex => footnoteRefSections.has(sectionIndex))
@@ -615,7 +618,7 @@ async function paginateOoxmlSectionsOnce(options: OoxmlPaginateOptions): Promise
           const after = rows[rowIndex + 1]
           return Math.max(1, after ? after.offsetTop - row.offsetTop : row.offsetHeight)
         })
-        table = { rowHeights, rowOffset: 0 }
+        table = { rowHeights, rowOffset: 0, headerRows: child.querySelector(':scope > thead')?.children.length ?? 0 }
       }
       blocks.push({
         html: child.outerHTML,
@@ -671,14 +674,15 @@ async function paginateOoxmlSectionsOnce(options: OoxmlPaginateOptions): Promise
       if (piece.heightPx <= full + 0.5 && pageHasContent) { newPage(); queue.unshift(piece); continue }
       // The piece is taller than the space left on this page: split it.
       if (piece.table && piece.table.rowHeights.length - piece.table.rowOffset > 1) {
-        const { rowHeights, rowOffset } = piece.table
-        let fitRows = 0
-        let accumulated = 0
-        for (let local = 0; local < rowHeights.length - rowOffset; local++) {
-          if (accumulated + rowHeights[rowOffset + local] > remaining + 0.5) break
-          accumulated += rowHeights[rowOffset + local]
-          fitRows++
-        }
+        const { rowHeights, rowOffset, headerRows } = piece.table
+        // Same continuation behavior as the column packer: every fragment after
+        // the first repeats the table header, and the space that copy spends on
+        // the page is reserved before body rows are fitted.
+        const plan = planTableFragment({
+          html: piece.html, rowHeights, rowOffset, headerRows,
+          available: remaining, repeatHeader: true
+        })
+        const fitRows = plan.fitRows
         if (fitRows === 0) {
           if (pageHasContent) { newPage(); queue.unshift(piece); continue }
           if (overflowWarnings++ < MAX_WARNABLE_ROWS) {
@@ -690,16 +694,15 @@ async function paginateOoxmlSectionsOnce(options: OoxmlPaginateOptions): Promise
           place(piece)
           continue
         }
-        const [headHtml, tailHtml] = splitTableAtRow(piece.html, fitRows)
         const head: PackPiece = {
-          ...piece, html: headHtml, heightPx: measureHtml(headHtml),
-          table: { rowHeights, rowOffset },
+          ...piece, html: plan.headHtml, heightPx: measureHtml(plan.headHtml),
+          table: { rowHeights, rowOffset, headerRows },
           refs: piece.refs.filter(ref => ref.rowIndex === undefined || ref.rowIndex < rowOffset + fitRows)
         }
         const tail: PackPiece = {
-          ...piece, html: tailHtml, heightPx: measureHtml(tailHtml),
+          ...piece, html: plan.tailHtml, heightPx: measureHtml(plan.tailHtml),
           breakBefore: false, keepWithNext: false,
-          table: { rowHeights, rowOffset: rowOffset + fitRows },
+          table: { rowHeights, rowOffset: rowOffset + fitRows, headerRows },
           refs: piece.refs.filter(ref => ref.rowIndex !== undefined && ref.rowIndex >= rowOffset + fitRows)
         }
         place(head)
@@ -941,13 +944,7 @@ async function paginateOoxmlSectionsOnce(options: OoxmlPaginateOptions): Promise
         if (piece.isTable) {
           const rowHeights = measureTableRows(piece.html, slotWidth())
           if (rowHeights.length > 1) {
-            let fitRows = 0
-            let accumulated = measured.marginTop
-            for (let local = 0; local < rowHeights.length; local++) {
-              if (accumulated + rowHeights[local] > remaining + 0.5) break
-              accumulated += rowHeights[local]
-              fitRows++
-            }
+            const fitRows = fitTableRows(remaining - measured.marginTop, rowHeights)
             if (fitRows === 0) {
               if (overflowWarnings++ < MAX_WARNABLE_ROWS) {
                 warnings.push({

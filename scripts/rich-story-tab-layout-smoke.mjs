@@ -253,6 +253,37 @@ try {
       }, sheet(expandedHtml))
       pass('bar rules, default-interval and cleared-stop geometry pass the real print gate')
 
+      for (const rtl of [false, true]) {
+        const source = parts()
+        const side = rtl ? 'right' : 'left'
+        source.find(part => part.name === 'word/header1.xml').data = Buffer.from(
+          `<w:hdr xmlns:w="${W}"><w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="1080"/></w:tabs>` +
+          `${rtl ? '<w:bidi/>' : ''}<w:ind w:${side}="720" w:hanging="360"/></w:pPr>` +
+          '<w:r><w:t>A</w:t><w:tab/><w:t>B</w:t><w:br/><w:t>C</w:t><w:tab/><w:t>D</w:t></w:r></w:p></w:hdr>')
+        const heading = story()
+        heading.stories[0].model.content = [{
+          type: 'paragraph',
+          attrs: { wordParagraphFormat: { version: 1, [side]: 720, hanging: 360, ...(rtl ? { bidi: true } : {}),
+            tabs: [{ position: 1080, alignment: 'left' }] } },
+          content: [{ type: 'text', text: 'A\tB' }, { type: 'hardBreak' }, { type: 'text', text: 'C\tD' }]
+        }]
+        const rendered = renderSourceOwnedStoryPreview(source, heading, 'a'.repeat(64)).html[0]
+        const starts = await page.evaluate(async ({ markup, side }) => {
+          await window.LexiconStoryTab.verifyWordStoryPreviewFit(markup, new AbortController().signal)
+          const frame = document.createElement('iframe')
+          frame.width = '1000'
+          await new Promise(resolve => { frame.onload = resolve; frame.srcdoc = markup; document.body.appendChild(frame) })
+          const content = frame.contentDocument.querySelector('.lexicon-page-content')
+          const edge = content.getBoundingClientRect()[side]
+          const offsets = Array.from(content.querySelectorAll('.word-story-tab-line'), line =>
+            Math.round(Math.abs(line.getBoundingClientRect()[side] - edge)))
+          frame.remove()
+          return offsets
+        }, { markup: sheet(rendered), side })
+        assert.deepEqual(starts, [24, 48])
+        pass(`${rtl ? 'RTL' : 'LTR'} hanging lines begin 360 and 720 twips from the ${side} edge`)
+      }
+
       // A drifted bar rule is refused just like a drifted stop.
       const driftedBar = expandedHtml.replace('data-word-tab-bar="48" style="position:absolute;left:48px',
         'data-word-tab-bar="48" style="position:absolute;left:64px')

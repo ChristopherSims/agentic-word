@@ -113,7 +113,8 @@ const api = {
     closeMergeRequest: (mrId: string) => ipcRenderer.invoke('vcs-close-merge-request', mrId),
     mergeWithStrategy: (sourceBranch: string, content: string, options?: Record<string, unknown>) => ipcRenderer.invoke('vcs-merge-with-strategy', sourceBranch, content, options),
     getThreeWayMergeDiff: (sourceBranch: string) => ipcRenderer.invoke('vcs-get-three-way-merge-diff', sourceBranch),
-    mergeMergeRequest: (mrId: string) => ipcRenderer.invoke('vcs-merge-with-strategy', mrId)
+    mergeMergeRequest: (mrId: string, content: string) => ipcRenderer.invoke('vcs-merge-request', mrId, content),
+    completeMergeRequest: (mrId: string, mergeCommitId?: string) => ipcRenderer.invoke('vcs-complete-merge-request', mrId, mergeCommitId)
     }
   })(),
 
@@ -420,18 +421,17 @@ const api = {
   // Menu event listeners
   on: (channel: string, callback: (...args: unknown[]) => void) => {
     const validChannels = [
-      'file-new', 'file-save', 'file-save-as', 'file-export-pdf',
+      'file-new', 'file-open', 'file-save', 'file-save-as', 'file-export-pdf',
       'app-save-before-close',
       'recovery-error',
       'file-opened', 'vcs-commit', 'vcs-log', 'vcs-branch',
       'vcs-switch', 'vcs-diff', 'vcs-revert',
-      'find-open', 'find-replace-open', 'auto-save-trigger',
+      'find-open', 'find-replace-open',
       'agent-stream-token', 'agent-stream-done', 'agent-stream-error',
       'agent-tool-results', 'agent-chain-complete', 'agent-chain-turn',
       'agent:tool-approval-request', 'agent:tool-approval-closed', 'agent-task-graph-created', 'agent-task-updated',
       'storyboard-updated',
       'memory-updated',
-      'collab-cursor-update', 'collab-presence', 'collab-remote-cursor',
       'file-new-template', 'export-markdown', 'command-palette',
       'tab-new', 'toggle-split-view', 'save-as-template', 'export-epub',
       'update-available', 'update-progress', 'update-downloaded', 'update-error',

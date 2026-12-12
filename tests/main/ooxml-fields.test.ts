@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  authorPageNumberField, classifyFieldInstruction, fieldInstructionHead,
+  authorPageNumberField, classifyFieldInstruction, fieldCacheRegion, fieldInstructionHead,
   importWordFields, isAuthorableFieldInstruction, updateFieldCache
 } from '../../src/main/ooxml/fields'
 import {
@@ -107,6 +107,56 @@ describe('explicit field cache refresh', () => {
     expect(() => updateFieldCache(locked, 'field-1', 'y')).toThrow(/read-only/)
     expect(() => updateFieldCache(simple(), 'field-9', 'y')).toThrow(/not found/)
     expect(() => updateFieldCache(simple(), 'field-1', 'y'.repeat(2000))).toThrow(/cache/)
+  })
+})
+
+describe('nested field regions', () => {
+  const run = (instruction: string) =>
+    `<w:r><w:instrText xml:space="preserve">${instruction}</w:instrText></w:r>`
+  const marker = (type: 'begin' | 'separate' | 'end') =>
+    `<w:r><w:fldChar w:fldCharType="${type}"/></w:r>`
+  /** One complex field; `instruction` and `result` are raw run XML for each region. */
+  const field = (instruction: string, result: string) =>
+    marker('begin') + instruction + marker('separate') + result + marker('end')
+  const nested = (instruction: string, result: string) =>
+    marker('begin') + run(instruction) + (result ? marker('separate') + result : '') + marker('end')
+
+  it('folds a nested field inside the instruction region into the outer instruction', () => {
+    const xml = documentXml(
+      `<w:p>${field(run(' TOC ') + nested('PAGEREF Example', ''), '<w:r><w:t>Cached contents</w:t></w:r>')}</w:p>`)
+    const imported = importWordFields(xml, ids(1)).fields
+    expect(imported).toHaveLength(1)
+    expect(imported[0].instruction).toBe('TOC { PAGEREF Example }')
+    expect(imported[0].cached).toBe('Cached contents')
+    expect(imported[0].kind).toBe('toc')
+  })
+
+  it('keeps a nested field in the cached result out of the outer instruction', () => {
+    const xml = documentXml(`<w:p>${field(run(' TOC \\o "1-3" '),
+      `<w:r><w:t>Example</w:t></w:r><w:r><w:tab/></w:r>` +
+      nested(' PAGEREF Example \\h ', '<w:r><w:t>1</w:t></w:r>'))}</w:p>`)
+    const outer = importWordFields(xml, ids(1)).fields.find(item => item.kind === 'toc')!
+    expect(outer.instruction).toBe('TOC \\o "1-3"')
+    expect(outer.cached).toBe('Example\t1')
+    // The structured result stays preserved instead of being flattened by an edit.
+    expect(fieldCacheRegion(xml, outer.id)).toBe('unsupported')
+    expect(() => updateFieldCache(xml, outer.id, 'Flattened')).toThrow(/structured/)
+  })
+
+  it('keeps a simple field inside the cached result out of the outer instruction', () => {
+    const xml = documentXml(`<w:p>${field(run(' TOC '),
+      `<w:r><w:t>Intro</w:t></w:r><w:fldSimple w:instr=" PAGE "><w:r><w:t>2</w:t></w:r></w:fldSimple>`)}</w:p>`)
+    const fields = importWordFields(xml, ids(1)).fields
+    const outer = fields.find(item => item.kind === 'toc')!
+    expect(outer.instruction).toBe('TOC')
+    expect(outer.cached).toBe('Intro2')
+    expect(fields.find(item => item.kind === 'page')).toMatchObject({ instruction: ' PAGE ', cached: '2' })
+  })
+
+  it('keeps a top-level simple field cache and instruction unchanged', () => {
+    const xml = documentXml(
+      `<w:p><w:fldSimple w:instr=" PAGE "><w:r><w:t>3</w:t></w:r></w:fldSimple></w:p>`)
+    expect(importWordFields(xml, ids(1)).fields[0]).toMatchObject({ instruction: ' PAGE ', cached: '3' })
   })
 })
 

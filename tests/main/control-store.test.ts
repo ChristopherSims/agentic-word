@@ -3,14 +3,14 @@
  * write-behind parity for deletion jobs, document policy and generations.
  */
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { MessageChannel } from 'node:worker_threads'
 import * as fs from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { AgentLedger, type ProjectionGeneration } from '../../src/main/memory/ledger'
 import { ControlStore } from '../../src/main/memory/control-store'
-import { InProcessLedgerDriver, WorkerLedgerDriver } from '../../src/main/memory/ledger-driver'
+import { InProcessLedgerDriver, WorkerLedgerDriver, type LedgerDriver } from '../../src/main/memory/ledger-driver'
 import { LedgerWorkerServer } from '../../src/main/memory/ledger-worker-server'
 
 let dir: string
@@ -86,4 +86,43 @@ describe('control store (§A)', () => {
     await control.flush() // no-op
     port1.close(); port2.close()
   })
+
+  it('flushes mutations that arrive while an older worker write is pending', async () => {
+    const writes: Array<Parameters<LedgerDriver['writeControl']>[0]> = []
+    let releaseFirst!: () => void
+    const firstWrite = new Promise<void>((resolve) => { releaseFirst = resolve })
+    const driver = {
+      kind: 'worker',
+      writeControl: async (patch: Parameters<LedgerDriver['writeControl']>[0]) => {
+        writes.push(structuredClone(patch))
+        if (writes.length === 1) await firstWrite
+      }
+    } as unknown as LedgerDriver
+    const control = new ControlStore(driver)
+
+    control.createDeletionJob('op-race', 'clear-document', 'doc-race', 1)
+    control.upsertDocumentPolicy('doc-race', { policyEpoch: 1 }, 1)
+    control.upsertProjectionGeneration(generation('generation-race', 'doc-race'))
+    const flushing = control.flush()
+    await vi.waitFor(() => expect(writes).toHaveLength(1))
+
+    control.updateDeletionJob('op-race', 'failed', emptyCounts(), ['worker'], 'retry', 2)
+    control.upsertDocumentPolicy('doc-race', { policyEpoch: 2 }, 2)
+    control.setProjectionGenerationState('generation-race', 'active', 2)
+    releaseFirst()
+    await flushing
+    await control.flush()
+
+    expect(writes).toHaveLength(2)
+    expect(writes[0].policies?.[0].policyEpoch).toBe(1)
+    expect(writes[1].jobs?.[0]).toMatchObject({ state: 'failed', code: 'retry', updatedAt: 2 })
+    expect(writes[1].policies?.[0]).toMatchObject({ policyEpoch: 2, updatedAt: 2 })
+    expect(writes[1].generations?.[0].state).toBe('active')
+    await control.flush()
+    expect(writes).toHaveLength(2)
+  })
 })
+
+function emptyCounts() {
+  return { entries: 0, events: 0, suppressions: 0, sessions: 0, projections: 0 }
+}

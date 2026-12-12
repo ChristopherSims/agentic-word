@@ -13,6 +13,7 @@ import ContactPageIcon from '@mui/icons-material/ContactPage'
 import AssessmentIcon from '@mui/icons-material/Assessment'
 import NotesIcon from '@mui/icons-material/Notes'
 import { useAppStore } from '../store/app-store'
+import { loadTemplate } from '../commands/registry'
 
 const BUILT_IN_ICONS: Record<string, React.ReactNode> = {
   blank: <ArticleIcon fontSize="large" color="action" />,
@@ -55,14 +56,9 @@ export default function TemplateGalleryDialog() {
   }, [open])
 
   const handleSelect = async (name: string) => {
-    const result = await window.wordapp?.template.get(name)
-    if (result) {
-      useAppStore.getState().setDocumentContent(result.content ?? '')
-      useAppStore.getState().setDocumentTitle(name.charAt(0).toUpperCase() + name.slice(1))
-      useAppStore.getState().setCurrentFilePath(null)
-      useAppStore.getState().addToast('success', `Loaded template: ${name}`)
-      setOpen(false)
-    }
+    if (!await loadTemplate(name)) return
+    useAppStore.getState().addToast('success', `Loaded template: ${name}`)
+    setOpen(false)
   }
 
   const handleSave = async () => {

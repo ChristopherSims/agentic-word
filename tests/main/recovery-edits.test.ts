@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { mkdtemp, rm, stat } from 'fs/promises'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'fs/promises'
 import { join } from 'path'
 import { tmpdir } from 'os'
 import { randomUUID } from 'crypto'
 import { RecoveryJournal } from '../../src/main/recovery-journal'
 import { RecoveryLog } from '../../src/main/recovery-log'
+import * as atomic from '../../src/main/atomic-file'
 import type { RecoveryEdit, RecoveryDocument } from '../../src/shared/document-recovery'
 
 let root: string
@@ -29,6 +30,38 @@ describe('ordered per-editor-transaction recovery', () => {
     expect(log.records.map(record => record.edit?.id)).toEqual(edits.map(value => value.id))
     expect(log.records.map(record => record.version)).toEqual([2, 2, 2, 2])
     expect(new RecoveryJournal(root).getSnapshot().documents[0].content).toBe('<p>edit 4</p>')
+  })
+  it('defers checkpoint writes without deferring durable edits and still purges removals immediately', async () => {
+    const journal = new RecoveryJournal(root)
+    journal.acknowledge(0)
+    await journal.recordEdit(edit(1))
+    const atomicWrites = vi.spyOn(atomic, 'atomicWriteFile')
+    await journal.recordEdit(edit(2))
+    expect(atomicWrites).not.toHaveBeenCalled()
+    const checkpoint = JSON.parse(await readFile(join(root, 'document-recovery-1.json'), 'utf8'))
+    expect(checkpoint.sequence).toBe(1)
+    expect(checkpoint.documents[0].content).toBe('<p>edit 1</p>')
+    expect(new RecoveryJournal(root).getSnapshot()).toMatchObject({ sequence: 2, documents: [{ content: '<p>edit 2</p>' }] })
+
+    await journal.update([])
+    expect(atomicWrites).toHaveBeenCalledTimes(3)
+    for (const slot of [0, 1]) {
+      const purged = JSON.parse(await readFile(join(root, `document-recovery-${slot}.json`), 'utf8'))
+      expect(purged.documents).toEqual([])
+    }
+    expect(await readFile(join(root, 'document-recovery.transactions'), 'utf8')).not.toContain('edit 2')
+  })
+  it('repairs a damaged checkpoint mirror on the next edit', async () => {
+    const journal = new RecoveryJournal(root)
+    journal.acknowledge(0)
+    await journal.recordEdit(edit(1))
+    const damaged = join(root, 'document-recovery-0.json')
+    await writeFile(damaged, '{partial')
+    const reopened = new RecoveryJournal(root)
+    reopened.acknowledge(1)
+    await reopened.recordEdit(edit(1, 'after restart'))
+    expect(JSON.parse(await readFile(damaged, 'utf8')).documents[0].content).toBe('<p>after restart</p>')
+    expect(new RecoveryJournal(root).getSnapshot().warning).toBeUndefined()
   })
   it('refuses unacknowledged, replayed, missing and cross-document ordinals', async () => {
     const journal = new RecoveryJournal(root)
@@ -65,6 +98,7 @@ describe('ordered per-editor-transaction recovery', () => {
     const journal = new RecoveryJournal(root)
     journal.acknowledge(0)
     const total = 256
+    const atomicWrites = vi.spyOn(atomic, 'atomicWriteFile')
     const started = performance.now()
     const sequences: number[] = []
     for (let ordinal = 1; ordinal <= total; ordinal++) {
@@ -81,9 +115,10 @@ describe('ordered per-editor-transaction recovery', () => {
     expect(log.blocked).toBe(false)
     const { size } = await stat(path)
     expect(size).toBeLessThanOrEqual(64 * 1024 * 1024)
+    expect(atomicWrites.mock.calls.length).toBeLessThanOrEqual(40)
     // Generous CI ceiling; the recorded number is the repeatable evidence, not the bound.
     expect(elapsedMs).toBeLessThan(60_000)
-    console.info(`[recovery-perf] ${total} fsynced edit transactions in ${elapsedMs.toFixed(0)} ms (${(total / (elapsedMs / 1000)).toFixed(1)} commits/s, final retained frames: ${log.records.length})`)
+    console.info(`[recovery-perf] ${total} fsynced edit transactions in ${elapsedMs.toFixed(0)} ms (${(total / (elapsedMs / 1000)).toFixed(1)} commits/s, atomic writes: ${atomicWrites.mock.calls.length}, final retained frames: ${log.records.length})`)
   }, 75_000)
   it('refuses excess queued edits without dropping accepted transactions or consuming the refused ordinal', async () => {
     const journal = new RecoveryJournal(root)

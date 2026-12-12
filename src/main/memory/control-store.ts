@@ -203,16 +203,21 @@ export class ControlStore {
     const jobIds = Array.from(this.dirtyJobs)
     const policyIds = Array.from(this.dirtyPolicies)
     const generationIds = Array.from(this.dirtyGenerations)
-    if (jobIds.length) patch.jobs = jobIds.map((id) => this.jobs.get(id)!).filter(Boolean)
-    if (policyIds.length) patch.policies = policyIds.map((id) => this.policies.get(id)!).filter(Boolean)
-    if (generationIds.length) patch.generations = generationIds.map((id) => this.generations.get(id)!).filter(Boolean)
-    try {
-      await this.driver.writeControl(patch)
-      for (const id of jobIds) this.dirtyJobs.delete(id)
-      for (const id of policyIds) this.dirtyPolicies.delete(id)
-      for (const id of generationIds) this.dirtyGenerations.delete(id)
-    } catch (err) {
-      throw err
+    const jobs = jobIds.map((id) => this.jobs.get(id)!).filter(Boolean)
+    const policies = policyIds.map((id) => this.policies.get(id)!).filter(Boolean)
+    const generations = generationIds.map((id) => this.generations.get(id)!).filter(Boolean)
+    if (jobs.length) patch.jobs = jobs
+    if (policies.length) patch.policies = policies
+    if (generations.length) patch.generations = generations
+    await this.driver.writeControl(patch)
+    for (const job of jobs) {
+      if (this.jobs.get(job.operationId) === job) this.dirtyJobs.delete(job.operationId)
+    }
+    for (const policy of policies) {
+      if (this.policies.get(policy.documentId) === policy) this.dirtyPolicies.delete(policy.documentId)
+    }
+    for (const generation of generations) {
+      if (this.generations.get(generation.generationId) === generation) this.dirtyGenerations.delete(generation.generationId)
     }
   }
 }

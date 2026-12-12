@@ -52,14 +52,24 @@ export function isWordParagraphFormat(value: unknown): value is WordParagraphFor
   }
   return true
 }
+/**
+ * Signed first-line offset of a paragraph format, in twips: positive for an
+ * explicit `firstLine` and NEGATIVE for `hanging`, which outdents the first
+ * line from the block indent instead of indenting every following line. The
+ * two attributes are mutually exclusive.
+ */
+export function wordFirstLineOffsetTwips(format: Pick<WordParagraphFormat, 'firstLine' | 'hanging'> | null | undefined): number {
+  return (format?.firstLine ?? 0) - (format?.hanging ?? 0)
+}
 export function wordParagraphCss(format: WordParagraphFormat): string {
   const styles: string[] = []
   if (format.before !== undefined) styles.push(`margin-top:${format.before / 20}pt`)
   if (format.after !== undefined) styles.push(`margin-bottom:${format.after / 20}pt`)
   if (format.left !== undefined) styles.push(`margin-left:${format.left / 20}pt`)
   if (format.right !== undefined) styles.push(`margin-right:${format.right / 20}pt`)
-  if (format.firstLine !== undefined) styles.push(`text-indent:${format.firstLine / 20}pt`)
-  if (format.hanging !== undefined) styles.push(`text-indent:-${format.hanging / 20}pt`)
+  if (format.firstLine !== undefined || format.hanging !== undefined) {
+    styles.push(`text-indent:${wordFirstLineOffsetTwips(format) / 20}pt`)
+  }
   if (format.line !== undefined) styles.push(`line-height:${format.lineRule === 'auto' || format.lineRule === undefined ? format.line / 240 : format.line / 20 + 'pt'}`)
   if (format.bidi !== undefined) styles.push(`direction:${format.bidi ? 'rtl' : 'ltr'}`)
   if (format.keepLines === true) styles.push('break-inside:avoid')

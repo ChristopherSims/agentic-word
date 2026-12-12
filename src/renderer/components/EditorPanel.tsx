@@ -32,7 +32,7 @@ import { useAppStore } from '../store/app-store'
 import { requestStandaloneCompletion } from '../utils/standalone-completion'
 import { type Editor } from '@tiptap/react'
 import { type DocTab } from '../../shared/types'
-import { getYDoc } from '../collab-client'
+import { attachCollabEditor, getYDoc } from '../collab-client'
 import { PageBreak, Autocorrect, CommentMark, InlineSuggestionGhost, inlineSuggestionKey, FontSize } from '../extensions'
 import { EditorContextMenu, type ContextMenuPos } from './EditorContextMenu'
 import { CollabCursorOverlay } from './CollabCursorOverlay'
@@ -45,11 +45,11 @@ import { BlockIdentities, ensureBlockIdentities } from '../../shared/block-ident
 import { CanonicalSchemaExtensions } from '../../shared/canonical-schema'
 import { WordSourceReferences, WordNoteBody } from '../../shared/word-fidelity'
 import { publishEditorTransaction } from '../utils/transaction-recovery'
-import { selectionProposalHTML } from '../utils/selection-proposal'
+import { selectionProposal } from '../utils/selection-proposal'
 import { hashDocumentContent } from '../../shared/document-hash'
 import { createIncrementalDocSerializer, type IncrementalDocSerializer } from '../utils/editor-html-cache'
 import { createDeltaNodeTracker, type DeltaNodeTracker } from '../utils/incremental-node-tracker'
-import { saveDocumentFile, openDocumentFile, captureDocumentSnapshot } from '../utils/document-persistence'
+import { newDocument, openDocument, saveActiveDocument, scheduleAutoSave } from '../utils/document-persistence'
 import { EditorPagination, editorPaginationKey } from '../extensions/editor-pagination'
 import { NativeCommentHighlights, nativeCommentHighlightKey, setNativeCommentUi, getNativeCommentHighlightState, selectNativeCommentRange, WordPreservedBlockWithComments } from '../extensions/native-comment-highlights'
 import { NativeCommentRail } from './NativeCommentRail'
@@ -345,7 +345,7 @@ const EditorPanelImpl: React.FC = () => {
         state.addPendingChange({
           toolName: 'inline_edit',
           args: { instruction, selection, from, to, documentId },
-          contentBefore, contentAfter: selectionProposalHTML(sourceEditor, from, to, selection, editedText.trim()),
+          contentBefore, ...selectionProposal(sourceEditor, from, to, selection, editedText.trim()),
           description: `Inline edit: "${instruction}" on "${selection.slice(0, 40)}..."`
         })
       } catch (err) {
@@ -498,6 +498,13 @@ const EditorPanelImpl: React.FC = () => {
       editor.view.dispatch(editor.state.tr.setMeta(editorPaginationKey, 'invalidate').setMeta('addToHistory', false))
     }
   }, [editor, documentMarginTop, documentMarginBottom, documentMarginLeft, documentMarginRight])
+
+  // Collaboration cursors need this editor instance: it publishes the local
+  // selection and resolves peers' relative positions through the same binding.
+  useEffect(() => {
+    attachCollabEditor(editor ?? null)
+    return () => attachCollabEditor(null)
+  }, [editor, collabRoomCode])
 
   // Sync autocorrect config when settings change
   useEffect(() => {
@@ -728,7 +735,7 @@ const EditorPanelImpl: React.FC = () => {
     return useAppStore.subscribe(
       (state) => state.documentContent,
       (documentContent) => {
-        if (!sentContent.hasChanged(documentContent)) return
+        if (useAppStore.getState().activeTabId !== activeTabId || !sentContent.hasChanged(documentContent)) return
         // Clear any pending debounced save from a previous tab
         timers.cancel('contentSync')
         settingContentRef.current = true
@@ -1069,24 +1076,12 @@ const EditorPanelImpl: React.FC = () => {
     setContextMenuPos(null)
   }, [])
 
-  // Auto-save: listen for trigger from main process
+  const autoSaveEnabled = useAppStore(s => s.autoSaveEnabled)
+  const autoSaveIntervalMs = useAppStore(s => s.autoSaveIntervalMs)
+  const autoSaveOnFocusLoss = useAppStore(s => s.autoSaveOnFocusLoss)
   useEffect(() => {
-    const unsubscribe = window.wordapp?.on('auto-save-trigger', () => {
-      const state = useAppStore.getState()
-      if (state.autoSaveEnabled && state.isDirty && state.currentFilePath) {
-        state.markSaving()
-        saveDocumentFile(state.currentFilePath, state.documentContent)?.then((result) => {
-          throwIfIpcError(result)
-          if (!result) throw new Error('File was not written')
-          useAppStore.getState().markSaved(state.activeTabId, state.documentContent)
-          useAppStore.getState().setLastAutoSave(Date.now())
-        }).catch((err) => {
-          useAppStore.getState().markSaveFailed((err as Error).message || 'Auto-save failed', state.activeTabId)
-        })
-      }
-    })
-    return () => unsubscribe?.()
-  }, [])
+    if (autoSaveEnabled) return scheduleAutoSave(autoSaveIntervalMs, autoSaveOnFocusLoss)
+  }, [autoSaveEnabled, autoSaveIntervalMs, autoSaveOnFocusLoss])
 
   // Menu event listeners for find
   useEffect(() => {
@@ -1100,99 +1095,8 @@ const EditorPanelImpl: React.FC = () => {
 
   const hasPending = pendingChanges.some((c) => c.status === 'pending')
 
-  const handleOpen = useCallback(async () => {
-    const filePath = await window.wordapp?.file.openDialog()
-    if (filePath) {
-      const result = await openDocumentFile(filePath)
-      if (result) {
-        const name = result.filePath.split(/[\\/]/).pop()
-        if (!name) throw new Error(`Invalid file path: ${result.filePath}`)
-        if (editor) replaceEditorContent(editor, result.model ?? result.content)
-        useAppStore.getState().setDocumentContent(result.content, result.model)
-        useAppStore.getState().setDocumentTitle(name)
-        useAppStore.getState().setCurrentFilePath(result.filePath)
-        useAppStore.getState().resetSaveStatus()
-        useAppStore.getState().updateDocTab(useAppStore.getState().activeTabId, {
-          title: name, filePath: result.filePath, documentId: result.documentId, isDirty: false
-        })
-      }
-    }
-  }, [editor])
-
-  const handleNew = useCallback(() => {
-    const state = useAppStore.getState()
-    const defaultFont = state.defaultFontFamily
-    const defaultSize = state.defaultFontSize
-    const newContent = (defaultFont || defaultSize)
-      ? `<p><span${defaultFont ? ` style="font-family: ${defaultFont}"` : ''}${defaultSize ? ` style="font-size: ${defaultSize}"` : ''}></span></p>`
-      : '<p></p>'
-    if (editor) replaceEditorContent(editor, newContent)
-    useAppStore.getState().setDocumentContent(newContent)
-    useAppStore.getState().setDocumentTitle('Untitled')
-    useAppStore.getState().setCurrentFilePath(null)
-    useAppStore.getState().resetSaveStatus()
-    // Update the current tab to reflect the new document
-    useAppStore.getState().updateDocTab(state.activeTabId, {
-      title: 'Untitled',
-      filePath: null,
-      content: newContent,
-      isDirty: false
-    })
-  }, [editor])
-
-  const handleSave = useCallback(async (): Promise<boolean> => {
-    const state = useAppStore.getState()
-    const snapshot = captureDocumentSnapshot(state.documentContent)
-    const wasClean = !state.isDirty
-    const documentId = state.getActiveDocumentId()
-    const commitSavedSnapshot = async () => {
-      if (!state.vcsAutoCommitOnSave || !state.documentContent) return
-      try {
-        const result = await window.wordapp?.settings.vcsAutoCommit(`Save: ${new Date().toISOString()}`, state.documentContent, documentId)
-        throwIfIpcError(result)
-      } catch (error) {
-        useAppStore.getState().addToast('warning', `File saved, but version history failed: ${(error as Error).message}`)
-      }
-    }
-    state.markSaving()
-    try {
-      if (state.currentFilePath) {
-        const result = await saveDocumentFile(state.currentFilePath, state.documentContent, snapshot)
-        throwIfIpcError(result)
-        if (!result) throw new Error('File was not written')
-        useAppStore.getState().markSaved(state.activeTabId, state.documentContent, state.currentFilePath)
-        await commitSavedSnapshot()
-        return true
-      } else {
-        const filePath = await window.wordapp?.file.saveDialog()
-        if (filePath) {
-          const result = await saveDocumentFile(filePath, state.documentContent, snapshot)
-          throwIfIpcError(result)
-          if (!result) throw new Error('File was not written')
-          const name = filePath.split(/[\\/]/).pop()
-          if (!name) throw new Error(`Invalid file path: ${filePath}`)
-          useAppStore.getState().updateDocTab(state.activeTabId, { title: name, filePath })
-          useAppStore.getState().markSaved(state.activeTabId, state.documentContent, filePath)
-          await commitSavedSnapshot()
-          return true
-        } else {
-          // Save dialog was cancelled — return to the prior truthful state.
-          if (useAppStore.getState().activeTabId !== state.activeTabId) return false
-          if (wasClean && useAppStore.getState().documentContent === state.documentContent) {
-            useAppStore.getState().resetSaveStatus()
-          } else {
-            useAppStore.getState().markDirty()
-          }
-          return false
-        }
-      }
-    } catch (err) {
-      const message = (err as Error).message || 'Unknown error'
-      useAppStore.getState().markSaveFailed(message, state.activeTabId)
-      useAppStore.getState().addToast('error', `Save failed: ${message}`)
-      return false
-    }
-  }, [])
+  const handleOpen = useCallback(() => { void openDocument() }, [])
+  const handleSave = useCallback(() => saveActiveDocument(), [])
 
   // Ctrl+S (main-menu accelerator) → the real save path
   useEffect(() => {
@@ -1261,7 +1165,7 @@ const EditorPanelImpl: React.FC = () => {
 
   return (
     <div className="editor-panel">
-      {!focusMode && <Toolbar editor={editor} onOpen={handleOpen} onNew={handleNew} onSave={handleSave} />}
+      {!focusMode && <Toolbar editor={editor} onOpen={handleOpen} onNew={newDocument} onSave={handleSave} />}
       {!focusMode && <TabBar />}
       {hasPending && <DiffOverlay />}
       <FindReplaceBar editor={editor} />

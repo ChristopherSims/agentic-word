@@ -1,5 +1,5 @@
 import React, { useEffect, lazy, useState, Suspense } from 'react'
-import { Box, Drawer, useMediaQuery } from '@mui/material'
+import { Box, Dialog, Drawer, useMediaQuery } from '@mui/material'
 import { Group, Panel, Separator } from 'react-resizable-panels'
 import { EnhancedEditorPanel } from './components/EnhancedEditorPanel'
 import { StoryboardEditor } from './components/StoryboardEditor'
@@ -47,17 +47,14 @@ const ImportDialog = lazy(() => import('./components/ImportDialog').then(m => ({
 const FontManager = lazy(() => import('./components/FontManager').then(m => ({ default: m.FontManager })))
 const GrammarPanel = lazy(() => import('./components/GrammarPanel').then(m => ({ default: m.GrammarPanel })))
 const PerformanceOptimization = lazy(() => import('./components/PerformanceOptimization').then(m => ({ default: m.PerformanceOptimization })))
-const CloudSettingsPanel = lazy(() => import('./components/CloudSettingsPanel').then(m => ({ default: m.CloudSettingsPanel })))
 const BackupManagementPanel = lazy(() => import('./components/BackupManagementPanel').then(m => ({ default: m.BackupManagementPanel })))
-const DocumentEncryptionPanel = lazy(() => import('./components/DocumentEncryptionPanel').then(m => ({ default: m.DocumentEncryptionPanel })))
-const AccessControlPanel = lazy(() => import('./components/AccessControlPanel').then(m => ({ default: m.AccessControlPanel })))
 const AuditLogViewer = lazy(() => import('./components/AuditLogViewer').then(m => ({ default: m.AuditLogViewer })))
 import { useAppStore, publishBackupSnapshots } from './store/app-store'
 import { restoreRecoverySnapshot } from './utils/document-recovery'
 import { subscribeDerivedTextStats } from './utils/derived-text-stats'
 import { throwIfIpcError } from './utils'
 import { captureVcsDocument, assertVcsDocument } from './utils/vcs-document-scope'
-import { saveDocumentFile } from './utils/document-persistence'
+import { importDocument, newDocument, openDocument, saveActiveDocument, showOpenedDocument } from './utils/document-persistence'
 import { applySmartFormatting } from './utils/smart-formatter'
 import { convertToEpub, convertToLatex, convertToRtf, convertToCSV } from './utils/multi-format-export'
 
@@ -156,10 +153,7 @@ export const App: React.FC = () => {
   const goToLineDialogOpen = useAppStore(s => s.goToLineDialogOpen)
   const setGoToLineDialogOpen = useAppStore(s => s.setGoToLineDialogOpen)
   const performanceDashboardOpen = useAppStore(s => s.performanceDashboardOpen)
-  const cloudSettingsPanelOpen = useAppStore(s => s.cloudSettingsPanelOpen)
   const backupManagementPanelOpen = useAppStore(s => s.backupManagementPanelOpen)
-  const documentEncryptionPanelOpen = useAppStore(s => s.documentEncryptionPanelOpen)
-  const accessControlPanelOpen = useAppStore(s => s.accessControlPanelOpen)
   const auditLogViewerOpen = useAppStore(s => s.auditLogViewerOpen)
   const documentTitle = useAppStore(s => s.documentTitle)
   const setExportDialogOpen = useAppStore(s => s.setExportDialogOpen)
@@ -283,75 +277,10 @@ export const App: React.FC = () => {
       unsubs.push(unsub)
     }
 
-    on('file-new', () => {
-      const state = useAppStore.getState()
-      state.setDocumentContent('')
-      state.setDocumentTitle('Untitled')
-      state.setCurrentFilePath(null)
-      state.resetSaveStatus()
-      state.updateDocTab(state.activeTabId, { title: 'Untitled', filePath: null, isDirty: false })
-    })
-
-    on('file-save', () => {
-      // Triggered by Ctrl+S menu shortcut — EditorPanel handles the actual save
-    })
-
-    on('file-save-as', async (args: FileSaveAsEvent) => {
-      const { filePath } = args
-      if (filePath) {
-        const state = useAppStore.getState()
-        state.markSaving()
-        try {
-          const result = await saveDocumentFile(filePath, state.documentContent)
-          if (result) {
-            throwIfIpcError(result)
-            const fileName = filePath.split(/[\\/]/).pop() || filePath
-            useAppStore.getState().updateDocTab(state.activeTabId, { title: fileName, filePath })
-            useAppStore.getState().markSaved(state.activeTabId, state.documentContent, filePath)
-          } else {
-            useAppStore.getState().markSaveFailed('file was not written')
-            useAppStore.getState().addToast('error', 'Failed to save file')
-          }
-        } catch (error) {
-          console.error('[App] Save-as error:', error)
-          const message = error instanceof Error ? error.message : 'Unknown error'
-          useAppStore.getState().markSaveFailed(message, state.activeTabId)
-          useAppStore.getState().addToast('error', 'Failed to save file: ' + message)
-        }
-      }
-    })
-
-    // Track opening state for progress indicator
-    let isOpeningFile = false
-
-    on('file-opened', (args: FileOpenedEvent) => {
-      const { content, filePath } = args
-      const fileName = filePath.split(/[\\/]/).pop()
-      if (!fileName) throw new Error(`Invalid file path: ${filePath}`)
-      useAppStore.getState().setDocumentContent(content, args.model)
-      // setDocumentContent skips word counting (it's debounced during typing),
-      // so count explicitly or the status bar shows 0 until the first edit
-      useAppStore.getState().updateDocumentStats(content)
-      useAppStore.getState().setCurrentFilePath(filePath)
-      useAppStore.getState().setDocumentTitle(fileName)
-      useAppStore.getState().resetSaveStatus()
-      useAppStore.getState().updateDocTab(useAppStore.getState().activeTabId, {
-        title: fileName, filePath, documentId: args.documentId, isDirty: false
-      })
-      for (const warning of args.warnings || []) useAppStore.getState().addToast('warning', warning)
-      
-      // Show success toast if file was being opened
-      if (isOpeningFile) {
-        useAppStore.getState().addToast('success', `Opened ${fileName}`)
-        isOpeningFile = false
-      }
-    })
-
-    // Show loading toast when dialog-open is triggered
-    on('dialog-open', () => {
-      isOpeningFile = true
-      useAppStore.getState().addToast('info', 'Opening file...')
-    })
+    on('file-new', newDocument)
+    on('file-open', (filePath?: string) => { void openDocument(filePath) })
+    on('file-opened', (args: FileOpenedEvent) => showOpenedDocument(args))
+    on('file-save-as', (args?: FileSaveAsEvent) => { void saveActiveDocument('save-as', args?.filePath) })
 
     on('file-print', () => {
       useAppStore.getState().setPrintPreviewOpen(true)
@@ -688,9 +617,6 @@ export const App: React.FC = () => {
     } catch (error) { useAppStore.getState().addToast('error', (error as Error).message) }
   }
 
-  const handleExportPdf = async () => {
-    useAppStore.getState().setPrintPreviewOpen(true)
-  }
 
   const handleExport = async (format: ExportFormat, options: Record<string, unknown>) => {
     const state = useAppStore.getState()
@@ -735,7 +661,7 @@ export const App: React.FC = () => {
       ])
 
       if (filePath) {
-        const success = await window.wordapp?.file.saveFile(filePath, content)
+        const success = throwIfIpcError(await window.wordapp?.file.saveFile(filePath, content))
         if (success) {
           useAppStore.getState().addToast('success', `Exported as ${format.toUpperCase()} successfully`)
         } else {
@@ -751,11 +677,7 @@ export const App: React.FC = () => {
 
   const handleImport = async (content: string, title?: string) => {
     try {
-      useAppStore.getState().setDocumentContent(content)
-      if (title) {
-        useAppStore.getState().setDocumentTitle(title)
-      }
-      useAppStore.getState().markDirty()
+      importDocument(content, title)
       useAppStore.getState().addToast('success', 'Document imported successfully')
     } catch (err) {
       useAppStore.getState().addToast('error', `Import error: ${(err as Error).message}`)
@@ -1068,11 +990,11 @@ export const App: React.FC = () => {
       {/* v0.4.9: Performance Optimization */}
       {performanceDashboardOpen && <Suspense fallback={<div />}><PerformanceOptimization /></Suspense>}
       {/* v0.5.0: Cloud & Sync */}
-      {cloudSettingsPanelOpen && <Suspense fallback={<div />}><CloudSettingsPanel /></Suspense>}
-      {backupManagementPanelOpen && <Suspense fallback={<div />}><BackupManagementPanel /></Suspense>}
+      <Dialog open={backupManagementPanelOpen} maxWidth="md" fullWidth aria-label="Backup Management"
+        onClose={() => useAppStore.getState().setBackupManagementPanelOpen(false)}>
+        {backupManagementPanelOpen && <Suspense fallback={<div />}><BackupManagementPanel /></Suspense>}
+      </Dialog>
       {/* v0.5.1: Security & Privacy */}
-      {documentEncryptionPanelOpen && <Suspense fallback={<div />}><DocumentEncryptionPanel /></Suspense>}
-      {accessControlPanelOpen && <Suspense fallback={<div />}><AccessControlPanel /></Suspense>}
       {auditLogViewerOpen && <Suspense fallback={<div />}><AuditLogViewer /></Suspense>}
       {/* v0.4.7: Inline Smart Suggestions (now rendered as ghost text in editor) */}
       <TableOfContentsPanel />

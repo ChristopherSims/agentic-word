@@ -116,6 +116,44 @@ describe('measured anchor index', () => {
     expect(findUnplacedAnchors(index, { sections })).toEqual(['lost'])
   })
 
+  it('continues unnamed heading ordinals across packed fragments', () => {
+    const pages = ['<h2>Shared Title</h2><p>first body</p>', '<h2>Shared Title</h2><p>second body</p>']
+    const sections = [
+      section('<h2>Shared Title</h2><p>first body</p>'),
+      section('<h2>Shared Title</h2><p>second body</p>')
+    ]
+    const result = makeResult()
+    result.flows[0].pagination.pages = [...pages]
+    const index = buildMeasuredAnchorIndex(result, { sections })
+    // Repeated heading TEXT is not a duplicate: each fragment continues the
+    // authored sequence instead of restarting it at heading:1.
+    expect(index.anchors.map(anchor => [anchor.anchorId, anchor.pageIndex]))
+      .toEqual([['heading:1', 0], ['heading:2', 1]])
+    expect(index.duplicateAnchors).toEqual([])
+    expect(findUnplacedAnchors(index, { sections })).toEqual([])
+  })
+
+  it('keeps explicit ids stable and unnamed ordinals independent of them', () => {
+    const first = '<h1 id="intro">Named</h1><h2>First unnamed</h2>'
+    const second = '<h2 id="section-two">Named two</h2><h3>Second unnamed</h3>'
+    const sections = [section(first), section(second)]
+    const result = makeResult()
+    result.flows[0].pagination.pages = [first, second]
+    const index = buildMeasuredAnchorIndex(result, { sections })
+    expect(index.anchors.map(anchor => [anchor.anchorId, anchor.pageIndex]))
+      .toEqual([['intro', 0], ['heading:1', 0], ['section-two', 1], ['heading:2', 1]])
+    expect(index.duplicateAnchors).toEqual([])
+    expect(findUnplacedAnchors(index, { sections })).toEqual([])
+  })
+
+  it('still reports an explicit id that appears in two fragments', () => {
+    const result = makeResult()
+    result.flows[0].pagination.pages = ['<h2 id="intro">A</h2><p>x</p>', '<h2 id="intro">A</h2><p>y</p>']
+    const index = buildMeasuredAnchorIndex(result, { sections: [section('<p>x</p>')] })
+    expect(index.duplicateAnchors).toEqual(['intro'])
+    expect(index.anchors.filter(anchor => anchor.anchorId === 'intro')).toHaveLength(1)
+  })
+
   it('resolves pages of the synthetic trailing endnote flow through the flow', () => {
     const result = makeResult()
     result.pages.push({

@@ -62,22 +62,11 @@ native/mnesis-runtime/*
 .hermes
 .hermes/
 docs
-docs/
+docs/*
 .bot
 examples
 
 !INSTALLER_GUIDE.md
-
-# Track OOXML migration, compatibility and release-validation reports.
-!docs/
-docs/*
-!docs/ooxml-migration-plan.md
-!docs/ooxml-compatibility-matrix.md
-!docs/ooxml-layout-performance-workstreams.md
-!docs/ooxml-annotation-workstreams.md
-!docs/ooxml-style-inheritance-workstreams.md
-!docs/ooxml-section-story-workstreams.md
-!docs/release-validation-2026-10-14.md
 
 # Generated, isolated Word reference-render evidence (not application source).
 /tmp/word-authoring-render-*/

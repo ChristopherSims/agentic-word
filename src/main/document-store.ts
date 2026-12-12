@@ -2,6 +2,8 @@ import { readFile, mkdir } from 'fs/promises'
 import { existsSync } from 'fs'
 import { join, dirname, resolve } from 'path'
 import { atomicWriteFile } from './atomic-file'
+import { Parser } from 'htmlparser2'
+import { markdownToHtml, textToHtml } from '../shared/text-import'
 // Legacy HTML-only export (bounded HTML subset → DOCX). See `exportLegacyHtmlOnlyDocx`.
 import { exportDocx as exportLegacyHtmlDocx } from './docx-export'
 import { loadSidecar, saveWithSidecar, prepareSidecarPublication } from './document-sidecar'
@@ -19,6 +21,28 @@ import { PublicationJournal } from './ooxml/publication-journal'
 import { hashBytes, hashJson, type PublicationReceipt } from './ooxml/publication-receipt'
 import { PackageBindingStore } from './ooxml/package-binding-store'
 import type { PreparedMutationStore } from './ooxml/prepared-mutation-store'
+
+function plainText(html: string): string {
+  let result = ''
+  let separator = ''
+  const append = (text: string) => {
+    result += separator + text
+    separator = ''
+  }
+  const parser = new Parser({
+    onopentag(tag) {
+      if (tag === 'br') append('\n')
+      else if (/^(p|h[1-6]|pre)$/.test(tag)) append('')
+    },
+    onclosetag(tag) {
+      if (tag === 'td' || tag === 'th') separator = '\t'
+      else if (/^(p|h[1-6]|pre|div|li|tr|blockquote)$/.test(tag)) separator = '\n'
+    },
+    ontext: append
+  })
+  parser.end(html)
+  return result
+}
 
 const writes = new Map<string, Promise<PublicationReceipt | undefined>>()
 
@@ -190,6 +214,9 @@ export class DocumentStore {
     if (ext === 'md') {
       return { content: this.markdownToHtml(content), filePath, warnings }
     }
+    if (ext === 'txt') {
+      return { content: textToHtml(content), filePath, warnings }
+    }
 
     return { content, filePath, warnings }
   }
@@ -349,6 +376,11 @@ export class DocumentStore {
       }
       this.currentFilePath = filePath
       return receipt
+    } else if (ext === 'pdf') {
+      throw new Error('Export PDF from Print Preview instead of saving HTML as a PDF.')
+    } else if (ext === 'txt') {
+      await mkdir(dirname(filePath), { recursive: true })
+      await atomicWriteFile(filePath, plainText(htmlContent))
     } else if (ext === 'md') {
       const md = this.htmlToMarkdown(htmlContent)
       await mkdir(dirname(filePath), { recursive: true })
@@ -434,60 +466,6 @@ export class DocumentStore {
   }
 
   markdownToHtml(md: string): string {
-    const escape = (s: string): string =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-    const inline = (s: string): string =>
-      escape(s)
-        .replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
-        .replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>')
-        .replace(/`([^`]+)`/g, '<code>$1</code>')
-        .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>')
-
-    const lines = md.replace(/\r\n/g, '\n').split('\n')
-    const out: string[] = []
-    let inUl = false
-    let inOl = false
-    let inCode = false
-    const closeLists = (): void => {
-      if (inUl) { out.push('</ul>'); inUl = false }
-      if (inOl) { out.push('</ol>'); inOl = false }
-    }
-
-    for (const line of lines) {
-      if (/^```/.test(line.trim())) {
-        closeLists()
-        out.push(inCode ? '</code></pre>' : '<pre><code>')
-        inCode = !inCode
-        continue
-      }
-      if (inCode) { out.push(escape(line)); continue }
-
-      const heading = line.match(/^(#{1,6})\s+(.*)$/)
-      if (heading) {
-        closeLists()
-        out.push(`<h${heading[1].length}>${inline(heading[2])}</h${heading[1].length}>`)
-        continue
-      }
-      const bullet = line.match(/^\s*[-*+]\s+(.*)$/)
-      if (bullet) {
-        if (inOl) { out.push('</ol>'); inOl = false }
-        if (!inUl) { out.push('<ul>'); inUl = true }
-        out.push(`<li>${inline(bullet[1])}</li>`)
-        continue
-      }
-      const ordered = line.match(/^\s*\d+\.\s+(.*)$/)
-      if (ordered) {
-        if (inUl) { out.push('</ul>'); inUl = false }
-        if (!inOl) { out.push('<ol>'); inOl = true }
-        out.push(`<li>${inline(ordered[1])}</li>`)
-        continue
-      }
-      if (line.trim() === '') { closeLists(); continue }
-      closeLists()
-      out.push(`<p>${inline(line)}</p>`)
-    }
-    closeLists()
-    if (inCode) out.push('</code></pre>')
-    return out.join('')
+    return markdownToHtml(md)
   }
 }

@@ -30,7 +30,7 @@ import {
   importFromNotion,
   importFromPDF,
   importFromWebPage,
-  importFromMarkdown,
+  importTextFile,
   getImportSourceInfo,
   type ImportResult
 } from '../utils/multi-format-import'
@@ -74,7 +74,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ open, onClose, onImp
       return
     }
 
-    if (fileType === 'markdown' && !file.name.match(/\.(md|markdown|txt)$/)) {
+    if (fileType === 'markdown' && !file.name.match(/\.(md|markdown|txt)$/i)) {
       setErrors(['Please select a valid Markdown or text file'])
       return
     }
@@ -146,7 +146,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ open, onClose, onImp
             return
           }
           const markdownContent = await markdownFile.text()
-          result = importFromMarkdown(markdownContent)
+          result = importTextFile(markdownFile.name, markdownContent)
           break
       }
 
@@ -165,7 +165,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ open, onClose, onImp
   }
 
   return (
-    <Dialog open={open} onClose={onClose} fullWidth sx={{ maxWidth: "sm" }}>
+    <Dialog open={open} onClose={isImporting ? undefined : onClose} fullWidth maxWidth="sm">
       <DialogTitle>Import Document</DialogTitle>
 
       <DialogContent sx={{ pt: 2 }}>
@@ -208,7 +208,7 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({ open, onClose, onImp
           {source === 'markdown' && (
             <>
               <Typography variant="subtitle2" sx={{ fontWeight: 600 }}>
-                Select Markdown File
+                Select Markdown (.md, .markdown) or plain text (.txt)
               </Typography>
               <Box sx={{ border: '2px dashed #ccc', borderRadius: 0.75, p: 2, textAlign: 'center' }}>
                 <input
