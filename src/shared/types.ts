@@ -732,6 +732,8 @@ export interface PendingChange {
   args: Record<string, unknown>
   contentBefore: string
   contentAfter: string
+  modelBefore?: Record<string, unknown>
+  modelAfter?: Record<string, unknown>
   description: string
   timestamp: number
   status: 'pending' | 'accepted' | 'rejected' | 'undone'

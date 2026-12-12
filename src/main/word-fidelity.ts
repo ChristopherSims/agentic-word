@@ -18,7 +18,8 @@ import { ensureNamedStyle } from './ooxml/styles'
 import { importPageLayout, renderPageLayout } from './ooxml/page-layout'
 import { posix } from 'path'
 import type { WordStories } from '../shared/word-stories'
-import { appendXmlChildren, publishStoryPart, enableWordFlag, enableEvenStories } from './ooxml/story-publication'
+import { publishStoryPart, enableWordFlag, enableEvenStories } from './ooxml/story-publication'
+import { insertSectionChildren } from './ooxml/section-order'
 import { importSections, renderSectionPr } from './ooxml/sections'
 import { isWordSections, sameSectionSemantics } from '../shared/ooxml-sections'
 import { isWordNumbering } from '../shared/ooxml-numbering'
@@ -683,7 +684,7 @@ function verifyParagraphProperties(node: ModelNode, result: ModelNode, previous:
     if (JSON.stringify(after[key]) !== JSON.stringify(projected[key])) throw new Error('Word output direct formatting does not match the canonical model')
   }
 }
-function writeStories(previous: WordStories | null, next: WordStories | null, source: ReturnType<typeof partsFor>): { references: string; first: boolean } | undefined {
+function writeStories(previous: WordStories | null, next: WordStories | null, source: ReturnType<typeof partsFor>): { references: string[]; first: boolean } | undefined {
   if (JSON.stringify(previous) === JSON.stringify(next)) return
   const oldStories = previous?.stories || []
   if (!next || oldStories.length > next.stories.length) throw new Error('Word story removal requires a relationship adapter')
@@ -748,7 +749,7 @@ function writeStories(previous: WordStories | null, next: WordStories | null, so
     if (!story.model || story.model.attrs && Object.values(story.model.attrs).some(value => value != null)) throw new Error('Unsupported new story properties')
     const xml = renderWordStoryPart(story, source.wordNamespace).toString('utf8')
     return publishStoryPart(source.parts, story, Buffer.from(xml), relationshipNs)
-  }).join('')
+  })
   if (added.some(story => story.variant === 'even')) {
     enableEvenStories(source.parts, source.wordNamespace, relationshipNs)
   }
@@ -1814,8 +1815,8 @@ export function exportWordFidelity(bytes: Buffer, baseline: Record<string, unkno
     const namespaces = Object.entries(inherited).filter(([key]) => !('attribs' in root) || root.attribs[key] === undefined)
       .map(([key, value]) => ` ${key}="${escapeXml(value)}"`).join('')
     sections = sections.replace(opening, opening.replace(/\/?>$/, end => namespaces + end))
-    sections = appendXmlChildren(sections, newStories.references)
-    if (newStories.first) sections = enableWordFlag(sections, 'w:titlePg')
+    for (const reference of newStories.references) sections = insertSectionChildren(sections, reference)
+    if (newStories.first) sections = enableWordFlag(sections, 'w:titlePg', insertSectionChildren)
   }
   if (sectionsChanged) {
     const old = before.attrs?.wordSections, updated = next.attrs?.wordSections

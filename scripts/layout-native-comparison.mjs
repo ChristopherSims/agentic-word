@@ -5,7 +5,7 @@
  *   1. Bundles the real renderer layout modules (paginateOoxmlSections,
  *      buildOoxmlPrintDocument, print validators) with esbuild.
  *   2. Runs them inside an isolated, hidden Electron BrowserWindow (real
- *      Chromium layout) over seven fixtures:
+ *      Chromium layout) over eight fixtures:
  *        - two explicit pages (page-break marker), Letter 612x792pt
  *        - mixed page sizes 612x792pt + 810x612pt in one print job
  *        - multi-column section + oddPage blank page + page-number restart
@@ -285,6 +285,23 @@ const FIXTURES = [
     sourceTokens: ['ChapterOneToken', 'begins', 'intro', 'alpha', 'beta', 'middle', 'gamma',
       'StyledFontToken', 'omega',
       'SecondHeadingToken', 'here', 'tail', 'delta', 'omega']
+  },
+  {
+    name: 'repeated-single-column-headers',
+    expectPages: 3,
+    expectSizesUniform: [612, 792],
+    rawText: true,
+    repeatedHeaderToken: 'SINGLEHEADER',
+    options: {
+      sections: [{
+        contentHtml: '<p>Intro <footnote-reference id="f1" number="1"></footnote-reference></p>' +
+          '<table><thead><tr><th>SINGLEHEADER</th></tr></thead><tbody>' +
+          Array.from({ length: 60 }, (_, row) => `<tr><td>SingleRow${row}</td></tr>`).join('') +
+          '</tbody></table><div class="footnote-content" data-footnote-id="f1"><p>SingleNote</p></div>',
+        geometry: LETTER, startType: 'nextPage'
+      }]
+    },
+    repeatableTokens: ['1']
   },
   {
     name: 'repeated-column-headers',
@@ -972,7 +989,8 @@ async function main() {
     }
     if (expected.repeatedHeaderToken) {
       const check = result.repeatedHeaderCheck
-      if (!check || check.expected < 2 || check.actual !== check.expected) {
+      if (!check || check.expected < 2 || check.actual !== check.expected ||
+          (expected.name === 'repeated-single-column-headers' && check.actual !== 3)) {
         fail(`${label}: repeated header counts do not match the actual column fragments: ${JSON.stringify(check)}`)
       } else ok(`${label}: ${check.actual} physical column headers verified in extracted PDF, all body tokens exact`)
     }

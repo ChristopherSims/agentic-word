@@ -32,7 +32,7 @@ import {
   isWordStoryRichModel, WORD_STORY_IMAGE_NODE, WORD_STORY_TABLE_NODE, type WordStoryImageMediaType
 } from './word-story-rich'
 import type { StoryCellProperties } from './word-story-cells'
-import { isWordParagraphFormat, type WordParagraphFormat } from './word-formatting'
+import { isWordParagraphFormat, wordFirstLineOffsetTwips, type WordParagraphFormat } from './word-formatting'
 import {
   planWordStoryTabLayout, wordStoryTabBarsAttribute, wordStoryTabPx, wordStoryTabStopsAttribute,
   WORD_STORY_TAB_LEADER_GLYPHS,
@@ -522,13 +522,14 @@ function renderTabLine(layout: WordStoryTabLayout, segments: TabSegment[], optio
   const bars = layout.bars.map(bar => `<span class="word-story-tab-bar" data-word-tab-bar="${wordStoryTabPx(bar.position)}"` +
     ` style="position:absolute;${options.rtl ? 'right' : 'left'}:${wordStoryTabPx(bar.position)}px;` +
     'top:0;bottom:0;width:1px;background-color:currentColor"></span>').join('')
-  return `<div class="word-story-tab-line" style="${style}"` +
+  // A div would implicitly close the enclosing paragraph and lose its indentation.
+  return `<span class="word-story-tab-line" style="${style}"` +
     ` data-word-tab-stops="${esc(wordStoryTabStopsAttribute(layout))}"` +
     ` data-word-tab-spans="${cells.reduce((total, cell) => total + cell.spans, 0)}"` +
     (layout.bars.length ? ` data-word-tab-bars="${wordStoryTabBarsAttribute(layout.bars)}"` : '') +
     (layout.defaultInterval !== undefined ? ` data-word-tab-default-interval="${wordStoryTabPx(layout.defaultInterval)}"` : '') +
     (options.rtl ? ' data-word-tab-rtl="true"' : '') +
-    `>${cells.map(cell => cell.html).join('')}${bars}</div>`
+    `>${cells.map(cell => cell.html).join('')}${bars}</span>`
 }
 
 function renderParagraph(block: Record<string, unknown>, state: PreviewState): string {
@@ -558,14 +559,12 @@ function renderParagraph(block: Record<string, unknown>, state: PreviewState): s
   const typed = format as WordParagraphFormat | null | undefined
   if (format != null && (!isWordParagraphFormat(format) || format.tabs?.some(stop => stop.leader === 'heavy'))) throw new Error('Invalid story paragraph formatting')
   const px = (value: number) => value / 15
-  // Spacing and block indents apply identically to plain and measured
-  // paragraphs; first-line/hanging indents, alignment and direction are
-  // emitted per path (the measured path places them per line).
+  // Spacing applies identically to plain and measured paragraphs; block
+  // indents are emitted once the path is known, because a measured hanging
+  // indent moves the paragraph's start edge (see below).
   if (typed) {
     if (typed.before !== undefined) css.push(`margin-top:${px(typed.before)}px`)
     if (typed.after !== undefined) css.push(`margin-bottom:${px(typed.after)}px`)
-    if (typed.left !== undefined) css.push(`margin-left:${px(typed.left)}px`)
-    if (typed.right !== undefined) css.push(`margin-right:${px(typed.right)}px`)
     if (typed.line !== undefined) {
       if (typed.lineRule === 'atLeast') css.push(`line-height:max(1em,${px(typed.line)}px)`)
       else css.push(`line-height:${typed.lineRule === 'exact' ? `${px(typed.line)}px` : typed.line / 240}`)
@@ -582,15 +581,20 @@ function renderParagraph(block: Record<string, unknown>, state: PreviewState): s
   }
   const lineSegments = lines.map(splitTabSegments)
   const rtl = !!typed?.bidi
+  // Word models `hanging` as a NEGATIVE first-line offset from the block
+  // indent (the first line is outdented), while `firstLine` is a positive
+  // offset; the two are mutually exclusive. Following lines sit at the block
+  // indent itself, never a hanging amount past it.
+  const firstLineOffset = wordFirstLineOffsetTwips(typed)
+  const blockStartTwips = rtl ? (typed?.right ?? 0) : (typed?.left ?? 0)
   // Modeled tab stops are margin-relative in Word; a line's text origin is
-  // the block indent plus its per-line first-line/hanging indent, so the
-  // stops a line consumes are those past its origin, re-expressed relative to
-  // it. A stop behind the origin is skipped exactly like a stop the text has
-  // already passed in Word.
+  // the block indent plus its own first-line offset, so the stops a line
+  // consumes are those past its origin, re-expressed relative to it. A stop
+  // behind the origin is skipped exactly like a stop the text has already
+  // passed in Word.
   const leaderFontSize = resolved?.style.fontSizePx === undefined ? {} : { leaderFontSizePx: resolved.style.fontSizePx }
   const layouts = lineSegments.map((segments, lineIndex) => {
-    const origin = (rtl ? (typed?.right ?? 0) : (typed?.left ?? 0)) +
-      (lineIndex === 0 ? (typed?.firstLine ?? 0) : (typed?.hanging ?? 0))
+    const origin = blockStartTwips + (lineIndex === 0 ? firstLineOffset : 0)
     const stops = (typed?.tabs ?? []).flatMap(stop => {
       // Heavy solid rules are supported only by the bounded body-tab path.
       if (stop.leader === 'heavy') throw new Error('Unsupported Word story tab leader')
@@ -611,6 +615,14 @@ function renderParagraph(block: Record<string, unknown>, state: PreviewState): s
     })
   })
   const measured = layouts.some(layout => layout !== null)
+  // The plain path expresses the first-line offset with `text-indent`, which
+  // may start outside the paragraph box. Measured lines are positioned one by
+  // one and the print fit gate refuses any line box that leaves the paragraph
+  // box, so a hanging outdent is carried by the paragraph's start margin and
+  // each line then carries only its own remainder.
+  const outdent = measured ? Math.min(0, firstLineOffset) : 0
+  if (typed?.left !== undefined || (!rtl && outdent)) css.push(`margin-left:${px((typed?.left ?? 0) + (rtl ? 0 : outdent))}px`)
+  if (typed?.right !== undefined || (rtl && outdent)) css.push(`margin-right:${px((typed?.right ?? 0) + (rtl ? outdent : 0))}px`)
   if (measured) {
     // A measured line is placed from exact margin-relative stop offsets, so
     // indents (block margins plus per-line first-line/hanging offsets) and
@@ -629,19 +641,20 @@ function renderParagraph(block: Record<string, unknown>, state: PreviewState): s
       rtl ? 'direction:rtl' : ''].filter(Boolean).join(';')
     const body = lines.map((line, lineIndex) => {
       const layout = layouts[lineIndex]
-      // Word: the first line carries `firstLine`, the following lines carry
-      // `hanging`; the block indent stays on the paragraph.
-      const indentTwips = lineIndex === 0 ? (typed?.firstLine ?? 0) : (typed?.hanging ?? 0)
+      // Word: the first line carries the signed first-line offset, every
+      // following line starts at the block indent; the block start margin
+      // already moved by any outdent.
+      const indentTwips = (lineIndex === 0 ? firstLineOffset : 0) - outdent
       if (layout) return renderTabLine(layout, lineSegments[lineIndex], { rtl, indentPx: px(indentTwips) })
       const indent = indentTwips ? ` style="margin-inline-start:${wordStoryTabPx(px(indentTwips))}px"` : ''
       const html = lineSegments[lineIndex].map(segment => segment.html).join('')
-      return `<div${indent}>${html || '<br/>'}</div>`
+      return `<span${indent}>${html || '<br/>'}</span>`
     }).join('')
     return `<p style="${pCss}"${dataset}>${body}</p>`
   }
   if (alignment != null) css.push(`text-align:${alignment}`)
   if (typed) {
-    if (typed.firstLine !== undefined || typed.hanging !== undefined) css.push(`text-indent:${px((typed.firstLine ?? 0) - (typed.hanging ?? 0))}px`)
+    if (typed.firstLine !== undefined || typed.hanging !== undefined) css.push(`text-indent:${px(firstLineOffset)}px`)
     if (typed.bidi) css.push('direction:rtl')
   }
   const segments = splitTabSegments(pieces)

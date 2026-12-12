@@ -10,7 +10,100 @@ vi.stubGlobal('localStorage', {
   clear: () => storage.clear()
 })
 const { useAppStore } = await import('../../src/renderer/store/app-store')
-const { captureDocumentSnapshot, saveDocumentFile } = await import('../../src/renderer/utils/document-persistence')
+const { captureDocumentSnapshot, saveDocumentFile, newDocument, openDocument, saveActiveDocument, scheduleAutoSave } = await import('../../src/renderer/utils/document-persistence')
+
+describe('document operations', () => {
+  const draft = '<p>draft</p>'
+  const path = 'C:/docs/report.docx'
+  const model = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'draft' }] }] }
+  function setup() {
+    const file = { saveFile: vi.fn().mockResolvedValue({ success: true }), saveDialog: vi.fn().mockResolvedValue(null), importDocx: vi.fn() }
+    Object.defineProperty(window, 'wordapp', { configurable: true, value: { file } })
+    useAppStore.setState({
+      autoSaveEnabled: true, vcsAutoCommitOnSave: false, editor: null, activeTabId: 'draft', currentFilePath: path,
+      documentContent: draft, isDirty: true, saveStatus: 'dirty',
+      docTabs: [{ id: 'draft', title: 'report.docx', documentId: 'report', content: draft, model, filePath: path, isDirty: true }]
+    })
+    return file
+  }
+
+  it('keeps dirty work across New and focuses the original when reopening a Windows path', async () => {
+    const file = setup()
+    newDocument()
+    expect(useAppStore.getState().getActiveDocumentId()).not.toBe('report')
+    await openDocument('c:\\DOCS\\report.docx')
+    expect(file.importDocx).not.toHaveBeenCalled()
+    expect(useAppStore.getState()).toMatchObject({ activeTabId: 'draft', documentContent: draft, isDirty: true })
+    expect(useAppStore.getState().docTabs).toHaveLength(2)
+  })
+
+  it('accepts and undoes the canonical proposal, refusing to replace newer work', () => {
+    setup()
+    const replacement = { type: 'doc', content: [{ type: 'paragraph' }] }
+    useAppStore.setState({ pendingChanges: [{ id: 'change', documentId: 'report', status: 'pending',
+      description: '', toolName: 'edit', args: {}, timestamp: 1, contentBefore: draft, modelBefore: model,
+      contentAfter: '<p></p>', modelAfter: replacement }] })
+    const state = useAppStore.getState()
+    state.acceptPendingChange('change')
+    expect(useAppStore.getState().docTabs[0]).toMatchObject({ content: '<p></p>', model: replacement, isDirty: true })
+    state.undoLastAcceptedChange()
+    expect(useAppStore.getState().docTabs[0]).toMatchObject({ content: draft, model })
+    useAppStore.setState({ pendingChanges: [{ ...useAppStore.getState().pendingChanges[0], status: 'pending' }] })
+    state.setDocumentContent('<p>newer</p>')
+    state.acceptPendingChange('change')
+    expect(useAppStore.getState().documentContent).toBe('<p>newer</p>')
+  })
+
+  it('does not mark cancelled, PDF or plain text exports as saved', async () => {
+    const file = setup()
+    expect(await saveActiveDocument('save-as')).toBe(false)
+    expect(await saveActiveDocument('save-as', 'out.pdf')).toBe(false)
+    expect(file.saveFile).not.toHaveBeenCalled()
+    expect(await saveActiveDocument('save-as', 'out.txt')).toBe(false)
+    expect(file.saveFile).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState()).toMatchObject({ isDirty: true, currentFilePath: path, printPreviewOpen: true })
+  })
+
+  it('coalesces autosaves and keeps model-only edits dirty during a write', async () => {
+    const file = setup()
+    let finish!: () => void
+    file.saveFile.mockImplementation(() => new Promise(resolve => { finish = () => resolve({ success: true }) }))
+    const first = saveActiveDocument('auto')
+    const second = saveActiveDocument('auto')
+    await Promise.resolve()
+    useAppStore.getState().setDocumentContent(draft, { ...model, attrs: { revision: 2 } })
+    finish()
+    await Promise.all([first, second])
+    expect(file.saveFile).toHaveBeenCalledTimes(1)
+    expect(useAppStore.getState().isDirty).toBe(true)
+  })
+
+  it('respects timer and blur preferences and unregisters both', async () => {
+    const file = setup()
+    vi.useFakeTimers()
+    const stop = scheduleAutoSave(10000, true)
+    try {
+      await vi.advanceTimersByTimeAsync(9999)
+      expect(file.saveFile).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      expect(file.saveFile).toHaveBeenCalledTimes(1)
+      useAppStore.getState().setDocumentContent('blur')
+      window.dispatchEvent(new Event('blur'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(file.saveFile).toHaveBeenCalledTimes(2)
+      stop()
+      const off = scheduleAutoSave(0, false)
+      useAppStore.getState().setDocumentContent('off')
+      window.dispatchEvent(new Event('blur'))
+      await vi.advanceTimersByTimeAsync(60000)
+      off()
+      expect(file.saveFile).toHaveBeenCalledTimes(2)
+    } finally {
+      stop()
+      vi.useRealTimers()
+    }
+  })
+})
 
 describe('structured save snapshot routing', () => {
   it('captures a detached tab model while the editor is unmounted and invalidates it on external HTML replacement', () => {

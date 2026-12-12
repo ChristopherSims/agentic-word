@@ -18,6 +18,13 @@ import { app, ipcMain, BrowserWindow } from 'electron'
 import { autoUpdater, CancellationToken } from 'electron-updater'
 import type { UpdateInfo } from 'electron-updater'
 
+declare const __LEXICON_VERSION__: string
+
+export function applicationVersion(): string {
+  // Direct launches of the compiled entry report Electron's version, not the app's.
+  return !app.isPackaged && typeof __LEXICON_VERSION__ === 'string' ? __LEXICON_VERSION__ : app.getVersion()
+}
+
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 interface GitHubRelease {
@@ -29,13 +36,23 @@ interface GitHubRelease {
   assets: Array<{ name: string; browser_download_url: string; size: number }>
 }
 
+export type UpdateCheckOutcome = 'update-available' | 'up-to-date' | 'failed'
+
 export interface UpdateCheckResult {
   available: boolean
+  /**
+   * Both `up-to-date` and `failed` leave `available` false, but only
+   * `up-to-date` is proof that the running build is the newest release. A
+   * failed check (offline, HTTP error, updater error) must stay
+   * distinguishable so the renderer never reports it as "latest version".
+   */
+  outcome: UpdateCheckOutcome
   currentVersion: string
   latestVersion: string
   releaseNotes: string
   downloadUrl?: string
   canInstall: boolean
+  error?: string
 }
 
 export type UpdatePhase =
@@ -75,6 +92,7 @@ export class AutoUpdateService {
     message: ''
   }
   private cancellationToken: CancellationToken | null = null
+  private initialCheckTimer: ReturnType<typeof setTimeout> | null = null
   private downloadedVersion: string | null = null
   private inFlightCheck: Promise<UpdateCheckResult> | null = null
   private wired = false
@@ -128,7 +146,7 @@ export class AutoUpdateService {
 
   private scheduleAutoCheck(): void {
     // Initial check after 10 seconds (let the app finish loading)
-    setTimeout(() => { void this.checkForUpdates() }, 10_000)
+    this.initialCheckTimer = setTimeout(() => { void this.checkForUpdates() }, 10_000)
 
     this.checkTimer = setInterval(() => {
       void this.checkForUpdates()
@@ -150,7 +168,7 @@ export class AutoUpdateService {
   }
 
   private async runCheck(): Promise<UpdateCheckResult> {
-    const currentVersion = app.getVersion()
+    const currentVersion = applicationVersion()
 
     if (!this.canAutoUpdate()) {
       return this.checkViaGitHubApi(currentVersion)
@@ -161,21 +179,17 @@ export class AutoUpdateService {
 
     try {
       const result = await autoUpdater.checkForUpdates()
-      const latestVersion = result?.updateInfo?.version ?? currentVersion
+      const latestVersion = result?.updateInfo?.version
+      if (!latestVersion) throw new Error('Update service returned no release information')
 
       if (!this.isNewer(latestVersion, currentVersion)) {
         this.setProgress('not-available', 100, 'Up to date')
-        return {
-          available: false,
-          currentVersion,
-          latestVersion: currentVersion,
-          releaseNotes: '',
-          canInstall: true
-        }
+        return this.upToDate(currentVersion, true)
       }
 
       return {
         available: true,
+        outcome: 'update-available',
         currentVersion,
         latestVersion,
         releaseNotes: this.releaseNotesToString(result?.updateInfo),
@@ -186,13 +200,7 @@ export class AutoUpdateService {
       const message = (err as Error).message
       console.error('[AutoUpdate] Check failed:', message)
       this.setProgress('error', 0, 'Update check failed', message)
-      return {
-        available: false,
-        currentVersion,
-        latestVersion: currentVersion,
-        releaseNotes: '',
-        canInstall: true
-      }
+      return this.checkFailed(currentVersion, message, true)
     }
   }
 
@@ -303,18 +311,21 @@ export class AutoUpdateService {
       )
 
       if (!resp.ok) {
-        console.error(`[AutoUpdate] GitHub API returned ${resp.status}`)
-        return this.notAvailable(currentVersion)
+        const detail = `GitHub API returned ${resp.status}`
+        console.error(`[AutoUpdate] ${detail}`)
+        this.setProgress('error', 0, 'Update check failed', detail)
+        return this.checkFailed(currentVersion, detail)
       }
 
       const release = (await resp.json()) as GitHubRelease
       if (release.draft || release.prerelease) {
-        return this.notAvailable(currentVersion)
+        return this.upToDate(currentVersion)
       }
 
       const latestVersion = release.tag_name.replace(/^v/, '')
       if (!this.isNewer(latestVersion, currentVersion)) {
-        return this.notAvailable(currentVersion)
+        this.setProgress('not-available', 100, 'Up to date')
+        return this.upToDate(currentVersion)
       }
 
       this.currentWindow?.webContents.send('update-available', {
@@ -326,6 +337,7 @@ export class AutoUpdateService {
 
       return {
         available: true,
+        outcome: 'update-available',
         currentVersion,
         latestVersion,
         releaseNotes: release.body,
@@ -333,20 +345,35 @@ export class AutoUpdateService {
         canInstall: false
       }
     } catch (err) {
-      console.error('[AutoUpdate] Check failed:', err)
-      return this.notAvailable(currentVersion)
+      const message = (err as Error).message || String(err)
+      console.error('[AutoUpdate] Check failed:', message)
+      this.setProgress('error', 0, 'Update check failed', message)
+      return this.checkFailed(currentVersion, message)
     }
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────
 
-  private notAvailable(currentVersion: string): UpdateCheckResult {
+  private upToDate(currentVersion: string, canInstall = this.canAutoUpdate()): UpdateCheckResult {
     return {
       available: false,
+      outcome: 'up-to-date',
       currentVersion,
       latestVersion: currentVersion,
       releaseNotes: '',
-      canInstall: this.canAutoUpdate()
+      canInstall
+    }
+  }
+
+  private checkFailed(currentVersion: string, error: string, canInstall = this.canAutoUpdate()): UpdateCheckResult {
+    return {
+      available: false,
+      outcome: 'failed',
+      currentVersion,
+      latestVersion: currentVersion,
+      releaseNotes: '',
+      canInstall,
+      error
     }
   }
 
@@ -395,6 +422,10 @@ export class AutoUpdateService {
   // ── Cleanup ──────────────────────────────────────────────────────────────
 
   destroy(): void {
+    if (this.initialCheckTimer) {
+      clearTimeout(this.initialCheckTimer)
+      this.initialCheckTimer = null
+    }
     if (this.checkTimer) {
       clearInterval(this.checkTimer)
       this.checkTimer = null

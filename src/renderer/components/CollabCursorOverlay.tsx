@@ -1,4 +1,4 @@
-import React, { useEffect, useState, type FC } from 'react'
+import React, { useLayoutEffect, useRef, useState, type FC } from 'react'
 import { type Editor } from '@tiptap/react'
 
 interface CursorInfo {
@@ -22,28 +22,29 @@ interface CursorCoords {
 /** Renders remote collaborator cursor positions and selections as SVG-style overlays. */
 export const CollabCursorOverlay: FC<{ editor: Editor; cursors: CursorInfo[] }> = ({ editor, cursors }) => {
   const [coords, setCoords] = useState<CursorCoords[]>([])
+  const overlay = useRef<HTMLDivElement>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const updateCoords = () => {
-      const editorEl = document.querySelector('.tiptap')
-      if (!editorEl) return
-      const editorRect = editorEl.getBoundingClientRect()
+      if (editor.isDestroyed || !overlay.current) return
+      // The centered page and the absolute overlay have different viewport origins.
+      const origin = overlay.current.getBoundingClientRect()
       const view = editor.view
       const newCoords: CursorCoords[] = []
 
       for (const c of cursors) {
         // coordsAtPos can throw if position is out of range or view is transitioning
         try {
-          const pos = Math.min(c.position, view.state.doc.content.size - 1)
+          const pos = Math.max(0, Math.min(c.position, view.state.doc.content.size))
           const domPos = view.coordsAtPos(pos)
           newCoords.push({
             id: c.id,
             name: c.name,
             color: c.color,
-            left: domPos.left - editorRect.left,
-            top: domPos.top - editorRect.top,
+            left: domPos.left - origin.left,
+            top: domPos.top - origin.top,
             ...(c.selection ? {
-              selLeft: view.coordsAtPos(c.selection.from).left - editorRect.left,
+              selLeft: view.coordsAtPos(c.selection.from).left - origin.left,
               selWidth: view.coordsAtPos(c.selection.to).left - view.coordsAtPos(c.selection.from).left,
             } : {}),
           })
@@ -57,7 +58,7 @@ export const CollabCursorOverlay: FC<{ editor: Editor; cursors: CursorInfo[] }> 
   }, [editor, cursors])
 
   return (
-    <div className="collab-cursors-overlay" style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, pointerEvents: 'none', overflow: 'hidden', zIndex: 1 }}>
+    <div ref={overlay} className="collab-cursors-overlay" style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, pointerEvents: 'none', zIndex: 1 }}>
       {coords.map((c) => (
         <div key={c.id}>
           {c.selWidth !== undefined && c.selLeft !== undefined && c.selWidth > 0 && (

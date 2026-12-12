@@ -106,6 +106,18 @@ describe('chunkBlocks (§7.1 ~300–700 token chunks with overlap)', () => {
     expect(chunks[1].headingPath).toEqual(['Two'])
     expect(chunks[0].text).toContain('# One')
   })
+
+  it('preserves every character of an oversized block across bounded chunks', () => {
+    const paragraph = `begin-${'x'.repeat(10_000)}-end`
+    const chunks = chunkBlocks(extractBlocks(`<h1>Long</h1><p>${paragraph}</p>`))
+
+    expect(chunks.length).toBeGreaterThan(1)
+    expect(chunks.map((chunk) => chunk.text).join('')).toBe(`# Long\n${paragraph}`)
+    expect(chunks.every((chunk) => chunk.text.length <= 2800)).toBe(true)
+    expect(chunks.every((chunk) => chunk.startBlock === 0 && chunk.endBlock === 1)).toBe(true)
+    expect(chunks.every((chunk) => chunk.headingPath.join(' > ') === 'Long')).toBe(true)
+    expect(chunks.every((chunk) => chunk.hash === contentHash(chunk.text))).toBe(true)
+  })
 })
 
 describe('rankChunks (§7.2 FTS ranking, no embeddings)', () => {

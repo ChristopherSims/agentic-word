@@ -178,16 +178,154 @@ export interface RustAnalysisResult {
   stats: { wordCount: number; charCount: number; sentenceCount: number; paragraphCount: number }
 }
 
+export interface RustDocStats {
+  fleschKincaid: number
+  avgSentenceLen: number
+  paragraphCount: number
+  readingTimeMin: number
+  sentenceCount: number
+  syllableCount: number
+}
+
+type UnknownRecord = Record<string, unknown>
+
+function asRecord(value: unknown): UnknownRecord | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as UnknownRecord : null
+}
+
+// napi reports object fields in camelCase; the snake_case names keep older
+// builds of the addon readable without turning their values into NaN.
+function readNumber(record: UnknownRecord | null, keys: readonly string[]): number | null {
+  if (!record) return null
+  for (const key of keys) {
+    const value = record[key]
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+  }
+  return null
+}
+
+function readCount(record: UnknownRecord | null, keys: readonly string[]): number | null {
+  const value = readNumber(record, keys)
+  return value === null ? null : Math.max(0, Math.round(value))
+}
+
+function roundOneDecimal(value: number): number {
+  return Number.isFinite(value) ? Math.round(value * 10) / 10 : 0
+}
+
+function describeTone(tone: UnknownRecord | null): string {
+  const formality = readNumber(tone, ['formalityScore', 'formality_score']) ?? 0
+  const sentiment = readNumber(tone, ['sentimentScore', 'sentiment_score']) ?? 0
+  if (sentiment <= -0.2) return 'critical'
+  if (sentiment >= 0.2) return 'positive'
+  // Formality is a percentage share of formal markers in the document.
+  return formality >= 5 ? 'formal' : 'neutral'
+}
+
+function readKeywordWords(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  const words: string[] = []
+  for (const entry of raw) {
+    const word = typeof entry === 'string' ? entry : asRecord(entry)?.word
+    if (typeof word === 'string' && word.trim().length > 0) words.push(word.trim())
+  }
+  return words
+}
+
+/**
+ * Map the addon's `AnalysisResult` onto the contract callers code against.
+ * Returns null when the payload carries no usable statistics so callers can
+ * use their TypeScript implementation instead of displaying zeros or NaN.
+ */
+export function normalizeAnalysisResult(raw: unknown): RustAnalysisResult | null {
+  let payload = raw
+  if (typeof payload === 'string') {
+    try { payload = JSON.parse(payload) } catch { return null }
+  }
+
+  const result = asRecord(payload)
+  const stats = asRecord(result?.stats)
+  const wordCount = readCount(stats, ['wordCount', 'word_count'])
+  const charCount = readCount(stats, ['charCount', 'char_count'])
+  const sentenceCount = readCount(stats, ['sentenceCount', 'sentence_count'])
+  const paragraphCount = readCount(stats, ['paragraphCount', 'paragraph_count'])
+  if (wordCount === null || charCount === null || sentenceCount === null || paragraphCount === null) return null
+
+  const grade = readNumber(asRecord(result?.readability), ['fleschKincaidGrade', 'flesch_kincaid_grade'])
+
+  return {
+    readabilityScore: grade === null ? 0 : Math.max(0, grade),
+    tone: describeTone(asRecord(result?.tone)),
+    keywords: readKeywordWords(result?.keywords),
+    stats: { wordCount, charCount, sentenceCount, paragraphCount },
+  }
+}
+
 export function analyzeDocument(pmJson: string): RustAnalysisResult | null {
   const core = getRustCore()
   if (core) {
     try {
-      const raw = core.analyzeDocument(pmJson)
-      if (typeof raw === 'string') return JSON.parse(raw)
-      return raw
+      return normalizeAnalysisResult(core.analyzeDocument(pmJson))
     } catch { /* fall through */ }
   }
   return null
+}
+
+// ─── HTML Analysis Input ───
+
+function decodeCodePoint(code: number): string {
+  return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : ''
+}
+
+function decodeHtmlText(html: string): string {
+  return html
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_match, hex: string) => decodeCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_match, digits: string) => decodeCodePoint(parseInt(digits, 10)))
+    .replace(/&amp;/gi, '&')
+}
+
+/**
+ * Build the ProseMirror payload analysis expects. Block boundaries are kept as
+ * separate paragraphs because the addon derives `paragraphCount` from them and
+ * extracted text can no longer express them afterwards.
+ */
+export function analysisPmJsonFromHtml(html: string): string {
+  const blocks = (typeof html === 'string' ? html : '')
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, ' ')
+    .split(/<\/p\s*>|<\/h[1-6]\s*>|<\/li\s*>|<\/pre\s*>|<\/blockquote\s*>|<\/td\s*>|<\/th\s*>/i)
+    .map(decodeHtmlText)
+    .map((block) => block.replace(/\s+/g, ' ').trim())
+    .filter((block) => block.length > 0)
+
+  return JSON.stringify({
+    type: 'doc',
+    content: blocks.map((text) => ({ type: 'paragraph', content: [{ type: 'text', text }] }))
+  })
+}
+
+export function analyzeHtmlDocument(html: string): RustAnalysisResult | null {
+  return analyzeDocument(analysisPmJsonFromHtml(html))
+}
+
+/** Shape the `doc-stats` IPC handler returns to the renderer. */
+export function toDocStats(result: RustAnalysisResult): RustDocStats {
+  const { stats } = result
+  return {
+    fleschKincaid: roundOneDecimal(result.readabilityScore),
+    avgSentenceLen: roundOneDecimal(stats.wordCount / Math.max(stats.sentenceCount, 1)),
+    paragraphCount: stats.paragraphCount,
+    readingTimeMin: stats.wordCount > 0 ? roundOneDecimal(Math.max(stats.wordCount / 200, 0.1)) : 0,
+    sentenceCount: stats.sentenceCount,
+    syllableCount: 0 // The addon reports no syllable total.
+  }
 }
 
 // ─── Search Proxy ───

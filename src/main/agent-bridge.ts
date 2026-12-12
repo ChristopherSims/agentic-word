@@ -31,6 +31,18 @@ interface ChatCompletionResponse {
   }>
 }
 
+/**
+ * Terminal payload of the native reactor's `done` event. `status` distinguishes
+ * a completed chain from a cancelled or failed one; `fullContent` is cumulative
+ * for the whole chain, never just the last tool turn.
+ */
+interface ReactorTerminalData {
+  fullContent?: string | null
+  chainComplete?: boolean
+  status?: 'complete' | 'cancelled' | 'failed'
+  error?: string
+}
+
 // Hermes Agent ACP-compatible tool interface
 // Tools are described in the format Hermes expects for tool registration
 
@@ -76,6 +88,7 @@ import { memoryEngineAvailability } from './memory/engine-availability'
 import { resolveModelLimits, checkTokenBudget } from './memory/model-budget'
 import { RequestGateway } from './ai/request-gateway'
 import { NativeProviderAdapter } from './ai/provider-adapter'
+import { reactorSupportsProvider } from './ai/reactor-routing'
 import { atomicWriteFile, atomicWriteFileSync } from './atomic-file'
 import type { AgentDocumentContext } from '../shared/agent-document-context'
 import { validateAgentDocumentContext } from './agent-document-context'
@@ -495,7 +508,7 @@ export class AgentBridge {
     }
   }
 
-  async handleChatStream(messages: Array<{ role: string; content: string }>, context?: { documentContent?: string; currentBranch?: string; selection?: string; storyboardContent?: string; currentFilePath?: string; documentId?: string; cursorContext?: string; protectedDocument?: boolean; sessionId?: string; streamToDocument?: boolean; skill?: string }, rendererId?: number): Promise<void> {
+  async handleChatStream(messages: Array<{ role: string; content: string }>, context?: { documentContent?: string; currentBranch?: string; selection?: string; storyboardContent?: string; currentFilePath?: string; documentId?: string; cursorContext?: string; protectedDocument?: boolean; sessionId?: string; streamToDocument?: boolean; skill?: string }, rendererId?: number, userMessageRecorded = false): Promise<void> {
     // §11 boundary 7: remote inference requires consent (local endpoints exempt).
     if (!this.remoteInferenceAllowed()) {
       this.send('agent-stream-error', { error: 'Remote inference is disabled in Privacy settings (consent boundary 7). Only local endpoints are allowed.' })
@@ -521,6 +534,9 @@ export class AgentBridge {
       // The session/projection key comes from the request when supplied, so a
       // concurrent session change cannot redirect this run's retention (R12).
       const runProjectionKey = currentChatRequest() ? context?.sessionId ?? null : context?.sessionId || this._currentProjectionKey
+      if (!userMessageRecorded) {
+        this.recordSessionMessage(runDocumentId, 'user', messages[messages.length - 1]?.content || '', runProjectionKey)
+      }
 
       // Delegate to Rust reactor when available (skip for Ollama native format).
       // memory.md §8.5: the reactor manages its own multi-turn loop and only
@@ -529,9 +545,12 @@ export class AgentBridge {
       // rebuild hook exists, memory-enabled runs (Mnesis sidecar on) route
       // through the TS path, and the run is disclosed as such in the inspector.
     const bypassRustForMemory = !!this.config.mnesisEnabled
-    if (isRustAvailable() && !this.ollamaFormat && !bypassRustForMemory) {
-      await this.handleChatStreamViaRustReactor(messages, context, rendererId)
-      return
+    // The reactor only speaks the OpenAI-compatible protocol; provider-native
+    // protocols (Anthropic, Gemini) stay on the TypeScript adapters.
+    const reactorSupported = reactorSupportsProvider(this.config.providerId, this.config.endpoint)
+    if (isRustAvailable() && !this.ollamaFormat && !bypassRustForMemory && reactorSupported) {
+      if (await this.handleChatStreamViaRustReactor(messages, context, rendererId)) return
+      console.warn('[AgentBridge] Rust reactor unavailable — continuing on the TypeScript provider path')
     }
 
     // Check if endpoint is configured
@@ -938,7 +957,7 @@ export class AgentBridge {
         // restart. Auto-creates the session the first time a document is
         // chatted with — previously turns only landed in the memory projection
         // and the Sessions tab stayed empty unless created manually.
-        this.recordTurnToSession(runDocumentId, userMsg, fullContent, runProjectionKey)
+        runWithScope(chatRun.scope, () => this.recordSessionMessage(runDocumentId, 'assistant', fullContent, runProjectionKey))
         if (userMsg.length >= 20 && this.permissions.memory && this.memoryAllowedForRun(runDocumentId, runProtected)) {
           this.autoExtractPreferences(userMsg, fullContent, runDocumentId).catch(() => {})
           this.autoClusterCorrections(runDocumentId).catch(() => {})
@@ -967,18 +986,16 @@ export class AgentBridge {
   // ─── Rust Reactor Polling Loop ───
   // Delegates the full conversation loop to the native Rust reactor.
   // TS polls for events and executes tools when the reactor requests them.
+  // Returns false when the reactor cannot serve this run, so the caller can
+  // continue on the TypeScript provider path.
 
   private async handleChatStreamViaRustReactor(
     messages: Array<{ role: string; content: string }>,
     context?: { documentContent?: string; currentBranch?: string; selection?: string; cursorContext?: string; storyboardContent?: string; currentFilePath?: string; documentId?: string; sessionId?: string; streamToDocument?: boolean; skill?: string },
     rendererId?: number
-  ): Promise<void> {
-    if (!this.config.endpoint) {
-      this.send('agent-stream-error', {
-        error: 'AI Endpoint Not Configured. Please configure your AI provider in Settings > Agent tab.'
-      })
-      return
-    }
+  ): Promise<boolean> {
+    if (!this.config.endpoint) return false
+    if (!reactorSupportsProvider(this.config.providerId, this.config.endpoint)) return false
 
     const toolDefs = this.listTools()
 
@@ -1084,11 +1101,9 @@ export class AgentBridge {
     )
 
     if (!convId) {
-      console.warn('[AgentBridge] Rust reactor failed to start — falling back to TS')
-      // Re-call handleChatStream but without the Rust check (fallback handled at call site)
-      this.send('agent-stream-error', { error: 'Rust conversation reactor failed to initialize' })
-      this.send('agent-stream-done', { fullContent: '', toolCalls: [], chainComplete: false })
-      return
+      // No native conversation was created. Returning false lets the normal
+      // TypeScript path serve the request instead of reporting a failure.
+      return false
     }
 
     // Per-run abort controller for cancellation (updates-2.md §B)
@@ -1107,6 +1122,10 @@ export class AgentBridge {
 
     // Add a 'resolved' flag to prevent double-resolve on race conditions
     let resolved = false
+    // Mirrors what the user has already been shown; used when the reactor's
+    // terminal event is unavailable so displayed and retained text agree.
+    let streamedContent = ''
+    let sawErrorEvent = false
 
     try {
       await new Promise<void>((resolve) => {
@@ -1119,7 +1138,9 @@ export class AgentBridge {
           if (signal.aborted) {
             aiAbortConversation(convId)
             clearInterval(interval)
-            this.send('agent-stream-done', { fullContent: '', toolCalls: [], chainComplete: false })
+            // Keep the already streamed text: an empty fullContent would be
+            // treated as "keep what was shown", so send the mirror explicitly.
+            this.send('agent-stream-done', { fullContent: streamedContent, toolCalls: [], chainComplete: false, aborted: true })
             resolved = true
             resolve()
             return
@@ -1130,7 +1151,7 @@ export class AgentBridge {
             aiAbortConversation(convId)
             clearInterval(interval)
             this.send('agent-stream-error', { error: 'Conversation timed out' })
-            this.send('agent-stream-done', { fullContent: '', toolCalls: [], chainComplete: false })
+            this.send('agent-stream-done', { fullContent: streamedContent, toolCalls: [], chainComplete: false })
             resolved = true
             resolve()
             return
@@ -1142,7 +1163,7 @@ export class AgentBridge {
             // Rust not available anymore
             clearInterval(interval)
             this.send('agent-stream-error', { error: 'Rust reactor disconnected' })
-            this.send('agent-stream-done', { fullContent: '', toolCalls: [], chainComplete: false })
+            this.send('agent-stream-done', { fullContent: streamedContent, toolCalls: [], chainComplete: false })
             resolved = true
             resolve()
             return
@@ -1157,6 +1178,7 @@ export class AgentBridge {
           switch (event.type) {
             case 'token': {
               const token = String(event.data)
+              streamedContent += token
               this.send('agent-stream-token', { token })
               break
             }
@@ -1193,37 +1215,57 @@ export class AgentBridge {
 
             case 'done': {
               clearInterval(interval)
-              const data = event.data as { fullContent?: string; chainComplete?: boolean }
-              this.send('agent-stream-done', {
-                fullContent: data.fullContent || '',
-                toolCalls: [],
-                chainComplete: !!data.chainComplete,
-              })
               resolved = true
+              const data = (event.data && typeof event.data === 'object' ? event.data : {}) as ReactorTerminalData
+              // Older native builds omit `status`; chainComplete is the legacy
+              // signal, and anything incomplete is reported as a failure rather
+              // than a successful final answer.
+              const status = data.status ?? (data.chainComplete ? 'complete' : 'failed')
+              // One final-response contract: the terminal event carries the
+              // cumulative text for the whole chain, so it is used as-is for
+              // display and retention. The local mirror is only a fallback for a
+              // missing/empty payload (e.g. cancellation before the first token).
+              const finalContent = typeof data.fullContent === 'string' && data.fullContent.length > 0
+                ? data.fullContent
+                : streamedContent
+              if (status === 'failed' && !sawErrorEvent) {
+                this.send('agent-stream-error', { error: data.error || 'The AI conversation ended before it completed' })
+              }
+              this.send('agent-stream-done', {
+                fullContent: finalContent,
+                toolCalls: [],
+                chainComplete: status === 'complete',
+                ...(status === 'cancelled' ? { aborted: true } : {}),
+              })
               // Persist the completed turn to the chat session (Sessions tab)
-              // so it survives restart — parity with the TS path. A 'done'
-              // event racing a cancellation must not retain the turn.
-              if (!signal.aborted) {
-                const turnUser = [...messages].reverse().find((m) => m.role === 'user')?.content ?? ''
-                const turnAssistant = data.fullContent || ''
-                await runWithScope(reactorRun.scope, () => this.recordTurnToSession(
-                  context?.documentId || context?.currentFilePath || 'default',
-                  turnUser,
-                  turnAssistant
-                ))
+              // so it survives restart — parity with the TS path. A cancelled or
+              // failed terminal, or a done racing a cancellation, retains
+              // nothing beyond the user prompt.
+              if (!signal.aborted && status === 'complete' && finalContent.trim()) {
+                try {
+                  await runWithScope(reactorRun.scope, () => this.recordSessionMessage(
+                    context?.documentId || context?.currentFilePath || 'default',
+                    'assistant',
+                    finalContent
+                  ))
+                } catch (error) {
+                  // Retention is best-effort: a storage failure must not emit a
+                  // second terminal event for this run.
+                  console.warn('[AgentBridge/Rust] Failed to retain the completed turn:', (error as Error).message)
+                }
               }
               resolve()
               return
             }
 
             case 'error': {
+              // Non-terminal diagnostic: the reactor always follows an error
+              // with its terminal 'done', which reports the outcome and partial
+              // text exactly once. Keep polling for it.
+              sawErrorEvent = true
               const errMsg = String(event.data)
               console.error('[AgentBridge/Rust] Reactor error:', errMsg)
               this.send('agent-stream-error', { error: errMsg })
-              aiAbortConversation(convId)
-              clearInterval(interval)
-              resolved = true
-              resolve()
               break
             }
           }
@@ -1231,6 +1273,7 @@ export class AgentBridge {
             aiAbortConversation(convId)
             clearInterval(interval)
             this.send('agent-stream-error', { error: (error as Error).message })
+            this.send('agent-stream-done', { fullContent: streamedContent, toolCalls: [], chainComplete: false })
             resolved = true
             resolve()
           } finally {
@@ -1242,6 +1285,7 @@ export class AgentBridge {
       if (context?.sessionId) this.sessionLifecycle.release(reactorRun.runId, context.sessionId)
       this.runs.end(reactorRun.runId)
     }
+    return true
   }
 
   /**
@@ -1253,7 +1297,7 @@ export class AgentBridge {
     const runProtected = this.currentDocumentProtected()
     const projectionKey = currentRunScope()?.sessionId || null
     this.recordTurn(documentId, userMessage, assistantContent, { protected: runProtected, projectionKey })
-    this.recordTurnToSession(documentId, userMessage, assistantContent, projectionKey)
+    this.recordSessionMessage(documentId, 'assistant', assistantContent, projectionKey)
     if (userMessage.length >= 20 && this.permissions.memory && this.memoryAllowedForRun(documentId, runProtected)) {
       this.autoExtractPreferences(userMessage, assistantContent, documentId).catch(() => {})
       this.autoClusterCorrections(documentId).catch(() => {})
@@ -2502,18 +2546,15 @@ export class AgentBridge {
   }
 
   /**
-   * Persist a completed turn to the document's chat session (Sessions tab).
-   * Auto-creates the session when absent so chats survive restart without a
-   * manual "New Session" click. Retention consent/protected-document rules are
-   * enforced by addSessionMessage (messages stay ephemeral when disallowed).
+   * Record one chat message, auto-creating its session when absent. Retention
+   * consent/protected-document rules are enforced by addSessionMessage.
    */
-  private recordTurnToSession(documentId: string, userMessage: string, assistantResponse: string, projectionKey?: string | null): void {
-    if (!assistantResponse.trim() && !userMessage.trim()) return
+  private recordSessionMessage(documentId: string, role: 'user' | 'assistant', content: string, projectionKey?: string | null): void {
+    if (!content.trim()) return
     const scope = currentRunScope()
     const sessionKey = projectionKey || scope?.sessionId || `${documentId}:Default`
     this.ensureDefaultSession(documentId, sessionKey)
-    if (userMessage.trim()) this.addSessionMessage(sessionKey, 'user', userMessage)
-    if (assistantResponse.trim()) this.addSessionMessage(sessionKey, 'assistant', assistantResponse)
+    this.addSessionMessage(sessionKey, role, content)
   }
 
   /** True when a document's sessions may be written to retained storage. */
@@ -3441,11 +3482,12 @@ export class AgentBridge {
     const context = structuredClone(input)
     const capturedMessages = structuredClone(messages)
     try {
+      this.recordSessionMessage(context.documentId, 'user', capturedMessages[capturedMessages.length - 1]?.content || '', context.sessionId ?? null)
       await this.executeScopedCompletion(context, rendererId, async () => {
         const rootScope = currentRunScope()!
         await authorize?.()
         if (this.runs.scopeOf(rootScope.runId) !== rootScope || this.runs.signalFor(rootScope.runId)?.aborted) throw new Error('Chat cancelled before dispatch')
-        return withChatRequest({ requestId: context.requestId!, rootScope }, () => this.handleChatStream(capturedMessages, context, rendererId))
+        return withChatRequest({ requestId: context.requestId!, rootScope }, () => this.handleChatStream(capturedMessages, context, rendererId, true))
       })
     } catch (error) {
       this.send('agent-stream-error', { chatRequestId: context.requestId, documentId: context.documentId, sessionId: context.sessionId ?? '', error: (error as Error).message })

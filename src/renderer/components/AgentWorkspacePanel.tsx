@@ -511,8 +511,8 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
     stickToBottomRef.current = true // sending implies the user wants to follow the reply
     const userMsg = input.trim(); setInput('')
     addChatMessage({ id: crypto.randomUUID(), role: 'user' as const, content: userMsg, timestamp: Date.now() })
-    // Auto-create a session for this document on first chat so the turn is
-    // retained (the main process also records completed turns to the session).
+    // Auto-create a session for this document on first chat. Main records the
+    // accepted prompt immediately and the assistant only after completion.
     let activeSessionId = useAppStore.getState().agentActiveSessionId
     try {
     if (!activeSessionId) {
@@ -532,7 +532,6 @@ export const AgentWorkspacePanel: FC<{ embedded?: boolean }> = ({ embedded = fal
       if (isSessionScopeCurrent(sessionScope)) addChatErrorMessage(`Session error: ${(error as Error).message}`)
       return
     }
-    if (activeSessionId) window.wordapp?.agent.sessionAddMessage(activeSessionId, 'user', userMsg).catch(() => {})
     const assistantId = crypto.randomUUID()
     addChatMessage({ id: assistantId, role: 'assistant' as const, content: '', streaming: true, timestamp: Date.now() })
     setChatStreamingId(assistantId); setChatLoading(true)

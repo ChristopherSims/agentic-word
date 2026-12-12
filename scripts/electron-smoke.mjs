@@ -34,7 +34,7 @@ function ok(msg) {
 }
 
 function findPackagedExecutable(explicit) {
-  const roots = explicit ? [resolve(explicit)] : ['dist/win-unpacked', 'dist/mac', 'dist/linux-unpacked']
+  const roots = explicit ? [resolve(explicit)] : ['dist/win-unpacked', 'dist/mac', 'dist/mac-arm64', 'dist/mac-x64', 'dist/linux-unpacked']
   const names = ['Lexicon.exe', 'Lexicon.app/Contents/MacOS/Lexicon', 'lexicon']
   for (const root of roots) {
     if (!existsSync(root)) continue
@@ -88,6 +88,17 @@ async function main() {
   let app
   try {
     app = await electron.launch({ executablePath, args, env, timeout: TIMEOUT })
+  } catch (err) {
+    try { rmSync(userData, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }) } catch { /* held briefly */ }
+    if (SOFT) {
+      console.log(`… packaged Electron smoke skipped because Electron could not launch: ${err.message}`)
+      return
+    }
+    fail(`packaged Electron launch failed: ${err.message}`)
+    return
+  }
+
+  try {
     const actualUserData = await app.evaluate(({ app }) => app.getPath('userData'))
     if (actualUserData !== userData) throw new Error('This build does not support isolated smoke-test userData; refusing to test its default profile')
     const page = await app.firstWindow({ timeout: TIMEOUT })
@@ -117,11 +128,6 @@ async function main() {
     await page.evaluate((restore) => window.wordapp.agent.consentSet(restore), before)
     ok('consent get → set round-trip (restored)')
   } catch (err) {
-    if (SOFT) {
-      console.log(`… packaged Electron smoke skipped: ${err.message}`)
-      process.exitCode = 0
-      return
-    }
     fail(`packaged Electron smoke failed: ${err.message}`)
   } finally {
     try { await app?.close() } catch { /* already gone */ }

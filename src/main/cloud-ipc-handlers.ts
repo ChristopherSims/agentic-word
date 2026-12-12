@@ -243,9 +243,9 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
   /**
    * Backup: Get all backups
    */
-  ipcMain.handle('cloud:backup-list', async (_event, documentTitle: string) => {
+  ipcMain.handle('cloud:backup-list', async (_event, documentId: string) => {
     try {
-      const backups = backupService.getBackups(documentTitle)
+      const backups = backupService.getBackups(documentId)
       return { success: true, backups }
     } catch (error) {
       return { success: false, error: (error as Error).message, backups: [] }
@@ -255,9 +255,9 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
   /**
    * Backup: Restore backup
    */
-  ipcMain.handle('cloud:backup-restore', async (_event, documentTitle: string, backupId: string) => {
+  ipcMain.handle('cloud:backup-restore', async (_event, documentId: string, backupId: string) => {
     try {
-      const backup = backupService.restoreBackup(documentTitle, backupId)
+      const backup = backupService.restoreBackup(documentId, backupId)
       if (!backup) return { success: false, error: 'Backup not found' }
       return { success: true, backup }
     } catch (error) {
@@ -268,9 +268,11 @@ export function registerCloudIpcHandlers(mainWindow: BrowserWindow): void {
   /**
    * Backup: Delete backup
    */
-  ipcMain.handle('cloud:backup-delete', async (_event, documentTitle: string, backupId: string) => {
+  ipcMain.handle('cloud:backup-delete', async (_event, documentId: string, backupId: string) => {
     try {
-      backupService.deleteBackup(documentTitle, backupId)
+      if (!backupService.deleteBackup(documentId, backupId)) {
+        return { success: false, error: 'Backup not found' }
+      }
       return { success: true }
     } catch (error) {
       return { success: false, error: (error as Error).message }

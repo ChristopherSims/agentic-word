@@ -20,6 +20,12 @@ export const CollabPanel: FC = () => {
 
   const serverUrl = `ws://localhost:${collabMcpPort || 12345}`
 
+  useEffect(() => {
+    if (collabConnected && collabRoomCode) {
+      useAppStore.getState().addToast('success', `Connected to room ${collabRoomCode}`)
+    }
+  }, [collabConnected, collabRoomCode])
+
   const handleStartServer = async () => {
     const result = await window.wordapp?.collab.start(collabMcpPort || 12345) as CollabStartResult | undefined
     if (result?.success) {
@@ -27,6 +33,7 @@ export const CollabPanel: FC = () => {
     } else {
       useAppStore.getState().addToast('error', `Failed to start server: ${result?.error || 'unknown error'}`)
     }
+    return result?.success
   }
 
   const handleStopServer = async () => {
@@ -36,30 +43,30 @@ export const CollabPanel: FC = () => {
   }
 
   const handleShare = async () => {
-    // Ensure server is running
+    const { activeTabId, editor } = useAppStore.getState()
     const status = await window.wordapp?.collab.status() as CollabStatusResult | undefined
     if (!status?.running) {
-      await handleStartServer()
+      if (!await handleStartServer()) return
     }
     const result = await window.wordapp?.collab.generateCode() as CollabGenerateCodeResult | undefined
     const code = result?.code
-    if (code) {
-      setGeneratedCode(code)
-      setShareDialogOpen(true)
-      // Auto-connect as host — Y.Doc will be used by EditorPanel's Collaboration extension
-      const ydoc = connectCollab(code, collabDisplayName, collabCursorColor, serverUrl)
-      if (ydoc) {
-        useAppStore.getState().addToast('success', `Connected to room ${code}`)
-      }
+    const current = useAppStore.getState()
+    if (!editor || editor.isDestroyed || current.editor !== editor || current.activeTabId !== activeTabId) {
+      current.addToast('error', 'Cannot share: the active editor changed or is unavailable')
+      return
     }
+    if (!code || !connectCollab(code, collabDisplayName, collabCursorColor, serverUrl, editor.state.doc)) {
+      current.addToast('error', 'Could not create a collaboration room')
+      return
+    }
+    setGeneratedCode(code)
+    setShareDialogOpen(true)
   }
 
   const handleJoin = () => {
     if (!validateInput(joinCode)) return
     const ydoc = connectCollab(joinCode.trim(), collabDisplayName, collabCursorColor, serverUrl)
-    if (ydoc) {
-      useAppStore.getState().addToast('success', `Connected to room ${joinCode}`)
-    } else {
+    if (!ydoc) {
       useAppStore.getState().addToast('error', 'Failed to connect — check server URL and room code')
     }
   }
@@ -133,8 +140,8 @@ export const CollabPanel: FC = () => {
               <Button fullWidth variant="contained" size="small" startIcon={<LinkIcon />} onClick={handleShare} sx={{ mb: 1 }}>Share Document</Button>
               <Divider sx={{ my: 1 }}><Typography variant="caption" color="text.secondary">or join</Typography></Divider>
               <Box sx={{ display: 'flex', gap: 0.5, mb: 1 }}>
-                <TextField size="small" value={joinCode} onChange={(e) => setJoinCode(e.target.value.toUpperCase())} placeholder="Room code" sx={{ flex: 1 }} slotProps={{ htmlInput: { maxLength: 6, style: { textTransform: 'uppercase' } } }} />
-                <Button size="small" variant="outlined" onClick={handleJoin} disabled={joinCode.length < 4}><PlayArrowIcon sx={{ fontSize: 16 }} /></Button>
+                <TextField size="small" value={joinCode} onChange={(e) => setJoinCode(e.target.value)} placeholder="Room code" sx={{ flex: 1 }} slotProps={{ htmlInput: { maxLength: 48 } }} />
+                <Button size="small" variant="outlined" onClick={handleJoin} disabled={joinCode.trim().length !== 48}><PlayArrowIcon sx={{ fontSize: 16 }} /></Button>
               </Box>
               <Typography variant="caption" color="text.secondary">
                 Server: {collabMcpPort ? `port ${collabMcpPort}` : 'not configured'} (set in Settings → Collab)
@@ -191,7 +198,7 @@ export const CollabPanel: FC = () => {
                       <Typography variant="caption" sx={{ fontWeight: 600 }}>{c.name}</Typography>
                     </Box>
                     <Typography variant="caption" color="text.secondary" sx={{ fontSize: 12 }}>
-                      {c.selection ? `Selecting (${c.selection} chars)` : `Position: Line ${Math.floor(c.position / 50) + 1}`}
+                      {c.selection ? `Selecting ${c.selection.to - c.selection.from} chars` : `Position: Line ${Math.floor(c.position / 50) + 1}`}
                     </Typography>
                   </Box>
                 )

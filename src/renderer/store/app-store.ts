@@ -3,7 +3,19 @@ import { subscribeWithSelector } from 'zustand/middleware'
 import type { Editor } from '@tiptap/react'
 import { countWords, loadSetting, saveSetting } from '../utils'
 import { THEMES } from '../themes'
-let updateDocumentStats: (content: string) => void = () => {}
+const DEFAULT_AUTO_SAVE_MS = 30_000
+
+const RESIDENCIES = ['us', 'eu', 'local', 'canada', 'australia'] as const
+type DataResidency = typeof RESIDENCIES[number]
+
+function loadDataResidency(): DataResidency {
+  const value = loadSetting<string>('dataResidency', 'us')
+  return RESIDENCIES.find(region => region === value) ?? 'us'
+}
+
+export function documentPathKey(path: string): string {
+  return /^(?:[a-z]:[\\/]|\\\\)/i.test(path) ? path.replace(/\\/g, '/').toLowerCase() : path
+}
 
 /** Seed a per-mode theme slot from the legacy single `theme` preference. */
 function themeSlotDefault(slot: 'light' | 'dark'): string {
@@ -580,7 +592,7 @@ interface AppState {
   auditLogViewerOpen: boolean
   privacyMode: boolean
   dnsOverHttps: boolean
-  dataResidency: 'us' | 'eu' | 'local' | 'canada' | 'australia'
+  dataResidency: DataResidency
   gdprConsent: boolean
   analyticsEnabled: boolean
 
@@ -613,7 +625,7 @@ interface AppState {
   setDirty: (dirty: boolean) => void
   markDirty: () => void
   markSaving: () => void
-  markSaved: (tabId?: string, savedContent?: string, filePath?: string) => void
+  markSaved: (tabId?: string, savedContent?: string, filePath?: string, snapshot?: Pick<DocTab, 'model'>) => void
   markSaveFailed: (message: string, tabId?: string) => void
   resetSaveStatus: () => void
   setFocusMode: (on: boolean) => void
@@ -716,7 +728,7 @@ interface AppState {
   editor: Editor | null
   setEditor: (editor: Editor | null) => void
   // Tabs
-  addDocTab: (tab: Omit<DocTab, 'id'>) => string
+  addDocTab: (tab: Omit<DocTab, 'id'>, options?: { reuseBlank: boolean }) => string
   /** Stable identity of the active tab's document (memory.md §6.1); 'default' fallback */
   getActiveDocumentId: () => string
   /** §11 protected documents: true when memory/context persistence is disabled for the doc */
@@ -948,7 +960,7 @@ interface AppState {
   setAuditLogViewerOpen: (open: boolean) => void
   setPrivacyMode: (enabled: boolean) => void
   setDnsOverHttps: (enabled: boolean) => void
-  setDataResidency: (residency: 'us' | 'eu' | 'local' | 'canada' | 'australia') => void
+  setDataResidency: (residency: DataResidency) => void
   setGdprConsent: (consent: boolean) => void
   setAnalyticsEnabled: (enabled: boolean) => void
 
@@ -1269,7 +1281,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   findCurrentIndex: 0,
 
   autoSaveEnabled: true,
-  autoSaveIntervalMs: 30000,
+  autoSaveIntervalMs: DEFAULT_AUTO_SAVE_MS,
   lastAutoSave: null,
 
   inlineDiffOpen: false,
@@ -1449,7 +1461,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   auditLogViewerOpen: false,
   privacyMode: loadSetting('privacyMode', false),
   dnsOverHttps: loadSetting('dnsOverHttps', true),
-  dataResidency: loadSetting('dataResidency', 'us') as 'us' | 'eu' | 'local' | 'canada' | 'australia',
+  dataResidency: loadDataResidency(),
   gdprConsent: loadSetting('gdprConsent', false),
   analyticsEnabled: loadSetting('analyticsEnabled', true),
 
@@ -1566,12 +1578,13 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     saveError: null,
     docTabs: syncActiveTabDirty(s.docTabs, s.activeTabId, true)
   })),
-  markSaved: (tabId, savedContent, filePath) => set((s) => {
+  markSaved: (tabId, savedContent, filePath, snapshot) => set((s) => {
     const id = tabId ?? s.activeTabId
     const active = id === s.activeTabId
     const tab = s.docTabs.find((t) => t.id === id)
     const content = active ? s.documentContent : tab?.content
-    const clean = savedContent === undefined || savedContent === content
+    const clean = (savedContent === undefined || savedContent === content) &&
+      (!snapshot || snapshot.model === tab?.model || JSON.stringify(snapshot.model) === JSON.stringify(tab?.model))
     const title = filePath?.split(/[\\/]/).pop()
     return {
       ...(active ? {
@@ -1650,17 +1663,18 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     const state = get()
     const change = state.pendingChanges.find((c) => c.id === id)
     if (!change || change.status !== 'pending') return
-    if (change.documentId !== state.getActiveDocumentId() || change.contentBefore !== state.documentContent) {
+    const tab = state.docTabs.find(t => t.id === state.activeTabId)
+    if (change.documentId !== state.getActiveDocumentId() || change.contentBefore !== state.documentContent ||
+        (change.modelBefore && tab?.model && JSON.stringify(change.modelBefore) !== JSON.stringify(tab.model))) {
       state.addToast('warning', 'This proposal is stale. Request a new edit against the current document.')
       return
     }
+    state.setDocumentContent(change.contentAfter, change.modelAfter)
+    state.updateDocumentStats(get().documentContent)
     set((s) => ({
-      documentContent: change.contentAfter, isDirty: true, saveStatus: 'dirty', saveError: null,
       pendingChanges: s.pendingChanges.map((c) => c.id === id ? { ...c, status: 'accepted' as const } : c),
       activePendingChangeId: s.pendingChanges.find((c) => c.id !== id && c.status === 'pending')?.id || null
     }))
-    // Update word counts separately with debounce in component
-    setTimeout(() => updateDocumentStats(change.contentAfter), 0)
   },
 
   rejectPendingChange: (id) => {
@@ -1698,8 +1712,8 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   setFindUseRegex: (useRegex) => set({ findUseRegex: useRegex }),
   setFindCaseSensitive: (caseSensitive) => set({ findCaseSensitive: caseSensitive }),
   setFindResults: (results, currentIndex) => set({ findResults: results, findCurrentIndex: currentIndex }),
-  setAutoSaveEnabled: (enabled) => set({ autoSaveEnabled: enabled }),
-  setAutoSaveInterval: (ms) => set({ autoSaveIntervalMs: ms }),
+  setAutoSaveEnabled: (enabled) => saveSetting('autoSaveEnabled', enabled, set, { autoSaveEnabled: enabled }),
+  setAutoSaveInterval: (ms) => saveSetting('autoSaveIntervalMs', ms, set, { autoSaveIntervalMs: ms }),
   setLastAutoSave: (ts) => set({ lastAutoSave: ts }),
 
   setChatStreamingId: (id) => set({ chatStreamingId: id }),
@@ -1752,12 +1766,18 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   setCollabPanelOpen: (open: boolean) => set({ collabPanelOpen: open }),
   undoLastAcceptedChange: () => {
     const state = get()
-    const accepted = [...state.pendingChanges].reverse().find((c) => c.status === 'accepted')
+    const accepted = [...state.pendingChanges].reverse().find((c) =>
+      c.status === 'accepted' && c.documentId === state.getActiveDocumentId())
     if (!accepted) return
-    const { words, chars } = countWords(accepted.contentBefore)
+    const tab = state.docTabs.find(t => t.id === state.activeTabId)
+    if (state.documentContent !== accepted.contentAfter ||
+        (accepted.modelAfter && tab?.model && JSON.stringify(accepted.modelAfter) !== JSON.stringify(tab.model))) {
+      state.addToast('warning', 'The document has changed since this proposal was accepted.')
+      return
+    }
+    state.setDocumentContent(accepted.contentBefore, accepted.modelBefore)
+    state.updateDocumentStats(get().documentContent)
     set((s) => ({
-      documentContent: accepted.contentBefore, isDirty: true, saveStatus: 'dirty', saveError: null,
-      wordCount: words, charCount: chars,
       pendingChanges: s.pendingChanges.map((c) => c.id === accepted.id ? { ...c, status: 'undone' as const } : c)
     }))
   },
@@ -1788,8 +1808,16 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
   setCollabDisplayName: (name) => saveSetting('collabDisplayName', name, set, { collabDisplayName: name }),
   setCollabCursorColor: (color) => saveSetting('collabCursorColor', color, set, { collabCursorColor: color }),
   setCollabMcpPort: (port) => saveSetting('collabMcpPort', port, set, { collabMcpPort: port }),
-  addDocTab: (tab) => {
+  addDocTab: (tab, options) => {
     const state = get()
+    if (tab.filePath && tab.type !== 'storyboard') {
+      const key = documentPathKey(tab.filePath)
+      const open = state.docTabs.find(t => t.type !== 'storyboard' && t.filePath && documentPathKey(t.filePath) === key)
+      if (open) {
+        state.switchDocTab(open.id)
+        return open.id
+      }
+    }
     // Save current editor content to current tab before switching
     const currentTab = state.docTabs.find((t) => t.id === state.activeTabId)
     const currentContent = state.documentContent
@@ -1803,11 +1831,21 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     // its existing documentId; unsaved documents mint their own. Legacy
     // path-keyed memory is migrated to the documentId on first resolution.
     const documentId = tab.filePath ? resolveOpenedDocumentId(tab.filePath, tab.documentId) : resolveDocumentId(null, tab.documentId)
+    const recovered = state.docTabs.find(t => t.type !== 'storyboard' && t.documentId === documentId)
+    if (recovered && tab.type !== 'storyboard') {
+      state.switchDocTab(recovered.id)
+      return recovered.id
+    }
     if (tab.filePath) rekeyMemory(tab.filePath, documentId)
+    const reuseBlank = options?.reuseBlank && currentTab && currentTab.type !== 'storyboard' &&
+      !state.currentFilePath && !currentTab.filePath && !currentDirty && !currentTab.isDirty &&
+      !state.collabConnected && !state.splitViewOpen && currentTab.title === 'Untitled' &&
+      currentTab.content === currentContent && /^(?:<p(?: [^>]*)?>(?:<span style="[^"]*"><\/span>)?<\/p>)?$/.test(currentContent)
+    const next = { ...tab, id, documentId }
     // Opened files arrive with content — count immediately, don't wait for the first edit
     const { words, chars } = countWords(tab.content)
     set({
-      docTabs: [...updatedTabs, { ...tab, id, documentId }],
+      docTabs: reuseBlank ? updatedTabs.map(t => t.id === state.activeTabId ? next : t) : [...updatedTabs, next],
       activeTabId: id,
       documentContent: tab.content,  // new tab starts with its own content
       documentTitle: tab.title,
@@ -2737,7 +2775,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
 
     // Behavior settings
     const autoSaveEnabled = loadSetting('autoSaveEnabled', true)
-    const autoSaveIntervalMs = loadSetting('autoSaveIntervalMs', 60000)
+    const autoSaveIntervalMs = loadSetting('autoSaveIntervalMs', DEFAULT_AUTO_SAVE_MS)
     const autoSaveOnFocusLoss = loadSetting('autoSaveOnFocusLoss', true)
     const autoFormatOnPaste = loadSetting('autoFormatOnPaste', true)
     const scrollPastEnd = loadSetting('scrollPastEnd', false)
@@ -2776,7 +2814,7 @@ export const useAppStore = create<AppState>()(subscribeWithSelector((set, get) =
     // Security & Privacy settings
     const privacyMode = loadSetting('privacyMode', false)
     const dnsOverHttps = loadSetting('dnsOverHttps', false)
-    const dataResidency = loadSetting('dataResidency', 'auto')
+    const dataResidency = loadDataResidency()
     const gdprConsent = loadSetting('gdprConsent', false)
     const analyticsEnabled = loadSetting('analyticsEnabled', false)
     updates.privacyMode = privacyMode

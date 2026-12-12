@@ -8,6 +8,7 @@ import { useAppStore } from '../../store/app-store'
 import { validateInput } from '../../utils'
 import { PermissionsPanel } from '../PermissionsPanel'
 import { getBuiltinProviders as getProviders, type ProviderDef, type ModelInfo } from '../../../shared/providers'
+import { planProviderSwitch } from '../../utils/provider-model-switch'
 
 interface Preset { id: any; name: any; endpoint: any; apiKey: any; model: any }
 type SpecializedModelSlot = 'fast' | 'smart'
@@ -33,17 +34,11 @@ export const AgentSettings: FC = () => {
   const [localAgentConfig, setLocalAgentConfig] = useState(agentConfig)
   const [newPresetName, setNewPresetName] = useState('')
   const [providers] = useState<ProviderDef[]>(() => getProviders())
-  const [selectedModel, setSelectedModel] = useState(agentConfig.model)
-  const lastFetchedProviderRef = useRef<string | null>(null)
-  const [fastModels, setFastModels] = useState<ModelInfo[]>([])
-  const [smartModels, setSmartModels] = useState<ModelInfo[]>([])
-  const [fastModelsLoading, setFastModelsLoading] = useState(false)
-  const [smartModelsLoading, setSmartModelsLoading] = useState(false)
-  const [fastModelsError, setFastModelsError] = useState<string | null>(null)
-  const [smartModelsError, setSmartModelsError] = useState<string | null>(null)
-  const lastFetchedFastProviderRef = useRef<string | null>(null)
-  const lastFetchedSmartProviderRef = useRef<string | null>(null)
+  const providerRequest = useRef(0)
+  const catalogRequest = useRef(0)
+  const overrides = useRef<Record<string, Pick<typeof agentConfig, 'endpoint' | 'fastModel' | 'smartModel'>>>({})
   const providerApiKeysRef = useRef<Record<string, string>>({})
+  const providerModelsRef = useRef<Record<string, string>>({})
   const [metadataSource, setMetadataSource] = useState<'provider' | 'live' | 'known' | 'unknown' | null>(null)
   const [manualContextOverride, setManualContextOverride] = useState(false)
   const manualContextOverrideRef = useRef(false)
@@ -80,23 +75,27 @@ export const AgentSettings: FC = () => {
 
   useEffect(() => {
     setLocalAgentConfig(agentConfig)
-    setSelectedModel(agentConfig.model)
   }, [agentConfig])
 
   useEffect(() => {
+    const request = providerRequest.current
     window.wordapp?.agent.getConfig?.().then(async (config: any) => {
+      if (request !== providerRequest.current) return
       if (config && (config.endpoint || config.apiKey || config.model)) {
         const activeProviderId = config.providerId || selectedProviderId
         if (activeProviderId && config.apiKey) providerApiKeysRef.current[activeProviderId] = config.apiKey
         if (config.providerId) setSelectedProviderId(config.providerId)
         setLocalAgentConfig({ ...config, providerId: activeProviderId })
-        if (config.model) setSelectedModel(config.model)
+        if (config.model) {
+          providerModelsRef.current[activeProviderId] = config.model
+        }
         // A persisted config may predate window detection: resolve it once.
         if (config.model && config.modelContextWindow === undefined && !manualContextOverrideRef.current) {
           const provider = providers.find(p => p.id === activeProviderId) || providers[0]
           if (provider) {
             const meta = await resolveModelMetadata(activeProviderId, provider.baseUrl, config.apiKey || '', config.model)
-            setLocalAgentConfig(prev => ({
+            if (request !== providerRequest.current || manualContextOverrideRef.current) return
+            setLocalAgentConfig(prev => prev.model !== config.model ? prev : ({
               ...prev,
               modelContextWindow: meta.modelContextWindow,
               modelOutputReserve: meta.modelOutputReserve,
@@ -117,7 +116,7 @@ export const AgentSettings: FC = () => {
     }
     try {
       const apiKey = await window.wordapp?.agent.getProviderApiKey?.(providerId)
-      providerApiKeysRef.current[providerId] = apiKey || ''
+      providerApiKeysRef.current[providerId] ??= apiKey || ''
       return providerApiKeysRef.current[providerId]
     } catch (err) {
       console.warn(`[AgentSettings] Failed to load API key for provider ${providerId}:`, err)
@@ -126,135 +125,67 @@ export const AgentSettings: FC = () => {
     }
   }
 
-  const fetchModels = async (apiKey = localAgentConfig.apiKey) => {
-    if (!currentProvider) return
-    lastFetchedProviderRef.current = selectedProviderId
+  const fetchModels = async (providerId = selectedProviderId, apiKey = localAgentConfig.apiKey) => {
+    const provider = providers.find(p => p.id === providerId)
+    if (!provider) return
+    const request = ++catalogRequest.current
     setModelsLoading(true)
     setModelsError(null)
     try {
-      const result = await window.wordapp?.agent.fetchModels(
-        selectedProviderId,
-        currentProvider.baseUrl,
-        apiKey
-      )
-      if (result?.error) {
-        setModelsError(result.error)
-        setAvailableModels([])
-      } else {
-        setAvailableModels(result?.models || [])
-      }
-    } catch (err: any) {
-      setModelsError(err.message || 'Failed to fetch models')
+      const result = await window.wordapp.agent.fetchModels(providerId, provider.baseUrl, apiKey)
+      if (request !== catalogRequest.current) return
+      setModelsError(result.error || null)
+      setAvailableModels(result.error ? [] : result.models || [])
+    } catch (err) {
+      if (request !== catalogRequest.current) return
+      setModelsError((err as Error).message || 'Failed to fetch models')
       setAvailableModels([])
     } finally {
-      setModelsLoading(false)
+      if (request === catalogRequest.current) setModelsLoading(false)
     }
   }
 
-  const fetchSpecializedModelsForProvider = async (slot: SpecializedModelSlot, providerId: any = selectedProviderId, apiKey = localAgentConfig.apiKey) => {
-    const provider = providers.find(p => p.id === providerId)
-    if (!provider) return
-
-    const setLoading = slot === 'fast' ? setFastModelsLoading : setSmartModelsLoading
-    const setError = slot === 'fast' ? setFastModelsError : setSmartModelsError
-    const setModels = slot === 'fast' ? setFastModels : setSmartModels
-    if (slot === 'fast') lastFetchedFastProviderRef.current = providerId
-    else lastFetchedSmartProviderRef.current = providerId
-
-    setLoading(true)
-    setError(null)
-    try {
-      const result = await window.wordapp?.agent.fetchModels(
-        providerId,
-        provider.baseUrl,
-        apiKey
-      )
-      if (result?.error) {
-        setError(result.error)
-        setModels([])
-      } else {
-        setModels(result?.models || [])
-      }
-    } catch (err: any) {
-      setError(err.message || `Failed to fetch ${slot} models`)
-      setModels([])
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  // Only auto-fetch when user manually changes provider via dropdown
-  const handleProviderChange = async (providerId: any) => {
+  const handleProviderChange = async (providerId: string) => {
+    const request = ++providerRequest.current
+    catalogRequest.current++
+    setModelsLoading(false)
+    setConnectionTestResult(null)
+    const { endpoint, fastModel, smartModel } = localAgentConfig
+    overrides.current[selectedProviderId] = { endpoint, fastModel, smartModel }
+    const remembered = overrides.current[providerId]
     providerApiKeysRef.current[selectedProviderId] = localAgentConfig.apiKey || ''
+    const plan = planProviderSwitch({
+      config: localAgentConfig,
+      currentProviderId: selectedProviderId,
+      targetProviderId: providerId,
+      providers,
+      knownModels: providerModelsRef.current,
+      ollamaNativeFormat: ollamaFormat
+    })
+    providerModelsRef.current = plan.knownModels
     setSelectedProviderId(providerId)
-    const provider = providers.find(p => p.id === providerId)
-    let nextConfig = { ...localAgentConfig, providerId, apiKey: '' }
-    if (provider) {
-      // Build endpoint based on provider's chat path
-      // For Ollama native format, use /api/chat; for OpenAI-compat, use chatPath or openaiCompatPath
-      let chatPath = provider.chatPath || '/v1/chat/completions'
-      if (provider.ollamaNative && ollamaFormat) {
-        chatPath = '/api/chat'
-      } else if (provider.ollamaNative && !ollamaFormat) {
-        chatPath = provider.openaiCompatPath || '/v1/chat/completions'
-      }
-      // Replace {model} placeholder if present (Gemini)
-      chatPath = chatPath.replace('{model}', localAgentConfig.model || provider.defaultModel || '')
-      nextConfig = { ...nextConfig, endpoint: provider.baseUrl + chatPath }
+
+    const nextConfig = {
+      ...plan.config,
+      fastModel: remembered?.fastModel,
+      smartModel: remembered?.smartModel,
+      endpoint: providerId === 'custom' && remembered ? remembered.endpoint : plan.config.endpoint,
+      apiKey: ''
     }
     setLocalAgentConfig(nextConfig)
-
-    const restoredApiKey = await getProviderApiKey(providerId)
-    setLocalAgentConfig({ ...nextConfig, apiKey: restoredApiKey })
-
-    // Fetch models for the newly selected provider (only if not in manual mode)
-    if (!manualConfigMode && providerId !== lastFetchedProviderRef.current) {
-      fetchModelsForProvider(providerId, restoredApiKey)
-    }
-    if (!manualConfigMode && providerId !== lastFetchedFastProviderRef.current) {
-      fetchSpecializedModelsForProvider('fast', providerId, restoredApiKey)
-    }
-    if (!manualConfigMode && providerId !== lastFetchedSmartProviderRef.current) {
-      fetchSpecializedModelsForProvider('smart', providerId, restoredApiKey)
-    }
-
-    // Re-resolve the context window for the (still selected) model on this provider.
     manualContextOverrideRef.current = false
     setManualContextOverride(false)
-    if (provider && nextConfig.model) {
-      const meta = await resolveModelMetadata(providerId, provider.baseUrl, restoredApiKey, nextConfig.model)
-      setLocalAgentConfig(prev => ({
-        ...prev,
-        modelContextWindow: meta.modelContextWindow,
-        modelOutputReserve: meta.modelOutputReserve,
-        modelTokenizer: meta.modelTokenizer
-      }))
-    }
-  }
+    setMetadataSource(null)
+    const restoredApiKey = await getProviderApiKey(providerId)
+    if (request !== providerRequest.current) return
+    setLocalAgentConfig(prev => ({ ...prev, apiKey: restoredApiKey }))
+    if (!manualConfigMode) void fetchModels(providerId, restoredApiKey)
 
-  const fetchModelsForProvider = async (providerId: any, apiKey = localAgentConfig.apiKey) => {
     const provider = providers.find(p => p.id === providerId)
-    if (!provider) return
-    lastFetchedProviderRef.current = providerId
-    setModelsLoading(true)
-    setModelsError(null)
-    try {
-      const result = await window.wordapp?.agent.fetchModels(
-        providerId,
-        provider.baseUrl,
-        apiKey
-      )
-      if (result?.error) {
-        setModelsError(result.error)
-        setAvailableModels([])
-      } else {
-        setAvailableModels(result?.models || [])
-      }
-    } catch (err: any) {
-      setModelsError(err.message || 'Failed to fetch models')
-      setAvailableModels([])
-    } finally {
-      setModelsLoading(false)
+    if (provider && plan.model) {
+      const meta = await resolveModelMetadata(providerId, provider.baseUrl, restoredApiKey, plan.model)
+      if (request !== providerRequest.current || manualContextOverrideRef.current) return
+      setLocalAgentConfig(prev => prev.model === plan.model ? { ...prev, ...meta } : prev)
     }
   }
 
@@ -282,10 +213,11 @@ export const AgentSettings: FC = () => {
     }
   }
 
-  const handleModelChange = async (modelId: any) => {
+  const handleModelChange = async (modelId: string) => {
     manualContextOverrideRef.current = false
     setManualContextOverride(false)
-    setSelectedModel(modelId)
+
+    if (modelId) providerModelsRef.current[selectedProviderId] = modelId
     const provider = providers.find(p => p.id === selectedProviderId)
     let newConfig = { ...localAgentConfig, model: modelId }
     // If provider uses {model} placeholder in chatPath, rebuild endpoint
@@ -293,24 +225,25 @@ export const AgentSettings: FC = () => {
       const chatPath = provider.chatPath.replace('{model}', modelId)
       newConfig = { ...newConfig, endpoint: provider.baseUrl + chatPath }
     }
-    const meta = provider
-      ? await resolveModelMetadata(selectedProviderId, provider.baseUrl, newConfig.apiKey || '', modelId)
-      : {}
-    setLocalAgentConfig({
-      ...newConfig,
-      modelContextWindow: meta.modelContextWindow,
-      modelOutputReserve: meta.modelOutputReserve,
-      modelTokenizer: meta.modelTokenizer
-    })
+    newConfig = { ...newConfig, modelContextWindow: undefined, modelOutputReserve: undefined, modelTokenizer: undefined }
+    setLocalAgentConfig(newConfig)
+    const request = providerRequest.current
+    if (!provider) return
+    const meta = await resolveModelMetadata(selectedProviderId, provider.baseUrl, newConfig.apiKey || '', modelId)
+    if (request !== providerRequest.current || manualContextOverrideRef.current) return
+    setLocalAgentConfig(prev => prev.model === modelId ? { ...prev, ...meta } : prev)
   }
 
   const handleAgentSave = async () => {
+    const request = providerRequest.current
     let configToSave = { ...localAgentConfig, providerId: selectedProviderId }
     if (configToSave.model && configToSave.modelContextWindow === undefined && currentProvider) {
       const meta = await resolveModelMetadata(selectedProviderId, currentProvider.baseUrl, configToSave.apiKey || '', configToSave.model)
+      if (request !== providerRequest.current) return
       configToSave = { ...configToSave, ...meta }
     }
     providerApiKeysRef.current[selectedProviderId] = configToSave.apiKey || ''
+    if (configToSave.model) providerModelsRef.current[selectedProviderId] = configToSave.model
     setLocalAgentConfig(configToSave)
     setAgentConfig(configToSave)
     await window.wordapp?.agent.configure(configToSave)
@@ -325,7 +258,12 @@ export const AgentSettings: FC = () => {
 
   const handleApplyPreset = async (id: any) => {
     const config = await window.wordapp?.agent.applyPreset(id)
-    if (config) { const c = config as any; setLocalAgentConfig(c); setAgentConfig(c) }
+    if (config) {
+      const c = config as any
+      if (c.model && c.providerId) providerModelsRef.current[c.providerId] = c.model
+      setLocalAgentConfig(c)
+      setAgentConfig(c)
+    }
   }
 
   const handleDeletePreset = async (id: any) => {
@@ -374,7 +312,7 @@ export const AgentSettings: FC = () => {
             </Select>
           </FormControl>
           <Tooltip title={`Refresh ${slot} models`}>
-            <IconButton onClick={() => fetchSpecializedModelsForProvider(slot)} disabled={loading} size="small" sx={{ mt: 0.5 }}>
+            <IconButton onClick={() => void fetchModels()} disabled={loading} size="small" sx={{ mt: 0.5 }}>
               {loading ? <CircularProgress size={20} /> : <RefreshIcon fontSize="small" />}
             </IconButton>
           </Tooltip>
@@ -427,11 +365,14 @@ export const AgentSettings: FC = () => {
             <FormControl fullWidth size="small">
               <InputLabel>Model</InputLabel>
               <Select
-                value={selectedModel}
+                value={localAgentConfig.model}
                 onChange={(e) => handleModelChange(e.target.value)}
                 label="Model"
                 disabled={modelsLoading || availableModels.length === 0}
               >
+                {localAgentConfig.model && !availableModels.some(m => m.id === localAgentConfig.model) && (
+                  <MenuItem value={localAgentConfig.model}>{localAgentConfig.model}</MenuItem>
+                )}
                 {availableModels.map((m) => (
                   <MenuItem key={m.id} value={m.id}>
                     <Box sx={{ display: 'flex', flexDirection: 'column' }}>
@@ -460,7 +401,13 @@ export const AgentSettings: FC = () => {
         <>
           <SectionTitle>Manual Configuration</SectionTitle>
           <TextField fullWidth size="small" label="Endpoint" value={localAgentConfig.endpoint} onChange={(e) => setLocalAgentConfig({ ...localAgentConfig, endpoint: e.target.value })} placeholder="http://localhost:11434/v1/chat/completions" sx={{ mb: 1 }} />
-          <TextField fullWidth size="small" label="Model" value={localAgentConfig.model} onChange={(e) => setLocalAgentConfig({ ...localAgentConfig, model: e.target.value })} placeholder="hermes3, gpt-4, llama3" sx={{ mb: 1 }} />
+          <TextField fullWidth size="small" label="Model" value={localAgentConfig.model} onChange={(e) => {
+            const model = e.target.value
+            const path = currentProvider.chatPath
+            const endpoint = path?.includes('{model}') && localAgentConfig.endpoint === currentProvider.baseUrl + path.replace('{model}', localAgentConfig.model)
+              ? currentProvider.baseUrl + path.replace('{model}', model) : localAgentConfig.endpoint
+            setLocalAgentConfig({ ...localAgentConfig, endpoint, model })
+          }} placeholder="hermes3, gpt-4, llama3" sx={{ mb: 1 }} />
         </>
       )}
 
@@ -518,8 +465,8 @@ export const AgentSettings: FC = () => {
       <SectionTitle>Specialized Models</SectionTitle>
       {!manualConfigMode ? (
         <>
-          {renderSpecializedModelSelect('fast', 'Fast Model (grammar/suggestions)', localAgentConfig.fastModel || '', fastModels, fastModelsLoading, fastModelsError)}
-          {renderSpecializedModelSelect('smart', 'Smart Model (chat/writing)', localAgentConfig.smartModel || '', smartModels, smartModelsLoading, smartModelsError)}
+          {renderSpecializedModelSelect('fast', 'Fast Model (grammar/suggestions)', localAgentConfig.fastModel || '', availableModels, modelsLoading, modelsError)}
+          {renderSpecializedModelSelect('smart', 'Smart Model (chat/writing)', localAgentConfig.smartModel || '', availableModels, modelsLoading, modelsError)}
         </>
       ) : (
         <>

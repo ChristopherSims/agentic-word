@@ -8,6 +8,7 @@
  */
 
 import { useAppStore } from '../store/app-store'
+import { newDocument, openDocument } from '../utils/document-persistence'
 
 export type CommandCategory = 'File' | 'Edit' | 'View' | 'Version Control' | 'Agent' | 'Help'
 
@@ -23,14 +24,18 @@ export interface AppCommand {
   run: () => void
 }
 
-export async function loadTemplate(name: string): Promise<void> {
-  const result = await window.wordapp?.template.get(name)
-  if (result) {
-    const store = useAppStore.getState()
-    store.setDocumentContent(result.content ?? '')
-    store.setDocumentTitle(name.charAt(0).toUpperCase() + name.slice(1))
-    store.setCurrentFilePath(null)
-    store.markDirty()
+export async function loadTemplate(name: string): Promise<boolean> {
+  try {
+    const result = await window.wordapp?.template.get(name)
+    if (!result || typeof result.content !== 'string') throw new Error('Template unavailable')
+    useAppStore.getState().addDocTab({
+      title: name.charAt(0).toUpperCase() + name.slice(1),
+      content: result.content, filePath: null, isDirty: true
+    })
+    return true
+  } catch (error) {
+    useAppStore.getState().addToast('error', `Failed to load template: ${(error as Error).message}`)
+    return false
   }
 }
 
@@ -52,14 +57,7 @@ export function getAppCommands(): AppCommand[] {
       label: 'New Document',
       category: 'File',
       shortcut: 'Ctrl+N',
-      run: () => {
-        const state = useAppStore.getState()
-        state.setDocumentContent('')
-        state.setDocumentTitle('Untitled')
-        state.setCurrentFilePath(null)
-        state.resetSaveStatus()
-        state.updateDocTab(state.activeTabId, { title: 'Untitled', filePath: null, isDirty: false })
-      }
+      run: newDocument
     },
     {
       id: 'file.new-tab',
@@ -73,7 +71,7 @@ export function getAppCommands(): AppCommand[] {
       label: 'Open File…',
       category: 'File',
       shortcut: 'Ctrl+O',
-      run: () => { void window.wordapp?.file.openDialog() }
+      run: () => { void openDocument() }
     },
     {
       id: 'file.save',

@@ -198,8 +198,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Package smoke check (ASAR layout + bundled runtime)
-        run: node scripts/package-smoke.mjs --resources dist/win-unpacked/resources
+      - name: Package smoke check (ASAR layout + bundled runtime + native addon)
+        run: node scripts/package-smoke.mjs --resources dist/win-unpacked/resources --require-native
 
       - name: Packaged Electron smoke (real IPC round-trips)
         run: node scripts/electron-smoke.mjs --soft
@@ -244,14 +244,9 @@ jobs:
 
       - name: Prepare native binaries
         run: |
-          mkdir -p native/arch-binaries
-          if [ -f "native/x64/rust-core.darwin-x64.node" ]; then
-            cp native/x64/rust-core.darwin-x64.node native/arch-binaries/
-          fi
-          if [ -f "native/arm64/rust-core.darwin-arm64.node" ]; then
-            cp native/arm64/rust-core.darwin-arm64.node native/arch-binaries/
-          fi
-          ls -la native/arch-binaries/
+          cp native/x64/rust-core.darwin-x64.node native/
+          cp native/arm64/rust-core.darwin-arm64.node native/
+          ls -la native/*.node
 
       - name: Install dependencies
         run: npm install
@@ -264,6 +259,13 @@ jobs:
         run: npm run dist:mac -- --publish ${{ startsWith(github.ref, 'refs/tags/v') && 'always' || 'never' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Package smoke check (native addon)
+        run: node scripts/package-smoke.mjs --require-native --native-only
+
+      - name: Packaged Electron smoke (real IPC round-trips)
+        run: node scripts/electron-smoke.mjs --soft
+        timeout-minutes: 5
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4

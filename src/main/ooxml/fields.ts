@@ -12,7 +12,7 @@
  */
 import { attribute, children, escapeXml, name, namespace, parseXml, text, raw, WORD_NAMESPACES, type XmlNode } from './xml'
 import {
-  isWordFields, isWordFieldCache,
+  isWordFields, isWordFieldCache, FIELD_CACHE_LIMIT,
   type WordField, type WordFieldKind, type WordFields
 } from '../../shared/ooxml-annotations'
 import {
@@ -150,8 +150,10 @@ const isOn = (value: string | undefined): boolean => ['1', 'true', 'on'].include
 
 /**
  * Scan a block's descendants in document order for simple and complex fields.
- * Complex fields nest in real documents; nested instructions fold into the
- * outer field's verbatim instruction so nothing is interpreted.
+ * Complex fields nest in real documents. A nested field inside an outer
+ * field's instruction region folds into the outer verbatim instruction (so
+ * nothing is interpreted); a nested field inside the outer cached result is
+ * display text, so only its own cache reaches the outer cache.
  */
 /**
  * Cached-result text of one node: `w:t` content in document order with
@@ -171,13 +173,24 @@ const cachedTextOf = (node: XmlNode): string =>
 function scanBlockFields(block: XmlNode): FieldScanEntry[] {
   const entries: FieldScanEntry[] = []
   const stack: ComplexFrame[] = []
+  /** Display text of the innermost field that is past its separator, plus every
+   *  enclosing field already past its own separator. */
+  const appendCached = (value: string): void => {
+    const top = stack[stack.length - 1]
+    if (!top || !top.separate) return
+    for (let index = stack.length - 1; index >= 0; index--) {
+      if (stack[index].separate) stack[index].cached += value
+    }
+  }
   const walk = (node: XmlNode): void => {
     const tag = name(node)
     if (tag === 'w:fldSimple') {
+      const cached = cachedTextOf(node)
+      appendCached(cached)
       entries.push({
         node, form: 'simple',
         instruction: attribute(node, 'instr') ?? '',
-        cached: cachedTextOf(node) || null,
+        cached: cached || null,
         locked: isOn(attribute(node, 'fldLock'))
       })
       return
@@ -201,17 +214,20 @@ function scanBlockFields(block: XmlNode): FieldScanEntry[] {
       }
       if (type === 'end' && stack.length) {
         const frame = stack.pop()!
+        const outer = stack[stack.length - 1]
         if (frame.nested === 0) {
           entries.push({
             node: frame.beginRun!, form: 'complex',
             instruction: frame.instruction.trim(),
-            cached: frame.separate ? frame.cached || null : null,
+            // An over-long nested result stays unknown rather than truncating
+            // display text or dropping the whole field catalog.
+            cached: frame.separate && frame.cached.length <= FIELD_CACHE_LIMIT ? frame.cached || null : null,
             locked: frame.locked,
             boundary: { separate: frame.separateRun, end: parent }
           })
-        } else {
-          const outer = stack[stack.length - 1]
-          if (outer) outer.instruction += `{ ${frame.instruction} }`
+        } else if (outer && !outer.separate) {
+          // Only an instruction-region nested field is part of the outer instruction.
+          outer.instruction += `{ ${frame.instruction} }`
         }
         return
       }
@@ -221,17 +237,17 @@ function scanBlockFields(block: XmlNode): FieldScanEntry[] {
       return
     }
     if (tag === 'w:t' && stack.length && stack[stack.length - 1].separate) {
-      stack[stack.length - 1].cached += text(node)
+      appendCached(text(node))
       return
     }
     // Structured cache mirrors: tabs and line breaks inside a cached result
     // (e.g. a multi-entry default-tab TOC) are display text, not markup.
     if (tag === 'w:tab' && stack.length && stack[stack.length - 1].separate) {
-      stack[stack.length - 1].cached += '\t'
+      appendCached('\t')
       return
     }
     if ((tag === 'w:br' || tag === 'w:cr') && stack.length && stack[stack.length - 1].separate) {
-      stack[stack.length - 1].cached += '\n'
+      appendCached('\n')
       return
     }
     for (const child of children(node)) walk(child)

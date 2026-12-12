@@ -1,3 +1,5 @@
+import { markdownToHtml, textToHtml } from '../../shared/text-import'
+
 /**
  * Multi-Format Import Utilities
  * Handles imports from various sources and formats
@@ -295,10 +297,16 @@ export function importFromMarkdown(content: string, validateStructure: boolean =
 
   return {
     success: true,
-    content,
+    content: markdownToHtml(content),
     title: 'Imported Markdown',
     warnings
   }
+}
+
+export function importTextFile(filename: string, content: string): ImportResult {
+  if (!/\.txt$/i.test(filename)) return importFromMarkdown(content)
+  if (!content.trim()) return { success: false, content: '', warnings: [], error: 'Text file appears to be empty' }
+  return { success: true, content: textToHtml(content), warnings: [], title: 'Imported Text' }
 }
 
 /**

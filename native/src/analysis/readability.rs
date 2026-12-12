@@ -47,23 +47,20 @@ pub fn compute_readability(text: &str) -> ReadabilityScores {
 }
 
 fn count_sentences(text: &str) -> usize {
-    let mut count = 0;
-    for c in text.chars() {
-        if c == '.' || c == '!' || c == '?' { count += 1; }
+    let punctuation = text.chars().filter(|c| *c == '.' || *c == '!' || *c == '?').count();
+    if punctuation == 0 {
+        usize::from(!text.trim().is_empty())
+    } else {
+        punctuation
     }
-    count.max(1)
 }
 
 fn count_words(text: &str) -> usize {
-    text.split_whitespace().count().max(1)
+    text.split_whitespace().count()
 }
 
 fn count_syllables(text: &str) -> usize {
-    let mut count = 0;
-    for word in text.split_whitespace() {
-        count += syllables_in_word(word);
-    }
-    count.max(1)
+    text.split_whitespace().map(syllables_in_word).sum()
 }
 
 fn syllables_in_word(word: &str) -> usize {
@@ -92,4 +89,33 @@ fn count_complex_words(text: &str) -> usize {
 
 fn count_polysyllables(text: &str) -> usize {
     text.split_whitespace().filter(|w| syllables_in_word(w) >= 3).count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_readability;
+
+    #[test]
+    fn returns_zeroed_scores_for_text_without_words_or_sentences() {
+        for text in ["", "   "] {
+            let scores = compute_readability(text);
+            assert_eq!(scores.flesch_kincaid_grade, 0.0, "text: {text:?}");
+            assert_eq!(scores.gunning_fog, 0.0, "text: {text:?}");
+            assert_eq!(scores.smog_index, 0.0, "text: {text:?}");
+            assert_eq!(scores.coleman_liau, 0.0, "text: {text:?}");
+            assert_eq!(scores.flesch_reading_ease, 100.0, "text: {text:?}");
+        }
+
+        let punctuation = compute_readability(".!?");
+        assert_eq!(punctuation.flesch_kincaid_grade, 0.0);
+        assert!(punctuation.gunning_fog.is_finite());
+    }
+
+    #[test]
+    fn treats_unpunctuated_text_as_one_sentence() {
+        let scores = compute_readability("The quick brown fox jumps over the lazy dog");
+        assert!(scores.flesch_kincaid_grade.is_finite());
+        assert!(scores.flesch_kincaid_grade >= 0.0);
+        assert!(scores.smog_index.is_finite());
+    }
 }

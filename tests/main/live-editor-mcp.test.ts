@@ -114,11 +114,13 @@ describe('live-editor MCP coordinator', () => {
     const read = await rpc(coordinator, 'tools/call', { name: 'live_document_read', arguments: { sessionId: session.sessionId } })
     expect(read.result.content[0].text).toBe(DOC_A)
     expect(read.result.clean).toBe(true)
-    // A user edit makes the live revision drift; read reports not-clean but does not rebase the session
+    // Report drift against the previous acknowledgment before accepting the explicit read.
     docs.set('doc-a', '<p>Hello world, edited by user</p>')
     const drifted = await rpc(coordinator, 'tools/call', { name: 'live_document_read', arguments: { sessionId: session.sessionId } })
     expect(drifted.result.clean).toBe(false)
     expect(drifted.result.revision).toBe(liveRevisionFor('<p>Hello world, edited by user</p>'))
+    const reread = await rpc(coordinator, 'tools/call', { name: 'live_document_read', arguments: { sessionId: session.sessionId } })
+    expect(reread.result.clean).toBe(true)
     coordinator.dispose()
   })
 
@@ -189,6 +191,16 @@ describe('live-editor MCP coordinator', () => {
     })
     expect(res.result.code).toBe('stale_revision')
     expect(applied).toHaveLength(0)
+    const read = await rpc(coordinator, 'tools/call', { name: 'live_document_read', arguments: { sessionId: session.sessionId } })
+    const retry = rpc(coordinator, 'tools/call', {
+      name: 'live_document_mutate',
+      arguments: { sessionId: session.sessionId, baseRevision: read.result.revision,
+        operation: { name: 'document_replace', arguments: { search: 'world', replace: 'there' } } }
+    })
+    await vi.waitFor(() => expect(applied).toHaveLength(1))
+    expect(applied[0].baseContent).toBe('<p>Hello world, user typed here</p>')
+    coordinator.resolveReceipt(applied[0].requestId, { status: 'applied', snapshotHash: liveRevisionFor('<p>Hello there, user typed here</p>') })
+    expect((await retry).result.acknowledged).toBe(true)
     coordinator.dispose()
   })
 

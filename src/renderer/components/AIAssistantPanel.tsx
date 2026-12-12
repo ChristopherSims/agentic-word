@@ -36,7 +36,7 @@ import {
   type SmartSuggestion
 } from '../utils/ai-writing-utils'
 import { SidePanel } from './shared/SidePanel'
-import { insertionProposalHTML } from '../utils/selection-proposal'
+import { insertionProposal } from '../utils/selection-proposal'
 
 export const AIAssistantPanel: FC = () => {
   const {
@@ -92,7 +92,7 @@ export const AIAssistantPanel: FC = () => {
     }
     state.addPendingChange({
       toolName: 'assistant_insert', args: { documentId: origin.id },
-      contentBefore: origin.content, contentAfter: insertionProposalHTML(state.editor, text),
+      contentBefore: origin.content, ...insertionProposal(state.editor, text),
       description: 'Insert generated writing at the current selection'
     })
   }

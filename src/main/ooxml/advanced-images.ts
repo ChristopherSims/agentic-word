@@ -78,7 +78,7 @@ import {
 } from '../../shared/ooxml-anchored-drawings'
 import {
   parseDrawing, resolveImage, dataUrl, verifyImageBytes, renderNewInlineDrawingRun,
-  nsName, DRAWING_ML,
+  assertExclusiveMediaPart, nsName, DRAWING_ML,
   type ImagePackageContext, type ParsedDrawing
 } from './images'
 import { importRunStyle, styleChanges, type RunMark } from './run-format'
@@ -307,13 +307,15 @@ export function importAnchoredImageBlock(block: XmlNode, index: number, ctx: Ima
 }
 
 /** Verified same-type media replacement; returns the new checksum or null. */
-function replaceMedia(src: unknown, previousSrc: unknown, mediaType: ImageMediaType, part: { data: Buffer }): string | null {
+function replaceMedia(src: unknown, previousSrc: unknown, mediaType: ImageMediaType,
+  part: { data: Buffer }, assertExclusive?: () => void): string | null {
   if (src === previousSrc) return null
   const match = String(src || '').match(/^data:(image\/(?:png|jpeg|gif|webp));base64,([a-zA-Z0-9+/=]+)$/)
   if (!match) throw new Error('Word images must be verified embedded data bytes')
   if (match[1] !== mediaType) throw new Error('Word image media type changes require a new image')
   const bytes = Buffer.from(match[2], 'base64')
   verifyImageBytes(bytes, mediaType)
+  assertExclusive?.()
   part.data = bytes
   return digest(bytes)
 }
@@ -956,7 +958,8 @@ function compileAnchoredRun(documentXml: string, child: ModelNode, prior: ModelN
     throw new Error('Word image binding does not match verified package bytes')
   }
   const derived: WordAnchoredRunImage = { ...(priorBinding ?? now), runOrdinal: now.runOrdinal }
-  const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, now.mediaType, verified.part)
+  const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, now.mediaType, verified.part,
+    () => assertExclusiveMediaPart(ctx, now.partName, now.relationshipId))
   if (checksum) derived.checksum = checksum
   const extras = structuralExtrasOf(child, prior)
   if (extras && !structural) {
@@ -1048,7 +1051,8 @@ export function compileUnboundAnchoredRun(documentXml: string, child: ModelNode,
   }))
   if (extras) replacements.push(...compileAnchoredStructuralExtras(documentXml, drawing, extras))
   const derived: WordAnchoredRunImage = { ...recorded }
-  const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, recorded.mediaType, verified.part)
+  const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, recorded.mediaType, verified.part,
+    () => assertExclusiveMediaPart(ctx, recorded.partName, recorded.relationshipId))
   if (checksum) derived.checksum = checksum
   Object.assign(derived, { widthEmu: cx, heightEmu: cy,
     wrap: (extras?.wrap ?? edit.wrap ?? drawing.wrap) as WordAnchoredRunImage['wrap'],
@@ -1483,7 +1487,8 @@ export function compileMixedImageParagraphEdits(documentXml: string, node: Model
         if (source.drawing.parsed.relationshipId !== recorded.relationshipId) {
           throw new Error('Word image source relationship mismatch')
         }
-        const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, recorded.mediaType, verified.part)
+        const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, recorded.mediaType, verified.part,
+          () => assertExclusiveMediaPart(ctx, recorded.partName, recorded.relationshipId))
         const updated: WordImageRunBinding = { ...recorded, widthEmu: cx, heightEmu: cy }
         if (checksum) updated.checksum = checksum
         if (alt === null) delete updated.alt
@@ -1526,7 +1531,8 @@ export function compileMixedImageParagraphEdits(documentXml: string, node: Model
         const cx = pixelsToEmu(width), cy = pixelsToEmu(height)
         const alt = child.attrs?.alt == null ? null : String(child.attrs.alt)
         if (alt !== null && !ALT_TEXT_LIMIT.test(alt)) throw new Error('Unsupported Word image alt text')
-        const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, run.mediaType, verified.part)
+        const checksum = replaceMedia(child.attrs?.src, prior.attrs?.src, run.mediaType, verified.part,
+          () => assertExclusiveMediaPart(ctx, run.partName, run.relationshipId))
         const target = derived.runs.find(item => item.runOrdinal === ordinal)!
         if (checksum) target.checksum = checksum
         replacements.push(...drawingReplacements(documentXml, source.drawing.parsed, {
@@ -1809,7 +1815,8 @@ function compileStructuralDrawings(input: StructuralContext): MixedImageEditResu
       const cx = pixelsToEmu(width), cy = pixelsToEmu(height)
       const alt = child.attrs?.alt == null ? null : String(child.attrs.alt)
       if (alt !== null && !ALT_TEXT_LIMIT.test(alt)) throw new Error('Unsupported Word image alt text')
-      const checksum = replaceMedia(child.attrs?.src, priorNode.attrs?.src, recorded.mediaType, verified.part)
+      const checksum = replaceMedia(child.attrs?.src, priorNode.attrs?.src, recorded.mediaType, verified.part,
+        () => assertExclusiveMediaPart(ctx, recorded.partName, recorded.relationshipId))
       const updated: WordImageRunBinding = { ...recorded, widthEmu: cx, heightEmu: cy }
       if (checksum) updated.checksum = checksum
       if (alt === null) delete updated.alt
@@ -1863,7 +1870,8 @@ function compileStructuralDrawings(input: StructuralContext): MixedImageEditResu
     const cx = pixelsToEmu(width), cy = pixelsToEmu(height)
     const alt = child.attrs?.alt == null ? null : String(child.attrs.alt)
     if (alt !== null && !ALT_TEXT_LIMIT.test(alt)) throw new Error('Unsupported Word image alt text')
-    const checksum = replaceMedia(child.attrs?.src, priorNode.attrs?.src, run.mediaType, verified.part)
+    const checksum = replaceMedia(child.attrs?.src, priorNode.attrs?.src, run.mediaType, verified.part,
+      () => assertExclusiveMediaPart(ctx, run.partName, run.relationshipId))
     const target = derived.runs.find(item => item.runOrdinal === ordinal)!
     if (checksum) target.checksum = checksum
     emitted.push(spliceDrawingRun(documentXml, runs[source.start], source.drawing.node,

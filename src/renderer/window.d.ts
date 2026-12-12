@@ -179,7 +179,8 @@ declare global {
         closeMergeRequest: (mrId: string) => Promise<any>
         mergeWithStrategy: (sourceBranch: string, content: string, options?: Record<string, unknown>) => Promise<any>
         getThreeWayMergeDiff: (sourceBranch: string) => Promise<any>
-        mergeMergeRequest: (mrId: string) => Promise<any>
+        mergeMergeRequest: (mrId: string, content: string) => Promise<VcsMergeResult>
+        completeMergeRequest: (mrId: string, mergeCommitId?: string) => Promise<import('../shared/types').VcsMergeRequest>
       }
       agent: {
         executeTool: (name: string, args: Record<string, unknown>, context?: AgentDocumentContext) => Promise<unknown>
@@ -313,7 +314,7 @@ declare global {
         saveDialog: () => Promise<string | null>
         saveAsDialog: (formats?: Array<{ name: string; extensions: string[] }>) => Promise<string | null>
         importDocx: (filePath: string) => Promise<import('../shared/document-sidecar').OpenedDocument | null>
-        saveFile: (filePath: string, content: string, snapshot?: import('../shared/document-sidecar').DocumentSnapshot) => Promise<boolean>
+        saveFile: (filePath: string, content: string, snapshot?: import('../shared/document-sidecar').DocumentSnapshot) => Promise<{ success: boolean; error?: string }>
         exportPdf: (filePath: string, measuredPrintHtml?: string) => Promise<FileExportResult>
         exportMarkdown: (filePath: string, content: string) => Promise<FileExportResult>
         exportEpub: (filePath: string, content: string) => Promise<FileExportResult>
@@ -355,7 +356,16 @@ declare global {
         clear: () => Promise<void>
       }
       update: {
-        check: () => Promise<{ available: boolean; currentVersion: string; latestVersion: string; releaseNotes: string; downloadUrl?: string; canInstall?: boolean }>
+        check: () => Promise<{
+          available: boolean
+          outcome: 'update-available' | 'up-to-date' | 'failed'
+          currentVersion: string
+          latestVersion: string
+          releaseNotes: string
+          downloadUrl?: string
+          canInstall?: boolean
+          error?: string
+        }>
         download: () => Promise<{ success: boolean; error?: string }>
         install: () => Promise<{ success: boolean; error?: string }>
         cancel: () => Promise<{ cancelled: boolean }>
@@ -398,11 +408,11 @@ declare global {
         syncNow: (provider: string) => Promise<{ success: boolean; error?: string }>
         checkConflicts: (provider: string) => Promise<{ conflicts: unknown[] }>
         resolveConflict: (conflictId: string, resolution: 'local' | 'remote' | 'merge') => Promise<{ success: boolean }>
-        backupCreate: (title: string, content: string) => Promise<{ success: boolean; id?: string }>
-        backupList: (documentTitle: string) => Promise<unknown[]>
-        backupRestore: (documentTitle: string, backupId: string) => Promise<{ success: boolean; content?: string }>
-        backupDelete: (documentTitle: string, backupId: string) => Promise<{ success: boolean }>
-        backupStats: () => Promise<{ totalBackups: number; totalSize: number }>
+        backupCreate: (title: string, content: string) => Promise<{ success: boolean; backup?: import('../shared/schemas').BackupVersion; error?: string }>
+        backupList: (documentId: string) => Promise<{ success: boolean; backups: import('../shared/schemas').BackupVersion[]; error?: string }>
+        backupRestore: (documentId: string, backupId: string) => Promise<{ success: boolean; backup?: import('../shared/schemas').BackupVersion; error?: string }>
+        backupDelete: (documentId: string, backupId: string) => Promise<{ success: boolean; error?: string }>
+        backupStats: () => Promise<{ success: boolean; stats?: { totalBackups: number; totalSize: number }; error?: string }>
       }
       storyboard: {
         /** Resolves to { success: boolean; content: string } — empty content if no storyboard exists. */

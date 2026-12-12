@@ -61,59 +61,47 @@ export class BackupService {
     }
 
     const key = documentId || documentTitle || 'untitled'
-    const versions = this.backups.get(key) || []
-    versions.unshift(backup) // Most recent first
+    const versions = [backup, ...(this.backups.get(key) || [])]
     
     // Enforce retention policy
     this.enforceRetentionPolicy(versions)
-    this.backups.set(key, versions)
-    this.saveBackupsToStorage()
+    this.persistVersions(key, versions)
     this.lastBackupTime = Date.now()
 
     return backup
   }
 
   /**
-   * Get all backups for a document
+   * Get all backups for a stable document identity.
    */
-  getBackups(documentTitle: string): BackupVersion[] {
-    const key = documentTitle || 'untitled'
-    return this.backups.get(key) || []
+  getBackups(documentId: string): BackupVersion[] {
+    return this.backups.get(documentId || 'untitled') || []
   }
 
   /**
    * Get a specific backup version
    */
-  getBackup(documentTitle: string, backupId: string): BackupVersion | undefined {
-    const versions = this.getBackups(documentTitle)
-    return versions.find((v) => v.id === backupId)
+  getBackup(documentId: string, backupId: string): BackupVersion | undefined {
+    return this.getBackups(documentId).find((version) => version.id === backupId)
   }
 
   /**
-   * Restore a backup version
+   * Read a backup for the renderer to apply after preserving current content.
    */
-  restoreBackup(documentTitle: string, backupId: string): BackupVersion | undefined {
-    const backup = this.getBackup(documentTitle, backupId)
-    if (backup) {
-      // Create a new backup of current state before restoring
-      console.log(`Restoring backup ${backupId} for ${documentTitle}`)
-    }
-    return backup
+  restoreBackup(documentId: string, backupId: string): BackupVersion | undefined {
+    return this.getBackup(documentId, backupId)
   }
 
   /**
    * Delete a backup version
    */
-  deleteBackup(documentTitle: string, backupId: string): void {
-    const key = documentTitle || 'untitled'
+  deleteBackup(documentId: string, backupId: string): boolean {
+    const key = documentId || 'untitled'
     const versions = this.backups.get(key) || []
-    const filtered = versions.filter((v) => v.id !== backupId)
-    if (filtered.length > 0) {
-      this.backups.set(key, filtered)
-    } else {
-      this.backups.delete(key)
-    }
-    this.saveBackupsToStorage()
+    const filtered = versions.filter((version) => version.id !== backupId)
+    if (filtered.length === versions.length) return false
+    this.persistVersions(key, filtered)
+    return true
   }
 
   /**
@@ -302,10 +290,18 @@ export class BackupService {
     return date.toISOString().substring(0, 19).replace('T', ' ')
   }
 
-  private saveBackupsToStorage(): void {
+  private persistVersions(key: string, versions: BackupVersion[]): void {
+    const next = new Map(this.backups)
+    if (versions.length) next.set(key, versions)
+    else next.delete(key)
+    this.saveBackupsToStorage(next)
+    this.backups = next
+  }
+
+  private saveBackupsToStorage(backups = this.backups): void {
     try {
       const data: Record<string, BackupVersion[]> = {}
-      for (const [key, versions] of Array.from(this.backups)) {
+      for (const [key, versions] of Array.from(backups)) {
         data[key] = versions
       }
       atomicWriteFileSync(this.backupsFilePath, JSON.stringify(data))

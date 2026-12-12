@@ -9,14 +9,14 @@ const SectionTitle: FC<{ children: React.ReactNode }> = ({ children }) => (
 
 export const EditorSettings: FC = () => {
   const {
-    tabSize, useTabsForIndentation, wordWrap, backupFrequency,
+    tabSize, useTabsForIndentation, wordWrap, autoBackupEnabled,
     autoSaveIntervalMs, spellCheckLang, defaultFontFamily, defaultFontSize, lineSpacing,
     showWordCount, documentMarginTop, documentMarginBottom, documentMarginLeft, documentMarginRight,
     autocorrectEnabled, smartQuotesEnabled, emDashEnabled,
     inlineSuggestionsEnabled, inlineSuggestionTriggerWordCount, inlineSuggestionContextLength, inlineSuggestionDebounceMs,
     inlineSuggestionTimeoutMs, inlineSuggestionCooldownMs,
     pageHeaderFooter,
-    setTabSize, setUseTabsForIndentation, setWordWrap, setBackupFrequency,
+    setTabSize, setUseTabsForIndentation, setWordWrap, setAutoBackupEnabled,
     setAutoSaveInterval, setSpellCheckLang, setDefaultFontFamily, setDefaultFontSize, setLineSpacing,
     setShowWordCount, setDocumentMarginTop, setDocumentMarginBottom, setDocumentMarginLeft, setDocumentMarginRight,
     setAutocorrectEnabled, setSmartQuotesEnabled, setEmDashEnabled,
@@ -34,8 +34,8 @@ export const EditorSettings: FC = () => {
       <SectionTitle>Word Wrap</SectionTitle>
       <FormControlLabel control={<Switch checked={wordWrap} onChange={(e) => setWordWrap(e.target.checked)} />} label={<Typography variant="caption">Enable word wrap</Typography>} sx={{ mb: 2 }} />
 
-      <SectionTitle>Backup Frequency</SectionTitle>
-      <TextField type="number" size="small" fullWidth label="Every (minutes)" value={backupFrequency} onChange={(e) => { const v = parseInt(e.target.value) || 5; setBackupFrequency(Math.min(Math.max(v, 5), 240)) }} helperText="(min 5, max 240 minutes)" sx={{ mb: 1 }} slotProps={{ htmlInput: { min: 5, max: 240, step: 1 } }} />
+      <SectionTitle>Backups</SectionTitle>
+      <FormControlLabel control={<Switch checked={autoBackupEnabled} onChange={(e) => setAutoBackupEnabled(e.target.checked)} />} label="Enable automatic backups" />
 
       <Divider sx={{ my: 2 }} />
 

@@ -40,12 +40,11 @@ import { readRichStoryCatalogs } from './ooxml/rich-story-integration'
 import { readZipParts } from './ooxml-zip'
 import { existsSync, readFileSync } from 'fs'
 import { registerCloudIpcHandlers, cleanupCloudHandlers } from './cloud-ipc-handlers'
-import { isRustAvailable, ping as rustPing, analyzeDocument, searchDocuments, checkLanguage, formatDocument, processDocumentParallel } from './rust-bridge'
-import { globalIntervalManager } from './interval-manager'
+import { isRustAvailable, ping as rustPing, analyzeDocument, analyzeHtmlDocument, toDocStats, searchDocuments, checkLanguage, formatDocument, processDocumentParallel } from './rust-bridge'
 import { wrapIpcHandler, errorResponse, logger, setIpcSenderValidator } from './error-handler'
 import { FileCapabilities } from './file-capabilities'
 import { atomicWriteFile } from './atomic-file'
-import { AutoUpdateService } from './auto-update'
+import { AutoUpdateService, applicationVersion } from './auto-update'
 import { accessControlService } from './access-control-service'
 import { encryptionService } from './encryption-service'
 import { assertIdentifier, assertMemoryType, assertContent, assertScope, assertApprovalState, assertConsentPartial, assertBoolean, assertOptionalIdentifier, assertLegacyKey, assertTemplateType, assertQuarantineAction, assertRetentionPolicy, assertChatMessages } from './memory/ipc-validation'
@@ -316,9 +315,6 @@ async function ensureTemplatesDir(): Promise<void> {
   if (!existsSync(customTemplatesPath)) await mkdir(customTemplatesPath, { recursive: true })
 }
 
-// Auto-save state
-let autoSaveInterval: ReturnType<typeof setInterval> | null = null
-const AUTO_SAVE_DEFAULT_MS = 30000 // 30 seconds
 
 // ─── Unsaved-changes guard on close ───
 // The renderer pushes whether any open document is dirty; the close handler
@@ -382,8 +378,29 @@ async function confirmCloseWithUnsavedChanges(): Promise<void> {
   }
 }
 
+const CLOUD_IPC_CHANNELS = [
+  'cloud:auth-start', 'cloud:auth-status', 'cloud:disconnect',
+  'cloud:sync-start', 'cloud:sync-stop', 'cloud:sync-status', 'cloud:sync-now',
+  'cloud:check-conflicts', 'cloud:resolve-conflict',
+  'cloud:backup-create', 'cloud:backup-list', 'cloud:backup-restore',
+  'cloud:backup-delete', 'cloud:backup-stats'
+]
+const UPDATE_IPC_CHANNELS = ['download-update', 'install-update', 'get-update-progress', 'cancel-update']
+
+function bindWindowServices(window: BrowserWindow): void {
+  agentBridge.setMainWindow(window)
+  pluginEngine.setMainWindow(window)
+  for (const channel of CLOUD_IPC_CHANNELS) ipcMain.removeHandler(channel)
+  registerCloudIpcHandlers(window)
+  autoUpdateService?.destroy()
+  for (const channel of UPDATE_IPC_CHANNELS) ipcMain.removeHandler(channel)
+  autoUpdateService = new AutoUpdateService(window)
+}
+
 let recoveryJournal = new RecoveryJournal(app.getPath('userData'))
 function createWindow(): void {
+  allowClose = false
+  hasUnsavedChanges = false
   recoveryJournal.pause()
   mainWindow = new BrowserWindow({
     width: 1400,
@@ -421,7 +438,6 @@ function createWindow(): void {
 
   mainWindow.on('closed', () => {
     disposeLiveMcp()
-    stopAutoSave()
     cleanupCloudHandlers()
     if (collabServer) { collabServer.stopServer(); collabServer = null }
     mainWindow = null
@@ -454,6 +470,7 @@ function createWindow(): void {
     }
   })
 
+  ipcMain.removeHandler('spellcheck-add-to-dictionary')
   ipcMain.handle('spellcheck-add-to-dictionary', (_e, word: string) => {
     if (typeof word === 'string' && word.trim()) {
       mainWindow?.webContents.session.addWordToSpellCheckerDictionary(word.trim())
@@ -469,6 +486,7 @@ function createWindow(): void {
   }
 
   buildMenu()
+  bindWindowServices(mainWindow)
 }
 
 function buildMenu(): void {
@@ -481,7 +499,7 @@ function buildMenu(): void {
         { label: 'New', accelerator: 'CmdOrCtrl+N', click: () => mainWindow?.webContents.send('file-new') },
         { label: 'New Tab', accelerator: 'CmdOrCtrl+T', click: () => mainWindow?.webContents.send('tab-new') },
         { label: 'Template Gallery...', click: () => mainWindow?.webContents.send('file-new-template') },
-        { label: 'Open...', accelerator: 'CmdOrCtrl+O', click: () => handleOpen() },
+        { label: 'Open...', accelerator: 'CmdOrCtrl+O', click: () => mainWindow?.webContents.send('file-open') },
         { type: 'separator' },
         { label: 'Recent Files', submenu: recentFiles.length > 0
           ? recentFiles.map((f) => ({ label: basename(f), click: () => openRecentFile(f) }))
@@ -489,7 +507,7 @@ function buildMenu(): void {
         },
         { type: 'separator' },
         { label: 'Save', accelerator: 'CmdOrCtrl+S', click: () => mainWindow?.webContents.send('file-save') },
-        { label: 'Save As...', accelerator: 'CmdOrCtrl+Shift+S', click: () => handleSaveAs() },
+        { label: 'Save As...', accelerator: 'CmdOrCtrl+Shift+S', click: () => mainWindow?.webContents.send('file-save-as') },
         { label: 'Save as Template...', click: () => handleSaveAsTemplate() },
         { type: 'separator' },
         { label: 'Export...', accelerator: 'CmdOrCtrl+Shift+E', click: () => handleExportPdf() },
@@ -555,29 +573,11 @@ function buildMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
-async function handleOpen(): Promise<void> {
-  const result = await dialog.showOpenDialog(mainWindow!, {
-    properties: ['openFile'],
-    filters: [{ name: 'Documents', extensions: ['docx', 'html', 'txt', 'md', 'epub'] }]
-  })
-  if (!result.canceled && result.filePaths.length > 0) {
-    const filePath = result.filePaths[0]
-    await openFileByPath(filePath)
-  }
-}
-
-async function openFileByPath(filePath: string): Promise<void> {
-  // docStore.openFile returns { content, filePath } — the event contract
-  // (FileOpenedEvent) expects content to be the document string itself
-  const opened = await docStore.openFile(filePath)
-  if (mainWindow) await fileCapabilities.grant(mainWindow.webContents.id, filePath, ['read', 'write'])
-  mainWindow?.webContents.send('file-opened', opened)
-  await addRecentFile(filePath)
-}
-
 async function openRecentFile(filePath: string): Promise<void> {
-  if (!existsSync(filePath)) return
-  await openFileByPath(filePath)
+  const window = mainWindow
+  if (!window || !existsSync(filePath)) return
+  await fileCapabilities.grant(window.webContents.id, filePath, ['read', 'write'])
+  if (!window.isDestroyed()) window.webContents.send('file-open', filePath)
 }
 
 async function handleSaveAsTemplate(): Promise<void> {
@@ -598,31 +598,6 @@ function rebuildMenu(): void {
   buildMenu()
 }
 
-async function handleSaveAs(): Promise<void> {
-  const result = await dialog.showSaveDialog(mainWindow!, {
-    filters: [
-      { name: 'Word Document', extensions: ['docx'] },
-      { name: 'HTML', extensions: ['html'] },
-      { name: 'Markdown', extensions: ['md'] },
-      { name: 'Text', extensions: ['txt'] },
-      { name: 'PDF', extensions: ['pdf'] }
-    ]
-  })
-  if (!result.canceled && result.filePath) {
-    // Ensure the file path has the correct extension
-    let filePath = result.filePath
-    const ext = filePath.split('.').pop()?.toLowerCase()
-    const validExts = ['docx', 'html', 'md', 'txt', 'pdf']
-    if (!ext || !validExts.includes(ext)) {
-      // If no valid extension, add .docx
-      if (!filePath.endsWith('.docx')) {
-        filePath = filePath + '.docx'
-      }
-    }
-    await fileCapabilities.grant(mainWindow!.webContents.id, filePath, ['read', 'write'])
-    mainWindow?.webContents.send('file-save-as', { filePath })
-  }
-}
 
 async function handleExportPdf(): Promise<void> {
   mainWindow?.webContents.send('file-export-pdf')
@@ -642,20 +617,6 @@ async function handlePrint(): Promise<void> {
   mainWindow?.webContents.send('file-print')
 }
 
-// Auto-save: periodically save if document is dirty and has a path
-function startAutoSave(intervalMs: number = AUTO_SAVE_DEFAULT_MS): void {
-  stopAutoSave()
-  autoSaveInterval = globalIntervalManager.setInterval(() => {
-    mainWindow?.webContents.send('auto-save-trigger')
-  }, intervalMs)
-}
-
-function stopAutoSave(): void {
-  if (autoSaveInterval) {
-    clearInterval(autoSaveInterval)
-    autoSaveInterval = null
-  }
-}
 
 // IPC handlers — VCS
 ipcMain.handle('vcs-commit', wrapIpcHandler(async (_e, message: string, content: string, model?: Record<string, unknown>) => {
@@ -848,6 +809,12 @@ ipcMain.handle('vcs-close-merge-request', wrapIpcHandler(async (_e, mrId: string
 }))
 ipcMain.handle('vcs-merge-with-strategy', wrapIpcHandler(async (_e, sourceBranch: string, content: string, options?: Record<string, unknown>) => {
   return vcsEngine.mergeWithStrategy(sourceBranch, content, options)
+}))
+ipcMain.handle('vcs-merge-request', wrapIpcHandler(async (_e, mrId: string, content: string) => {
+  return vcsEngine.mergeMergeRequest(mrId, content)
+}))
+ipcMain.handle('vcs-complete-merge-request', wrapIpcHandler(async (_e, mrId: string, mergeCommitId?: string) => {
+  return vcsEngine.completeMergeRequest(mrId, mergeCommitId)
 }))
 ipcMain.handle('vcs-get-three-way-merge-diff', wrapIpcHandler(async (_e, sourceBranch: string) => {
   return vcsEngine.getThreeWayMergeDiff(sourceBranch)
@@ -1136,36 +1103,31 @@ ipcMain.handle('template-get', wrapIpcHandler(async (_e, name: string) => {
 }))
 
 // Save-as with format selection (extended)
-ipcMain.handle('dialog-save-as', wrapIpcHandler(async (_e, formats?: Array<{ name: string; extensions: string[] }>) => {
-  const filters = formats || [
-    { name: 'Word Document', extensions: ['docx'] },
-    { name: 'HTML', extensions: ['html'] },
-    { name: 'Markdown', extensions: ['md'] },
-    { name: 'Text', extensions: ['txt'] },
-    { name: 'PDF', extensions: ['pdf'] }
-  ]
-  const result = await dialog.showSaveDialog(mainWindow!, {
-    filters
-  })
-  if (result.canceled) return null
-  let filePath = result.filePath
-  if (filePath) {
-    const ext = filePath.split('.').pop()?.toLowerCase()
-    const validExts = ['docx', 'html', 'md', 'txt', 'pdf']
-    if (!ext || !validExts.includes(ext)) {
-      if (!filePath.endsWith('.docx')) {
-        filePath = filePath + '.docx'
-      }
-    }
-  }
-  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
-  return filePath || null
-}))
+const documentFormats = [
+  { name: 'Word Document', extensions: ['docx'] },
+  { name: 'HTML', extensions: ['html', 'htm'] },
+  { name: 'Markdown', extensions: ['md'] },
+  { name: 'Plain text (export)', extensions: ['txt'] }
+]
+
+async function chooseSavePath(senderId: number, filters = documentFormats): Promise<string | null> {
+  const result = await dialog.showSaveDialog(mainWindow!, { filters })
+  if (result.canceled || !result.filePath) return null
+  const extensions = filters.flatMap(filter => filter.extensions)
+  const path = extensions.some(ext => result.filePath!.toLowerCase().endsWith(`.${ext.toLowerCase()}`))
+    ? result.filePath : `${result.filePath}.${extensions[0] || 'docx'}`
+  await fileCapabilities.grant(senderId, path, ['read', 'write'])
+  return path
+}
+
+ipcMain.handle('dialog-save-as', wrapIpcHandler(async (event, formats?: Electron.FileFilter[]) =>
+  chooseSavePath(event.sender.id, formats)))
 
 ipcMain.handle('docx-import', wrapIpcHandler(async (_e, filePath: string) => {
   filePath = await fileCapabilities.assert(_e.sender.id, filePath, 'read')
   const opened = await docStore.openFile(filePath)
   await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
+  await addRecentFile(filePath)
   return opened
 }))
 
@@ -1188,7 +1150,7 @@ ipcMain.handle('docx-save', wrapIpcHandler(async (_e, filePath: string, content:
 ipcMain.handle('dialog-open', wrapIpcHandler(async (_e) => {
   const result = await dialog.showOpenDialog(mainWindow!, {
     properties: ['openFile'],
-    filters: [{ name: 'Documents', extensions: ['docx', 'html', 'txt', 'md'] }]
+    filters: [{ name: 'Documents', extensions: ['docx', 'html', 'htm', 'txt', 'md'] }]
   })
   if (result.canceled) return null
   const filePath = result.filePaths[0]
@@ -1196,26 +1158,7 @@ ipcMain.handle('dialog-open', wrapIpcHandler(async (_e) => {
   return filePath || null
 }))
 
-ipcMain.handle('dialog-save', wrapIpcHandler(async (_e) => {
-  const result = await dialog.showSaveDialog(mainWindow!, {
-    filters: [
-      { name: 'Word Document', extensions: ['docx'] },
-      { name: 'HTML', extensions: ['html'] }
-    ]
-  })
-  if (result.canceled) return null
-  let filePath = result.filePath
-  if (filePath) {
-    const ext = filePath.split('.').pop()?.toLowerCase()
-    if (!ext || !['docx', 'html'].includes(ext)) {
-      if (!filePath.endsWith('.docx')) {
-        filePath = filePath + '.docx'
-      }
-    }
-  }
-  if (filePath) await fileCapabilities.grant(_e.sender.id, filePath, ['read', 'write'])
-  return filePath || null
-}))
+ipcMain.handle('dialog-save', wrapIpcHandler(async event => chooseSavePath(event.sender.id)))
 
 ipcMain.handle('recent-files', wrapIpcHandler(async (_e) => {
   const files = await loadRecentFiles()
@@ -1985,26 +1928,8 @@ ipcMain.handle('doc-stats', wrapIpcHandler(async (_e, htmlContent: string) => {
   // Delegate to Rust analysis when available
   if (isRustAvailable()) {
     try {
-      // Rust analyzeDocument works on PM JSON, but we have HTML.
-      // Try a best-effort: convert HTML to a simple PM structure.
-      const pmJson = JSON.stringify({
-        type: 'doc',
-        content: [{
-          type: 'paragraph',
-          content: [{ type: 'text', text: htmlContent.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/\\s+/g, ' ').trim() }]
-        }]
-      })
-      const rustResult = analyzeDocument(pmJson)
-      if (rustResult) {
-        return {
-          fleschKincaid: Math.round(rustResult.readabilityScore * 10) / 10,
-          avgSentenceLen: Math.round((rustResult.stats.wordCount / Math.max(rustResult.stats.sentenceCount, 1)) * 10) / 10,
-          paragraphCount: rustResult.stats.paragraphCount,
-          readingTimeMin: Math.round((rustResult.stats.wordCount / 200) * 10) / 10,
-          sentenceCount: rustResult.stats.sentenceCount,
-          syllableCount: 0 // Rust analysis doesn't compute syllables yet
-        }
-      }
+      const rustResult = analyzeHtmlDocument(htmlContent)
+      if (rustResult) return toDocStats(rustResult)
     } catch (err) { mainLog.warn('Rust operation failed — falling back to TypeScript', err) }
   }
 
@@ -2123,13 +2048,15 @@ ipcMain.handle('app-toggle-devtools', wrapIpcHandler(async () => {
 }))
 
 ipcMain.handle('get-app-version', wrapIpcHandler(async () => {
-  return { version: app.getVersion() }
+  return { version: applicationVersion() }
 }))
 
 ipcMain.handle('check-for-updates', wrapIpcHandler(async () => {
   if (!autoUpdateService) {
-    const current = app.getVersion()
-    return { available: false, currentVersion: current, latestVersion: current, releaseNotes: '' }
+    const current = applicationVersion()
+    // No service means the check could not run at all — never report that as
+    // "up to date".
+    return { available: false, outcome: 'failed' as const, currentVersion: current, latestVersion: current, releaseNotes: '', error: 'Update service is not available' }
   }
   return autoUpdateService.checkForUpdates()
 }))
@@ -2524,15 +2451,8 @@ app.whenReady().then(async () => {
   // no legacy HTML converter is pre-warmed or loaded at startup.
 
   createWindow()
-  agentBridge.setMainWindow(mainWindow!)
-  pluginEngine.setMainWindow(mainWindow!)
   pluginEngine.init().catch((err) => console.error('Plugin engine init failed:', err))
-  registerCloudIpcHandlers(mainWindow!)
   backupService.startScheduledBackups()
-  startAutoSave()
-
-  // Start auto-update service
-  autoUpdateService = new AutoUpdateService(mainWindow!)
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
@@ -2541,7 +2461,6 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   disposeLiveMcp()
-  stopAutoSave()
   autoUpdateService?.destroy()
   agentBridge.stopMnesis()
   if (process.platform !== 'darwin') {
@@ -2550,5 +2469,12 @@ app.on('window-all-closed', () => {
     void agentBridge.disposeWorkerLedger().finally(() => app.quit())
     return
   }
-  void agentBridge.disposeWorkerLedger()
+})
+
+let allowQuitAfterWorkerDisposal = false
+app.on('will-quit', (event) => {
+  if (process.platform !== 'darwin' || allowQuitAfterWorkerDisposal) return
+  event.preventDefault()
+  allowQuitAfterWorkerDisposal = true
+  void agentBridge.disposeWorkerLedger().finally(() => app.quit())
 })

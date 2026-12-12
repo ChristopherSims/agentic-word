@@ -94,3 +94,34 @@ fn find_snippet(text: &str, query: &str, max_len: usize) -> String {
     snippet.truncate(max_len);
     snippet
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SearchIndex;
+
+    #[test]
+    fn retains_indexed_documents_across_operations() {
+        let index = SearchIndex::open(std::path::Path::new("unused")).unwrap();
+        index.index_document("doc-1", "First", "a persistent needle").unwrap();
+        index.index_document("doc-2", "Second", "unrelated content").unwrap();
+
+        let results = index.search("needle", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].document_id, "doc-1");
+    }
+
+    #[test]
+    fn updates_and_removes_documents_in_the_shared_index() {
+        let index = SearchIndex::open(std::path::Path::new("unused")).unwrap();
+        index.index_document("doc-1", "Original", "old text").unwrap();
+        index.index_document("doc-1", "Updated", "new needle").unwrap();
+
+        let results = index.search("needle", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Updated");
+        assert!(index.search("old text", 10).unwrap().is_empty());
+
+        index.remove_document("doc-1").unwrap();
+        assert!(index.search("needle", 10).unwrap().is_empty());
+    }
+}

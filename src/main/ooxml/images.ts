@@ -315,6 +315,37 @@ export function resolveImage(ctx: ImagePackageContext, relationshipId: string):
   return { part, mediaType, checksum: digest(part.data) }
 }
 
+/**
+ * Refuse to rewrite media bytes that another drawing also resolves to. Media
+ * parts can be shared (through a second relationship or a second `r:embed` of
+ * the same relationship), and a preserved block referencing the part keeps its
+ * own XML untouched, so its checksum cannot report the changed picture.
+ * Detaching the edited reference onto a fresh part would need package-level
+ * relationship allocation; declining is the smaller guarantee.
+ */
+export function assertExclusiveMediaPart(ctx: ImagePackageContext, partName: string, relationshipId: string): void {
+  for (const rels of ctx.parts.filter(part => part.name.toLowerCase().endsWith('.rels'))) {
+    let root: XmlNode | undefined
+    try { root = parseXml(rels.data.toString('utf8')).children.find(node => node.type === 'tag') } catch { continue }
+    if (!root) continue
+    for (const node of elements(root)) {
+      if (!('attribs' in node) || node.attribs.TargetMode === 'External' || !node.attribs.Type?.endsWith('/image')) continue
+      let target: string
+      try { target = resolveTarget(rels.name, node.attribs.Target) } catch { continue }
+      if (target !== partName) continue
+      if (rels.name !== ctx.relationshipsPart || node.attribs.Id !== relationshipId) {
+        throw new Error('Word image media part is shared with another drawing and cannot be replaced')
+      }
+    }
+  }
+  const owner = ctx.relationshipsPart.replace(/\/_rels\/([^/]+)\.rels$/, '/$1')
+  const ownerPart = owner === ctx.relationshipsPart ? undefined : ctx.parts.find(part => part.name === owner)
+  if (!ownerPart) throw new Error('Invalid Word image relationship owner')
+  const xml = ownerPart.data.toString('utf8')
+  const usages = xml.split(`"${relationshipId}"`).length - 1 + xml.split(`'${relationshipId}'`).length - 1
+  if (usages > 1) throw new Error('Word image media part is shared with another drawing and cannot be replaced')
+}
+
 /** Exported for the advanced image adapter; data URLs are the only accepted media source. */
 export const dataUrl = (bytes: Buffer, mediaType: string) => `data:${mediaType};base64,${bytes.toString('base64')}`
 
@@ -412,6 +443,7 @@ export function compileImageEdit(documentXml: string, node: ModelNode, previous:
     if (match[1] !== binding.mediaType) throw new Error('Word image media type changes require a new image')
     const bytes = Buffer.from(match[2], 'base64')
     verifyImageBytes(bytes, binding.mediaType)
+    assertExclusiveMediaPart(ctx, verified.part.name, binding.relationshipId)
     verified.part.data = bytes
     derived.checksum = digest(bytes)
   }

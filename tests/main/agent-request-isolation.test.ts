@@ -68,6 +68,44 @@ describe('explicit agent request isolation', () => {
     expect(send).toHaveBeenCalledWith('agent-tool-apply', expect.objectContaining({ requestId: 'receipt', chatRequestId: 'chat' }))
     expect(internals.runs.size()).toBe(0)
   })
+  it('retains a completed no-tool reply in the chat run session without duplicating the prompt', async () => {
+    bridge.setConsent({ retainLocalChatHistory: true })
+    const chatContext = { ...context, protectedDocument: false, sessionId: 'chat-session', requestId: 'chat' }
+    vi.spyOn(internals.gateway, 'post').mockResolvedValue(new Response(
+      `data: ${JSON.stringify({ choices: [{ delta: { content: 'Retained reply' } }] })}\n\ndata: [DONE]\n\n`,
+      { headers: { 'content-type': 'text/event-stream' } }
+    ))
+
+    await bridge.handleScopedChatStream([{ role: 'user', content: 'Retained prompt' }], chatContext, 17)
+
+    expect(bridge.getSessionMessages('chat-session')).toEqual([
+      { role: 'user', content: 'Retained prompt' },
+      { role: 'assistant', content: 'Retained reply' }
+    ])
+  })
+  it('keeps a failed scoped prompt without recording an assistant reply', async () => {
+    bridge.setConsent({ retainLocalChatHistory: true })
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(internals.gateway, 'post').mockRejectedValue(new Error('Provider unavailable'))
+    const chatContext = { ...context, protectedDocument: false, sessionId: 'chat-session', requestId: 'chat' }
+
+    await bridge.handleScopedChatStream([{ role: 'user', content: 'Failed prompt' }], chatContext, 17)
+
+    expect(bridge.getSessionMessages('chat-session')).toEqual([{ role: 'user', content: 'Failed prompt' }])
+  })
+  it('keeps a scoped prompt cancelled before dispatch without duplicating it', async () => {
+    bridge.setConsent({ retainLocalChatHistory: true })
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const chatContext = { ...context, protectedDocument: false, sessionId: 'chat-session', requestId: 'chat' }
+    const pending = bridge.handleScopedChatStream([{ role: 'user', content: 'Cancelled prompt' }], chatContext, 17, () => gate)
+
+    expect(bridge.cancelCompletion('chat', 17)).toBe(true)
+    await pending
+    release()
+
+    expect(bridge.getSessionMessages('chat-session')).toEqual([{ role: 'user', content: 'Cancelled prompt' }])
+  })
   it('owns single-chat graphs and publishes terminal cancellation before releasing the run', async () => {
     const send = vi.fn()
     bridge.setMainWindow({ isDestroyed: () => false, webContents: { send } } as unknown as BrowserWindow)

@@ -835,8 +835,21 @@ export const VcsPanel: FC<{ embedded?: boolean }> = ({ embedded = false }) => {
               }
             }}
             onMergeMR={async (mrId) => {
+              const scope = captureVcsDocument()
               try {
-                await window.wordapp?.vcs.mergeMergeRequest(mrId)
+                const result = await coordinateVcsContent<VcsMergeResult>(scope, `Merge request ${mrId}`,
+                  () => window.wordapp.vcs.mergeMergeRequest(mrId, scope.content),
+                  result => result.success ? { content: result.commit?.content ?? scope.content, model: result.commit?.model } : undefined)
+                if (!result.success) {
+                  setMergeConflicts(result.conflicts ?? [])
+                  useAppStore.getState().addToast('warning', `Merge request has ${result.conflicts?.length ?? 0} conflicts`)
+                  return
+                }
+                assertVcsDocument(scope, false)
+                throwIfIpcError(await window.wordapp.vcs.completeMergeRequest(mrId, result.commit?.id))
+                assertVcsDocument(scope, false)
+                setMergeConflicts([])
+                refreshData()
                 useAppStore.getState().addToast('success', 'Merge request merged')
               } catch (err) {
                 useAppStore.getState().addToast('error', `Failed to merge MR: ${(err as Error).message}`)
